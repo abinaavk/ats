@@ -1616,7 +1616,7 @@ async def deploy_service_async():
 
             if returncode != 0:
                 error_msg = stderr.strip() if stderr else "Unknown git error"
-                raise RuntimeError(f"Git clone failed: {error_msg}")
+                raise RuntimeError(f"Git clone failed: {redact_repo_url(error_msg)}")
 
             # Verify clone was successful
             if not os.path.exists(api_dir):
@@ -2124,7 +2124,7 @@ async def list_services_detailed():
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Memory     {C_RESET}  {svc['max_memory_mb']} MB")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}CPU Quota  {C_RESET}  {svc['cpu_quota']}%")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Storage    {C_RESET}  {storage}")
-                print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Repository {C_RESET}  {repo_url}")
+                print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Repository {C_RESET}  {redact_repo_url(repo_url)}")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Created    {C_RESET}  {created}")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Deployments{C_RESET}  {deploy_line}")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Backups    {C_RESET}  {backup_line}")
@@ -2139,7 +2139,7 @@ async def list_services_detailed():
                       f"   {C_BOLD}Mem:{C_RESET} {svc['max_memory_mb']}MB"
                       f"   {C_BOLD}CPU:{C_RESET} {svc['cpu_quota']}%")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Domain  {C_RESET}  https://{domain}")
-                print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Repo    {C_RESET}  {repo_url}")
+                print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Repo    {C_RESET}  {redact_repo_url(repo_url)}")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Deploy  {C_RESET}  {deploy_line}")
                 print(f"{C_CYAN}│{C_RESET}  {C_BOLD}Backups {C_RESET}  {backup_line}   {C_BOLD}Created:{C_RESET} {created}")
                 print(f"{C_CYAN}└{'─' * 62}{C_RESET}\n")
@@ -2512,8 +2512,10 @@ def _svc_field(svc, key: str, default=None):
 
 
 def redact_repo_url(url: Optional[str]) -> str:
-    """Hide credentials embedded in a repo URL: https://token@host/x -> https://***@host/x."""
-    return re.sub(r"^(https?://)[^/@\s]+@", r"\1***@", url or "")
+    """Hide credentials embedded in a repo URL: https://token@host/x -> https://***@host/x.
+
+    Works on a bare URL and on free text containing URLs (git prints them mid-sentence in its errors); every occurrence is hidden."""
+    return re.sub(r"(https?://)[^/@\s]+@", r"\1***@", url or "", flags=re.IGNORECASE)
 
 
 # ── per-service lock ─────────────────────────────────────────────────────────
@@ -3017,8 +3019,8 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
             )
             if returncode != 0:
                 error_msg = stderr.strip() if stderr else "Unknown git error"
-                logger.error(f"[{name}] Git clone failed: {error_msg}")
-                raise RuntimeError(f"Git clone failed: {error_msg}")
+                logger.error(f"[{name}] Git clone failed: {redact_repo_url(error_msg)}")
+                raise RuntimeError(f"Git clone failed: {redact_repo_url(error_msg)}")
             if not os.path.exists(service_path):
                 raise RuntimeError(f"Git clone completed but directory not found: {service_path}")
             log(f"Repository cloned to {service_path}", "success")
@@ -6430,7 +6432,7 @@ async def update_database_async():
 
             print(f"\n  {C_CYAN}Editing: {C_BOLD}{svc['name']}{C_RESET}")
             new_name = input(f"  New Name [{svc['name']}]: ").strip() or svc['name']
-            new_repo = input(f"  New Repo [{svc['repo_url']}]: ").strip() or svc['repo_url']
+            new_repo = input(f"  New Repo [{redact_repo_url(svc['repo_url'])}]: ").strip() or svc['repo_url']
 
             if new_name != svc['name'] or new_repo != svc['repo_url']:
                 db.query(
@@ -6581,11 +6583,11 @@ async def update_database_async():
                         )
                         if returncode == 0:
                             print_status("Repository cloned to new location", "success")
-                            logger.info(f"[{name}] Fresh clone succeeded: {svc['repo_url']} → {new_api_dir}")
+                            logger.info(f"[{name}] Fresh clone succeeded: {redact_repo_url(svc['repo_url'])} → {new_api_dir}")
                         else:
                             error_msg = stderr[:200] if stderr else "unknown"
-                            print_status(f"Git clone warning: {error_msg}", "warning")
-                            logger.warning(f"[{name}] Git clone returned non-zero (rc={returncode}): {error_msg}")
+                            print_status(f"Git clone warning: {redact_repo_url(error_msg)}", "warning")
+                            logger.warning(f"[{name}] Git clone returned non-zero (rc={returncode}): {redact_repo_url(error_msg)}")
                     except Exception as git_err:
                         print_status(f"Git clone failed: {git_err}", "warning")
                         logger.error(f"[{name}] Git clone exception: {git_err}")
