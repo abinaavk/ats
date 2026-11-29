@@ -1066,6 +1066,43 @@ class SharedOperationTests(AppTestCase):
         with self.assertRaises(self.app.ServiceOpError):
             self.app.service_git_update("svc", svc, lambda *a: None)
 
+    def run_option_4(self):
+        """What the operator sees on screen when they choose option 4 (git pull + restart) for a service."""
+        svc = self.add_service()
+        self.fake_input([""])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            asyncio.run(self.app.direct_update("svc", svc))
+        return out.getvalue()
+
+    def test_cli_update_tells_the_operator_what_happened_when_code_changed(self):
+        shown = self.run_option_4()
+        for expected in ("Pulling", "Restarting", "healthy", "restarted with new code"):
+            self.assertIn(expected, shown, shown)
+        self.assertLess(shown.index("Pulling"), shown.index("Restarting"))
+
+    def test_cli_update_says_so_when_there_is_nothing_new(self):
+        self.setenv("FAKE_GIT_UPTODATE")
+        shown = self.run_option_4()
+        self.assertIn("Already up to date", shown, shown)
+        self.assertNotIn("Restarting", shown)
+
+    def test_cli_update_shows_why_it_failed(self):
+        self.setenv("FAKE_GIT_FAIL")
+        shown = self.run_option_4()
+        self.assertIn("could not read from remote", shown, shown)
+        self.assertNotIn("Restarting", shown)
+
+    def test_update_reports_steps_to_whoever_asked_in_order(self):
+        svc = self.add_service()
+        seen = []
+        self.app.service_git_update("svc", svc, lambda message, level="info": seen.append((level, message)))
+        order = [m for _, m in seen]
+        self.assertTrue(any("Pulling" in m for m in order) and order[-1].endswith("restarted with new code"), order)
+        self.assertEqual(seen[-1][0], "success")
+        for _, message in seen:
+            self.assertNotIn("github.com", message)             # progress text never carries repository URLs or tokens
+
     def test_reinstall_deps_node_and_python(self):
         node = self.add_service(name="n1", runtime="node", port=18010)
         with self.assertRaises(self.app.ServiceOpError) as cm:

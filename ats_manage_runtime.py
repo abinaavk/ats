@@ -298,6 +298,9 @@ def deploy(a, args):
 
 def update(a, name, s, log=None, rebuild=False, reinstall=False):
     started = time.time()
+    # Progress goes to whoever asked (the CLI menu prints it, webhooks log it). Only step names and short
+    # commit ids are reported, never git output, so a repository URL or token cannot leak through it.
+    say = log or (lambda message, level='info': None)
     directory, _ = paths(a, s)
     with a.service_lock(name):
         import ats_operations as ops
@@ -316,24 +319,34 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             # Fetch/reset is the same branch policy used by the webhook and manual updates.
             branch = s.get('branch') or 'main'
             if current_branch != branch:
+                say(f'Switching to branch {branch}...')
                 user(a,['git','fetch','origin',branch],directory)
                 user(a,['git','checkout','-B',branch,'FETCH_HEAD'],directory)
+            say(f'Pulling the latest code from origin/{branch}...')
             output = step(a, 'clone', lambda: user(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory))
             unchanged = 'Already up to date' in output or 'Already up-to-date' in output
             if unchanged and not rebuild and not reinstall and s.get('runtime') != 'docker':
                 ops.finish(a,record,'success',ops.commit(a,s))
+                say('Already up to date: nothing to deploy', 'success')
                 return {'ok': True, 'status': 'active' if a.check_systemd_active(name) else 'inactive', 'message': 'Already up to date', 'updated': False}
+            after = user(a, ['git', 'rev-parse', 'HEAD'], directory)
+            if before and after and before != after:
+                say(f'New code pulled ({before[:7]} -> {after[:7]})')
             changed = user(a, ['git','diff','--name-only',before,'HEAD','--','requirements.txt','package.json','package-lock.json'], directory) if before else ''
             if s.get('runtime') == 'docker' or changed or reinstall or rebuild:
+                say('Rebuilding the Docker image...' if s.get('runtime') == 'docker' else 'Dependencies changed: reinstalling them...')
                 step(a, 'build' if s.get('runtime') == 'docker' else 'deps', lambda: dependencies(a, s, recreate=reinstall))
+            say('Restarting the service...')
             step(a, 'start', lambda: a._systemctl_and_verify('restart', name))
             def health():
                 if not a.health_check_deployment(name, s['port']):
                     raise a.ServiceOpError('Service failed health checks after update')
+            say('Checking that the service is healthy...')
             step(a,'health',health)
             ops.finish(a,record,'success',ops.commit(a,s))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name,'success',time.time()-started))
             a.audit_log('UPDATE', name)
+            say('Service restarted with new code', 'success')
             return {'ok': True, 'status': 'active', 'message': 'Service restarted with new code', 'updated': True}
         except Exception as error:
             ops.finish(a,record,'failed',ops.commit(a,s),error)
