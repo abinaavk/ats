@@ -254,12 +254,9 @@ def ats_database():
 
 
 def github_repository(url):
-    """owner/repository from an https or ssh GitHub URL."""
-    import re
-    match = re.fullmatch(r'(?:https://(?:[^/@\s]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', (url or '').strip())
-    if not match:
-        raise ValueError('The service repository is not a github.com URL; pass --repository owner/repository')
-    return match.group(1)
+    """owner/repository from a GitHub URL (the same rule a delivery is later checked against)."""
+    from ats_cluster import github_repository as parse
+    return parse(url)
 
 
 def map_repository(store, args):

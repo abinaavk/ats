@@ -5,14 +5,47 @@ import hmac
 import json
 import re
 import time
-from ats_cluster import Store, TransportError, remote
+import urllib.parse
+from ats_cluster import Store, TransportError, github_repository, remote
+
+
+RETAIN_SECONDS = 30 * 86400          # delivery records are kept this long for duplicate protection (GitHub redelivers within days)
+
+
+class Ignored(Exception):
+    """A correctly signed delivery that needs no action: another branch, a tag, a branch deletion, an event ATS does not use.
+
+    It is answered with 200, not an error: GitHub shows every non-2xx reply as a failed delivery, so replying 400 to a perfectly
+    normal push to a feature branch made a healthy webhook look broken.
+    """
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def decode_payload(headers, body):
+    """The JSON payload of a delivery, whichever of GitHub's two content types was chosen.
+
+    GitHub's default is application/x-www-form-urlencoded (`payload=<urlencoded json>`); the signature is always over the raw body.
+    """
+    if headers.get('content-type', '').split(';')[0].strip().lower() == 'application/x-www-form-urlencoded':
+        values = urllib.parse.parse_qs(body.decode('utf-8'), keep_blank_values=True, max_num_fields=10).get('payload') or []
+        if len(values) != 1:
+            raise ValueError('No payload field')
+        return json.loads(values[0])
+    return json.loads(body)
+
+
+def clean_path(target):
+    """The request path without a query string, fragment or trailing slash ('/webhook/' is how many people type it into GitHub)."""
+    return urllib.parse.urlsplit(target).path.rstrip('/') or '/'
 
 
 def route(store, target, headers, body):
     node = store.node()
     if not node or node['role'] != 'local':
         raise ValueError('Only a configured primary Local accepts webhooks')
-    payload = json.loads(body)
+    payload = decode_payload(headers, body)
     if not isinstance(payload, dict) or not isinstance(payload.get('repository'), dict):
         raise ValueError('Repository required')
     repository = payload['repository'].get('full_name')
@@ -23,19 +56,23 @@ def route(store, target, headers, body):
     if not row:
         raise ValueError('No explicit mapping')
     row = dict(row)
-    if target not in ('/webhook', '/webhook/'+row['service']):
+    if clean_path(target) not in ('/webhook', '/webhook/'+row['service']):
         raise ValueError('Destination does not match explicit mapping')
     sig = headers.get('x-hub-signature-256', '')
     expected = 'sha256='+hmac.new(row['secret'].encode(), body, hashlib.sha256).hexdigest()
     if not re.fullmatch('sha256=[0-9a-f]{64}', sig) or not hmac.compare_digest(sig, expected):
         raise PermissionError('Invalid GitHub signature')
     event = headers.get('x-github-event')
-    if event not in ('push', 'ping'):
-        raise ValueError('Only push and ping events supported')
     if event == 'ping':
         return row, payload, None
-    if payload.get('ref') != 'refs/heads/'+row['branch'] or payload.get('deleted') is True:
-        raise ValueError('Ref does not match mapping or branch was deleted')
+    if event != 'push':
+        if not event:
+            raise ValueError('Event type required')
+        raise Ignored('event type not used')
+    if payload.get('deleted') is True:
+        raise Ignored('branch deleted')
+    if payload.get('ref') != 'refs/heads/'+row['branch']:
+        raise Ignored('not the tracked branch')
     if not isinstance(payload.get('after'), str) or not re.fullmatch('[0-9a-f]{40,64}', payload.get('after', '')):
         raise ValueError('Invalid commit identity')
     delivery = headers.get('x-github-delivery', '')
@@ -50,7 +87,11 @@ def route(store, target, headers, body):
         db.execute('BEGIN IMMEDIATE')
         if db.execute('SELECT 1 FROM seen WHERE scope=? AND nonce IN (?,?)', ('webhook', delivery, fingerprint)).fetchone():
             return row, payload, False
-        data = json.dumps(dict(route=row, payload=payload, delivery=delivery))
+        db.execute("DELETE FROM seen WHERE scope='webhook' AND created<?", (time.time()-RETAIN_SECONDS,))
+        # Only what processing needs: the whole push payload can be 100 KB, and this table lives in the registry that is backed up and
+        # copied off-host. The mapping's secret is not copied either.
+        slim = {'ref': payload.get('ref'), 'after': payload.get('after'), 'repository': {'full_name': repository}}
+        data = json.dumps(dict(route={k: v for k, v in row.items() if k != 'secret'}, payload=slim, delivery=delivery, fingerprint=fingerprint))
         for nonce in (delivery, fingerprint):
             db.execute('INSERT INTO seen VALUES(?,?,?,\'pending\',?)', ('webhook', nonce, time.time(), data))
     return row, payload, delivery
@@ -75,6 +116,9 @@ async def receive(a, target, headers, body):
         mapping, payload, delivery = route(store, target, headers, body)
     except PermissionError:
         return 401, 'Unauthorized'
+    except Ignored as ignored:
+        a.logger.info('Webhook delivery ignored: %s', ignored.reason)
+        return 200, 'Ignored: ' + ignored.reason
     except (ValueError, TypeError):
         return 400, 'Invalid or unmapped delivery'
     except ConnectionError:
@@ -90,6 +134,10 @@ async def receive(a, target, headers, body):
     return 202, 'Accepted'
 
 
+class Skipped(Exception):
+    """A delivery that was valid but deliberately not acted on (the operator turned auto update off)."""
+
+
 async def process(a, store, delivery):
     with store.db() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -103,11 +151,14 @@ async def process(a, store, delivery):
         server = store.server(mapping['server_id'])
         if server['local']:
             service = a.get_service_by_name(mapping['service'])
-            repo = (service or {}).get('repo_url', '').removesuffix('.git').replace('git@github.com:', 'https://github.com/').removeprefix('https://github.com/')
-            if not service or service['branch'] != mapping['branch'] or repo.lower() != mapping['repository'].lower():
+            try:
+                actual = github_repository((service or {}).get('repo_url') or '')
+            except ValueError:
+                actual = None
+            if not service or service['branch'] != mapping['branch'] or (actual or '').lower() != mapping['repository'].lower():
                 raise ValueError('Local service/branch no longer matches mapping')
             if not service.get('auto_update', 1):
-                raise ValueError('Local auto update disabled')
+                raise Skipped('auto update is turned off for this service')
             await asyncio.to_thread(a.service_git_update, mapping['service'], service, a._logger_log)
             result = {'updated': True}
         else:
@@ -118,12 +169,15 @@ async def process(a, store, delivery):
             if result.get('status', 500) >= 400:
                 raise ValueError('Global deployment request failed')
         status = 'updated' if server['local'] else 'dispatched'
+    except Skipped as skipped:
+        status, result = 'skipped', {'skipped': str(skipped)}
     except Exception as exc:
         # Do not blindly retry an operation whose result may be ambiguous.
         result = {'error': failure_reason(a, exc)}
         a.logger.warning('Webhook delivery %s for %s failed: %s', delivery, mapping.get('service'), result['error'])
+    nonces = [delivery] + ([data['fingerprint']] if data.get('fingerprint') else [])        # the delivery row and its content-fingerprint twin
     with store.db() as db:
-        db.execute('UPDATE seen SET state=?,result=? WHERE scope=\'webhook\' AND nonce=?', (status, json.dumps(result), delivery))
+        db.execute('UPDATE seen SET state=?,result=? WHERE scope=\'webhook\' AND nonce IN (%s)' % ','.join('?' * len(nonces)), (status, json.dumps(result), *nonces))
     a.record_webhook_event(mapping['service'], 'push', data['payload']['ref'], data['payload']['after'],
                            status, json.dumps(result)[:500], delivery=delivery, signature='verified')
 

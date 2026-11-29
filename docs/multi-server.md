@@ -251,6 +251,22 @@ mapping using `server unmap --repository owner/repository`. Reconfigure GitHub
 secrets together with the corresponding registry entry. Do not assume an
 old per-service secret rotation changes the central mapping.
 
+### What GitHub sees
+
+A delivery is checked in this order: the request is well formed, the repository is mapped, the signature matches the mapping's secret, and only then is it acted on. After that:
+
+| Delivery | Reply | What happens |
+| --- | --- | --- |
+| push to the tracked branch | `202` | the service is updated in the background |
+| `ping` | `200` | nothing |
+| a correctly signed push to **another branch or a tag**, a **branch deletion**, or an **event type ATS does not use** | `200 Ignored: …` | nothing. GitHub shows this as a successful delivery, not a failure |
+| a repeated delivery (same delivery id or same content) | `200` | nothing; inspect the recorded status before retrying |
+| unknown repository, wrong path, malformed or unsigned | `400` / `401` | rejected |
+
+Both of GitHub's content types work (`application/json`, and the form-encoded default); the signature is always over the raw body. The payload URL may end in `/` or carry a query string. Only the headers that matter for security (`Content-Length`, `Content-Type`, `Host`, `X-Hub-Signature-256`, `X-GitHub-Event`, `X-GitHub-Delivery`, `Transfer-Encoding`) may not repeat.
+
+Rotating a Local service's secret (Manage → the service → Git and webhook, or the CLI menu) changes the mapping's secret with it, so the new secret is the one to paste into GitHub. Delivery records are kept for 30 days for duplicate protection and hold only the few fields processing needs, never the secret or the full push payload.
+
 ## Selection and long operations
 
 Monitor uses one target identity per page lifetime. Selection is saved across

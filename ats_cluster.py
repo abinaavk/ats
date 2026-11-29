@@ -51,6 +51,20 @@ class TransportError(ValueError):
         self.code = code
 
 
+GITHUB_URL = re.compile(r'(?:https?://(?:[^/@\s]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', re.I)
+
+
+def github_repository(url):
+    """owner/repository from a GitHub URL in any form ATS accepts: https (with or without a token), git@github.com: or ssh://.
+
+    The mapping is created with this and a delivery is checked against it, so both must agree on what a URL means.
+    """
+    match = GITHUB_URL.fullmatch((url or '').strip())
+    if not match:
+        raise ValueError('The service repository is not a github.com URL; pass --repository owner/repository')
+    return match.group(1)
+
+
 def domain(value):
     if not isinstance(value, str) or value != value.strip():
         raise ValueError('HTTPS API origin required')
@@ -443,6 +457,15 @@ class Store:
         return self.pair(bundle['id'], label or bundle['name'], origin, bundle['secret'])
 
     # ── webhook mappings as data (never including the secret) ──
+    def set_mapping_secret(self, server_id, service, secret):
+        """Give the mapping for this service on this server a new secret. Returns how many mappings changed (0 when it has none)."""
+        if not isinstance(secret, str) or not re.fullmatch('[0-9a-f]{64}', secret):
+            raise ValueError('A unique 32-byte hex GitHub webhook secret is required')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._unique_secret(db, secret, '')          # '' (not None): `id != NULL` is never true and would skip the check against server credentials
+            return db.execute('UPDATE routes SET secret=? WHERE server_id=? AND service=?', (secret, server_id, service)).rowcount
+
     def unmap(self, repository):
         if not isinstance(repository, str) or not REPO.fullmatch(repository):
             raise ValueError('Explicit owner/repository required')

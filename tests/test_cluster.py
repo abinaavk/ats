@@ -83,11 +83,17 @@ class ClusterTests(unittest.TestCase):
     def test_bad_signature_ref_event_commit_and_deleted_rejected(self):
         self.mapping();h,b=self.delivery();h['x-hub-signature-256']='sha256='+'f'*64
         with self.assertRaises(PermissionError):ats_routing.route(self.store,'/webhook',h,b)
-        for values in [{'ref':'refs/heads/other'},{'deleted':True},{'after':'nope'},{'repository':{'full_name':'other/repo'}}]:
+        for values in [{'after':'nope'},{'repository':{'full_name':'other/repo'}}]:
             h,b=self.delivery(**values)
             with self.assertRaises(ValueError):ats_routing.route(self.store,'/webhook',h,b)
+        # Correctly signed but needing no action: another branch, a deleted branch, an event type ATS does not use. Not errors.
+        for values in [{'ref':'refs/heads/other'},{'ref':'refs/tags/v1'},{'deleted':True}]:
+            h,b=self.delivery(**values)
+            with self.assertRaises(ats_routing.Ignored):ats_routing.route(self.store,'/webhook',h,b)
         h,b=self.delivery();h['x-github-event']='issues'
-        with self.assertRaises(ValueError):ats_routing.route(self.store,'/webhook',h,b)
+        with self.assertRaises(ats_routing.Ignored):ats_routing.route(self.store,'/webhook',h,b)
+        h,b=self.delivery();del h['x-github-event']
+        with self.assertRaises(ValueError):ats_routing.route(self.store,'/webhook',h,b)         # no event type at all is malformed
 
     def test_dedup_survives_reopen_and_changed_delivery_header(self):
         self.mapping();h,b=self.delivery()
