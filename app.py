@@ -1,6 +1,9 @@
 import os
 import sys
 
+if sys.version_info < (3, 9):
+    sys.exit("ATS needs Python 3.9 or newer; this is Python %d.%d. Install a newer python3 and start ATS with it." % sys.version_info[:2])
+
 # Headless entry must run before config, logging, database or interactive setup.
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--api":
     from ats_headless import main as _headless_main
@@ -915,8 +918,10 @@ async def parallel_health_checks(services: List[Dict]) -> Dict[str, bool]:
 def acquire_lock():
     """Acquire exclusive lock to prevent concurrent ATS runs"""
     try:
-        lock_fd = open(LOCK_FILE, 'w')
+        lock_fd = open(LOCK_FILE, 'a+')                 # 'a+', not 'w': do not wipe the running instance's PID before we hold the lock
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fd.seek(0)
+        lock_fd.truncate()
         lock_fd.write(str(os.getpid()))
         lock_fd.flush()
 
@@ -931,8 +936,12 @@ def acquire_lock():
 
         atexit.register(cleanup_lock)
         return lock_fd
-    except IOError:
+    except BlockingIOError:
         print(f"{C_RED}CRITICAL: ATS is locked (Another instance running).{C_RESET}")
+        sys.exit(1)
+    except OSError as exc:
+        # Not "already running": the lock file itself could not be opened (permissions, missing directory, full disk).
+        print(f"{C_RED}CRITICAL: cannot use the ATS lock file {LOCK_FILE}: {exc.strerror or exc}{C_RESET}")
         sys.exit(1)
 
 def run_as_gaia(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300, capture: bool = False):
@@ -3960,6 +3969,69 @@ async def backup_service():
         elif choice == "5":
             await restore_backup_menu()
 
+SQLITE_MAGIC = b"SQLite format 3\x00"
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+# Runs as the SERVICE user (never root), so any file SQLite creates next to the database belongs to the account that owns it.
+SQLITE_SNAPSHOT_SCRIPT = r"""
+import sqlite3, sys
+source = sqlite3.connect(sys.argv[1], timeout=30)
+try:
+    if source.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        sys.exit("the database failed its integrity check")
+    target = sqlite3.connect(sys.argv[2])
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+finally:
+    source.close()
+"""
+
+
+def _is_sqlite_file(path):
+    try:
+        with open(path, "rb") as stream:
+            return stream.read(16) == SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def _snapshot_databases(db_path, db_files, scratch, name):
+    """Plan what goes into a backup of a service's database directory.
+
+    Copying the files of a database that is being written (the .db, .db-wal and .db-journal separately, at slightly different
+    moments) gives backups that pass their checksum but are corrupt or incomplete on restore. SQLite files are therefore taken with
+    SQLite's own online backup, which is consistent while the service keeps running; the -wal/-shm/-journal files are folded into
+    it and left out. Everything else is copied as is. A database that cannot be snapshotted (locked for too long, failed integrity
+    check) falls back to a plain copy with a warning: a backup that exists is better than none.
+    Returns ({archive name: file to zip}, [warnings], number of consistent snapshots).
+    """
+    plan, warnings, snapshots, covered = {}, [], 0, set()
+    interpreter = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    present = set(db_files)
+    for f in sorted(db_files):
+        if f.endswith(SQLITE_SIDECARS) or not _is_sqlite_file(os.path.join(db_path, f)):
+            continue
+        target = os.path.join(scratch, f)
+        try:
+            rc, _out, err = run_as_gaia([interpreter, "-c", SQLITE_SNAPSHOT_SCRIPT, os.path.join(db_path, f), target],
+                                        timeout=300, capture=True)
+        except Exception as exc:
+            rc, err = 1, str(exc)
+        if rc == 0 and os.path.exists(target):
+            plan[f] = target
+            snapshots += 1
+            covered.update(f + suffix for suffix in SQLITE_SIDECARS)
+        else:
+            reason = (err or "no details").strip().splitlines()[-1][:160] if (err or "").strip() else "no details"
+            warnings.append(f"{f}: a consistent snapshot could not be taken ({reason}); it was copied as is and may be inconsistent if the service was writing")
+            logger.warning(f"[{name}] {warnings[-1]}")
+    for f in sorted(db_files):
+        if f not in plan and f not in covered and f in present:
+            plan[f] = os.path.join(db_path, f)
+    return plan, warnings, snapshots
+
+
 def create_local_backup(svc, retain_legacy=True):
     """Internal logic to create a zip of the database"""
     name = svc['name']
@@ -3991,9 +4063,25 @@ def create_local_backup(svc, retain_legacy=True):
         filename = f"{name}_db_{timestamp}.zip"
         backup_path = os.path.join(BACKUP_DIR, filename)
 
-        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for f in db_files:
-                zf.write(os.path.join(db_path, f), f)
+        scratch = tempfile.mkdtemp(prefix=".ats-snapshot-", dir=BACKUP_DIR)
+        try:
+            shutil.chown(scratch, user=SERVICE_USER, group=SERVICE_GROUP)
+            os.chmod(scratch, 0o700)
+            plan, backup_warnings, snapshots = _snapshot_databases(db_path, db_files, scratch, name)
+            skipped = 0
+            with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                for arcname, source in plan.items():
+                    try:
+                        zf.write(source, arcname)
+                    except FileNotFoundError:
+                        skipped += 1     # a transient file (a journal) that vanished while we were copying
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        for message in backup_warnings:
+            print_status(message, "warning")
+        if not plan or skipped == len(plan):
+            os.remove(backup_path)
+            raise RuntimeError("no database file could be copied")
 
         file_size = os.path.getsize(backup_path)
         checksum = calculate_file_hash(backup_path)
@@ -4008,7 +4096,9 @@ def create_local_backup(svc, retain_legacy=True):
         audit_log("BACKUP_CREATE", name, {
             "filename": filename,
             "size_mb": round(file_size/1024/1024, 2),
-            "files_backed_up": len(db_files),
+            "files_backed_up": len(plan) - skipped,
+            "consistent_snapshots": snapshots,
+            "warnings": backup_warnings,
             "path": db_path
         })
 
@@ -4882,6 +4972,9 @@ async def configure_remote_offloading():
     print_status("Remote configuration saved.", "success")
     await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
 
+OFFLOAD_TIMEOUT = 6 * 3600
+
+
 async def offload_backup(file_path: str, config: Dict):
     """Send a file to the remote target"""
     filename = os.path.basename(file_path)
@@ -4895,8 +4988,15 @@ async def offload_backup(file_path: str, config: Dict):
             cmd = ["rclone", "copy", file_path, config['target'], "--bwlimit", RCLONE_BWLIMIT]
             
         process = await asyncio.create_subprocess_exec(*cmd)
-        await process.wait()
-        
+        try:
+            # A copy that stalls on a dead network must not hang the nightly backup (and every night after it) forever.
+            await asyncio.wait_for(process.wait(), timeout=OFFLOAD_TIMEOUT)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+            print_status(f"Offload of {filename} timed out after {OFFLOAD_TIMEOUT // 60} minutes and was stopped", "error")
+            return False
+
         if process.returncode == 0:
             print_status(f"Successfully offloaded {filename}", "success")
             audit_log("BACKUP_OFFLOAD", config['service_name'], {"filename": filename, "target": config['target']})
@@ -6637,6 +6737,66 @@ async def get_telemetry_async() -> Tuple[float, str, str, int]:
 #   MAIN MENU
 # ==============================================================================
 
+SCHEDULED_BACKUP_ATTEMPTS = 3
+SCHEDULED_BACKUP_RETRY_SECONDS = 600
+
+
+def _next_midnight(now):
+    """The next local midnight after `now`."""
+    return datetime.datetime.combine(now + datetime.timedelta(days=1), datetime.time.min)
+
+
+async def _midnight_backup_run(done):
+    """One pass of the nightly backups. `done` holds the services already backed up in this round, so a retry after a
+    failure continues where it stopped instead of backing everything up twice."""
+    audit_log("SCHEDULED_BACKUP_START", "SYSTEM")
+    services = db.query("SELECT * FROM services", fetch_all=True)
+
+    if services:
+        loop = asyncio.get_running_loop()
+        for svc in services:
+            if svc['name'] in done:
+                continue
+            try:
+                # An explicit per-service schedule overrides the legacy midnight job,
+                # including when that schedule has been disabled by the administrator.
+                import ats_operations
+                ats_operations.init(sys.modules[__name__])
+                with ats_operations.connection(sys.modules[__name__]) as conn:
+                    if conn.execute('SELECT name FROM ops_config WHERE name=?', (svc['name'],)).fetchone():
+                        done.add(svc['name'])
+                        continue
+                backup_file = await loop.run_in_executor(None, create_local_backup, svc)
+                if backup_file:
+                    done.add(svc['name'])
+                    # Check for remote offloading
+                    config = db.query(
+                        "SELECT * FROM remote_configs WHERE service_name=?",
+                        (svc['name'],), fetch_one=True
+                    )
+                    if config and config['auto_offload']:
+                        await offload_backup(backup_file, config)
+            except Exception as svc_err:
+                # One bad service shouldn't abort the rest of the run
+                logger.error(f"[{svc['name']}] Scheduled backup failed: {svc_err}")
+                audit_log("SCHEDULED_BACKUP_SERVICE_FAILED", svc['name'], {"error": str(svc_err)})
+
+        logger.info(f"Midnight backup completed: {len(done)}/{len(services)} services backed up.")
+        audit_log("SCHEDULED_BACKUP_END", "SYSTEM", {"services_count": len(services), "backed_up": len(done)})
+    else:
+        logger.info("No services found for scheduled backup.")
+        audit_log("SCHEDULED_BACKUP_SKIP", "SYSTEM", {"reason": "no_services"})
+
+    # --- Google Drive backup at midnight ---
+    logger.info("Triggering scheduled Google Drive backup...")
+    loop = asyncio.get_running_loop()
+    success, result = await loop.run_in_executor(None, backup_gdrive_now)
+    if success:
+        logger.info(f"Google Drive backup successful: {result}")
+    else:
+        logger.error(f"Google Drive backup failed: {result}")
+
+
 async def auto_backup_scheduler():
     """Background task to backup all services every day at 12:00 AM"""
     if getattr(auto_backup_scheduler, "started", False):
@@ -6649,61 +6809,28 @@ async def auto_backup_scheduler():
     while True:
         try:
             now = datetime.datetime.now()
-            # Calculate time until next midnight
-            tomorrow = now + datetime.timedelta(days=1)
-            next_midnight = datetime.datetime.combine(tomorrow, datetime.time.min)
-            sleep_seconds = (next_midnight - now).total_seconds()
-            
-            logger.info(f"Next auto-backup scheduled for 12:00 AM (in {sleep_seconds/3600:.1f} hours)")
-            await asyncio.sleep(sleep_seconds)
-            
-            # --- START MIDNIGHT BACKUP ---
-            logger.info("Triggering scheduled midnight backup for all services...")
-            audit_log("SCHEDULED_BACKUP_START", "SYSTEM")
-            services = db.query("SELECT * FROM services", fetch_all=True)
+            target = _next_midnight(now)
+            logger.info(f"Next auto-backup scheduled for 12:00 AM (in {(target - now).total_seconds() / 3600:.1f} hours)")
+            await asyncio.sleep((target - now).total_seconds())
+            # A timer can fire a moment early; never start (and then schedule the next run) before midnight has really passed.
+            while datetime.datetime.now() < target:
+                await asyncio.sleep(0.5)
 
-            if services:
-                loop = asyncio.get_running_loop()
-                backed_up = 0
-                for svc in services:
-                    try:
-                        # An explicit per-service schedule overrides the legacy midnight job,
-                        # including when that schedule has been disabled by the administrator.
-                        import ats_operations
-                        ats_operations.init(sys.modules[__name__])
-                        with ats_operations.connection(sys.modules[__name__]) as conn:
-                            if conn.execute('SELECT name FROM ops_config WHERE name=?', (svc['name'],)).fetchone():
-                                continue
-                        backup_file = await loop.run_in_executor(None, create_local_backup, svc)
-                        if backup_file:
-                            backed_up += 1
-                            # Check for remote offloading
-                            config = db.query(
-                                "SELECT * FROM remote_configs WHERE service_name=?",
-                                (svc['name'],), fetch_one=True
-                            )
-                            if config and config['auto_offload']:
-                                await offload_backup(backup_file, config)
-                    except Exception as svc_err:
-                        # One bad service shouldn't abort the rest of the run
-                        logger.error(f"[{svc['name']}] Scheduled backup failed: {svc_err}")
-                        audit_log("SCHEDULED_BACKUP_SERVICE_FAILED", svc['name'], {"error": str(svc_err)})
-
-                logger.info(f"Midnight backup completed: {backed_up}/{len(services)} services backed up.")
-                audit_log("SCHEDULED_BACKUP_END", "SYSTEM", {"services_count": len(services), "backed_up": backed_up})
-            else:
-                logger.info("No services found for scheduled backup.")
-                audit_log("SCHEDULED_BACKUP_SKIP", "SYSTEM", {"reason": "no_services"})
-
-            # --- Google Drive backup at midnight ---
-            logger.info("Triggering scheduled Google Drive backup...")
-            loop = asyncio.get_running_loop()
-            success, result = await loop.run_in_executor(None, backup_gdrive_now)
-            if success:
-                logger.info(f"Google Drive backup successful: {result}")
-            else:
-                logger.error(f"Google Drive backup failed: {result}")
-                
+            done = set()
+            for attempt in range(1, SCHEDULED_BACKUP_ATTEMPTS + 1):
+                try:
+                    await _midnight_backup_run(done)
+                    break
+                except Exception as run_err:
+                    # A transient failure (a locked database, a brief I/O error) must not cost the whole day's backups.
+                    logger.error(f"Scheduled backup attempt {attempt}/{SCHEDULED_BACKUP_ATTEMPTS} failed: {run_err}")
+                    audit_log("SCHEDULED_BACKUP_RETRY", "SYSTEM", {"attempt": attempt, "error": str(run_err)})
+                    if attempt == SCHEDULED_BACKUP_ATTEMPTS:
+                        audit_log("SCHEDULED_BACKUP_GAVE_UP", "SYSTEM", {"backed_up": len(done)})
+                        break
+                    await asyncio.sleep(SCHEDULED_BACKUP_RETRY_SECONDS)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"Scheduler error: {e}")
             await asyncio.sleep(60) # Sleep 1 minute before retrying
