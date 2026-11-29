@@ -187,8 +187,8 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         head = f"{method} {path} HTTP/1.1\r\nHost: x\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
         return await self.raw(head.encode("latin-1") + body)
 
-    def push_body(self, ref="refs/heads/main", repo="svc"):
-        return json.dumps({"ref": ref, "after": "a" * 40, "repository": {"name": repo, "full_name":"o/"+repo}}).encode()
+    def push_body(self, ref="refs/heads/main", repo="svc", after="a"):
+        return json.dumps({"ref": ref, "after": after * 40, "repository": {"name": repo, "full_name":"o/"+repo}}).encode()
 
     async def wait_for_result(self, name="svc", expect=None, timeout=5):
         deadline = time.time() + timeout
@@ -198,6 +198,17 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
                 return events[0]
             await asyncio.sleep(0.05)
         self.fail(f"webhook event never reached {expect or 'a final result'}: {self.app.list_webhook_events(name, 3)}")
+
+    async def wait_for_delivery(self, delivery, expect='updated', name='svc', timeout=8):
+        """Wait for the outcome of one particular delivery (wait_for_result returns the newest event, which may be an earlier one)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for event in self.app.list_webhook_events(name, 10):
+                if event['delivery'] == delivery and event['result'] not in ('accepted',):
+                    self.assertEqual(event['result'], expect, event)
+                    return event
+            await asyncio.sleep(0.05)
+        self.fail(f'delivery {delivery} never finished: {self.app.list_webhook_events(name, 3)}')
 
     # ---- finding 1 ----------------------------------------------------------
     async def test_valid_mapped_signature_updates_existing_local_engine(self):
@@ -222,12 +233,16 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status,400)
         self.assertNotIn('git pull',self.env.calls())
 
-    async def test_wrong_branch_and_unsupported_event_are_rejected(self):
+    async def test_wrong_branch_and_unsupported_event_are_ignored_not_errors(self):
+        # GitHub shows every non-2xx reply as a failed delivery, so a normal push to a feature branch must not look like one.
         self.add_service()
-        for ref,event in [('refs/heads/other','push'),('refs/heads/main','issues')]:
-            status,_=await self.post('/webhook',self.push_body(ref=ref),secret='s3cret-'+'a'*24,event=event)
-            self.assertEqual(status,400)
+        for ref,event in [('refs/heads/other','push'),('refs/tags/v1','push'),('refs/heads/main','issues')]:
+            status,reply=await self.post('/webhook',self.push_body(ref=ref),secret='s3cret-'+'a'*24,event=event)
+            self.assertEqual(status,200,(ref,event))
+            self.assertIn(b'Ignored',reply)
         self.assertNotIn('git pull',self.env.calls())
+        status,_=await self.post('/webhook',self.push_body(ref='refs/heads/other'),secret='wrong',event='push')
+        self.assertEqual(status,401)                                           # the signature is still checked first: no information for strangers
 
     async def test_duplicate_delivery_never_updates_twice(self):
         self.add_service()
@@ -240,11 +255,11 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status,200)
         self.assertEqual(self.env.calls().count('git pull'),before)
 
-    async def test_disabled_auto_update_does_not_deploy(self):
+    async def test_disabled_auto_update_does_not_deploy_and_is_recorded_as_skipped(self):
         self.add_service(auto_update=0)
         status,_=await self.post('/webhook',self.push_body(),secret='s3cret-'+'a'*24)
         self.assertEqual(status,202)
-        await self.wait_for_result(expect='failed')
+        await self.wait_for_result(expect='skipped')
         self.assertNotIn('git pull',self.env.calls())
 
     async def test_global_cannot_start_receiver(self):
@@ -382,6 +397,147 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://webhook.example.com/webhook/svc", text)
         self.assertIn("Z" * 40, text)
         self.assertNotEqual(self.app.get_webhook_info("svc")["secret"], "Z" * 40)
+
+
+    # ---- webhook audit -------------------------------------------------------
+    SECRET = 's3cret-' + 'a' * 24
+
+    async def test_the_payload_url_may_have_a_trailing_slash_or_a_query_string(self):
+        self.add_service()
+        for index, path in enumerate(('/webhook/svc/', '/webhook/svc?source=github', '/webhook/', '/webhook?x=1&y=2', '/webhook/svc/?x=1')):
+            status, _ = await self.post(path, self.push_body(after='0123456789abcdef'[index]), secret=self.SECRET, headers={'X-GitHub-Delivery': f'path-{index}'})
+            self.assertEqual(status, 202, path)
+            await self.wait_for_delivery(f'path-{index}')
+        for bad in ('/webhook/other', '/webhook/svc/extra', '/webhooks/svc', '//webhook/svc'):
+            status, _ = await self.post(bad, self.push_body(), secret=self.SECRET)
+            self.assertEqual(status, 400, bad)
+
+    async def test_githubs_default_form_encoded_content_type_works(self):
+        import urllib.parse
+        self.add_service()
+        body = ('payload=' + urllib.parse.quote(self.push_body().decode())).encode()
+        form = {'Content-Type': 'application/x-www-form-urlencoded'}
+        status, _ = await self.post('/webhook/svc', body, secret=self.SECRET, headers=form)
+        self.assertEqual(status, 202)
+        await self.wait_for_result(expect='updated')
+        for label, bad_body, secret, expected in (('wrong signature', body, 'wrong', 401), ('no payload field', b'other=1', self.SECRET, 400),
+                                                  ('two payload fields', body + b'&' + body, self.SECRET, 400), ('not json', b'payload=%7Bnope', self.SECRET, 400)):
+            status, _ = await self.post('/webhook/svc', bad_body, secret=secret, headers=dict(form, **{'X-GitHub-Delivery': label}))
+            self.assertEqual(status, expected, label)
+
+    async def test_repeated_harmless_headers_are_fine_but_a_repeated_security_header_is_refused(self):
+        self.add_service()
+        body = self.push_body()
+        def raw(extra, delivery):
+            head = ('POST /webhook/svc HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n'
+                    f'Content-Length: {len(body)}\r\nX-GitHub-Event: push\r\nX-GitHub-Delivery: {delivery}\r\nX-Hub-Signature-256: {sign(self.SECRET, body)}\r\n{extra}\r\n')
+            return head.encode('latin-1') + body
+        status, _ = await self.raw(raw('X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\nAccept: */*\r\nAccept: text/plain\r\n', 'dup-ok'))
+        self.assertEqual(status, 202)
+        for header in (f'Content-Length: {len(body)}', 'Content-Type: text/plain', 'Host: y', f'X-Hub-Signature-256: {sign(self.SECRET, body)}',
+                       'X-GitHub-Event: ping', 'X-GitHub-Delivery: other', 'Transfer-Encoding: chunked'):
+            status, _ = await self.raw(raw(header + '\r\n', 'dup-bad'))
+            self.assertIn(status, (400, 411), header)
+
+    async def test_private_repositories_with_a_token_or_ssh_url_are_deployed(self):
+        # The mapping is made with the CLI's rule; the delivery used a weaker one, so these were accepted (202) and then always failed.
+        for index, url in enumerate(('https://TOKEN@github.com/o/svc.git', 'ssh://git@github.com/o/svc.git', 'git@github.com:o/svc.git', 'https://github.com/o/svc/', 'HTTPS://GitHub.com/O/svc.git')):
+            self.app.db.query('DELETE FROM services')
+            with self.store.db() as db:
+                db.execute('DELETE FROM routes')
+            self.add_service(repo_url=url)
+            before = self.env.calls().count('git pull')
+            status, _ = await self.post('/webhook/svc', self.push_body(after='0123456789abcdef'[index]), secret=self.SECRET, headers={'X-GitHub-Delivery': f'url-{index}'})
+            self.assertEqual(status, 202, url)
+            event = await self.wait_for_delivery(f'url-{index}')
+            self.assertEqual(self.env.calls().count('git pull'), before + 1, (url, event))
+
+    async def test_a_service_whose_repository_really_differs_is_not_deployed(self):
+        self.add_service(repo_url='https://github.com/someone-else/svc.git')
+        status, _ = await self.post('/webhook/svc', self.push_body(), secret=self.SECRET)
+        self.assertEqual(status, 202)
+        event = await self.wait_for_result(expect='failed')
+        self.assertIn('no longer matches', event['message'])
+        self.assertNotIn('git pull', self.env.calls())
+
+    async def test_turning_auto_update_off_is_a_skip_not_a_failure(self):
+        self.add_service(auto_update=0)
+        status, _ = await self.post('/webhook/svc', self.push_body(), secret=self.SECRET)
+        self.assertEqual(status, 202)
+        event = await self.wait_for_result(expect='skipped')
+        self.assertIn('turned off', event['message'])
+        self.assertNotIn('git pull', self.env.calls())
+
+    async def test_delivery_records_hold_no_secret_and_no_full_payload_and_are_finished_and_expire(self):
+        self.add_service()
+        big = json.dumps({'ref': 'refs/heads/main', 'after': 'a' * 40, 'repository': {'name': 'svc', 'full_name': 'o/svc'},
+                          'commits': [{'id': 'c' * 40, 'message': 'x' * 200, 'files': ['f' * 100] * 20} for _ in range(60)]}).encode()
+        self.assertGreater(len(big), 100000)
+        with self.store.db() as db:                               # an old record, long past duplicate-protection time
+            db.execute("INSERT INTO seen(scope, nonce, created, state, result) VALUES('webhook', 'ancient', ?, 'updated', ?)", (time.time() - 40 * 86400, 'x'))
+        status, _ = await self.post('/webhook/svc', big, secret=self.SECRET)
+        self.assertEqual(status, 202)
+        await self.wait_for_result(expect='updated')
+        with self.store.db() as db:
+            rows = db.execute("SELECT nonce, state, result FROM seen WHERE scope='webhook'").fetchall()
+        self.assertEqual(sorted(r['state'] for r in rows), ['updated', 'updated'])        # the delivery AND its fingerprint twin are both finished
+        self.assertNotIn('ancient', [r['nonce'] for r in rows])                           # expired records are removed
+        for r in rows:
+            self.assertLess(len(r['result']), 400, 'only a short outcome is kept, not the 100 KB payload')
+            self.assertNotIn(self.SECRET, r['result'])
+        status, _ = await self.post('/webhook/svc', big, secret=self.SECRET)              # a redelivery is still recognised as a duplicate
+        self.assertEqual(status, 200)
+
+    async def test_rotating_the_secret_keeps_deliveries_verifiable(self):
+        # Deliveries are checked against the mapping's secret in the registry; rotating only the service's own copy left GitHub (updated with
+        # the new secret) failing with 401 forever.
+        self.add_service()
+        old, new = self.SECRET, self.app.rotate_webhook_secret('svc')
+        self.assertNotEqual(old, new)
+        status, _ = await self.post('/webhook/svc', self.push_body(after='b'), secret=new, headers={'X-GitHub-Delivery': 'after-rotate'})
+        self.assertEqual(status, 202)
+        await self.wait_for_delivery('after-rotate')
+        status, _ = await self.post('/webhook/svc', self.push_body(after='c'), secret=old, headers={'X-GitHub-Delivery': 'old-secret'})
+        self.assertEqual(status, 401)                                              # the old secret really stopped working
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT secret FROM routes WHERE service='svc'").fetchone()['secret'], new)
+
+    async def test_rotating_a_service_that_has_no_mapping_still_works(self):
+        self.add_service()
+        with self.store.db() as db:
+            db.execute('DELETE FROM routes')
+        self.assertRegex(self.app.rotate_webhook_secret('svc'), '^[0-9a-f]{64}$')
+
+    async def test_the_ui_never_shows_a_secret_that_deliveries_are_not_checked_against(self):
+        import ats_api
+        value = self.add_service(name='other', port=18002)                         # its mapping secret differs from the service's own copy
+        with self.store.db() as db:
+            routed = db.execute("SELECT secret FROM routes WHERE service='other'").fetchone()['secret']
+        self.assertNotEqual(routed, value['webhook_secret'])
+        shown = ats_api.webhook(self.app, {'name': 'other'})['service']
+        self.assertTrue(shown['mapped'])
+        self.assertIs(shown['secret_in_sync'], False)
+        self.assertEqual(shown['secret'], '')                                      # not the service's copy (it would be wrong) and never the registry's
+        self.assertNotIn(routed, json.dumps(shown))
+        # Rotating makes both copies the same one, and then it can be shown.
+        fresh = self.app.rotate_webhook_secret('other')
+        shown = ats_api.webhook(self.app, {'name': 'other'})['service']
+        self.assertEqual((shown['secret_in_sync'], shown['secret']), (True, fresh))
+
+    async def test_a_pending_record_keeps_only_what_processing_needs(self):
+        self.add_service()
+        import ats_routing
+        body = json.dumps({'ref': 'refs/heads/main', 'after': 'a' * 40, 'repository': {'full_name': 'o/svc', 'description': 'd' * 5000},
+                           'commits': ['c' * 5000] * 20}).encode()
+        headers = {'x-hub-signature-256': sign(self.SECRET, body), 'x-github-event': 'push', 'x-github-delivery': 'pending-one', 'content-type': 'application/json'}
+        ats_routing.route(self.store, '/webhook/svc', headers, body)
+        with self.store.db() as db:
+            stored = db.execute("SELECT result FROM seen WHERE scope='webhook' AND nonce='pending-one'").fetchone()['result']
+        data = json.loads(stored)
+        self.assertEqual(set(data), {'route', 'payload', 'delivery', 'fingerprint'})
+        self.assertNotIn('secret', data['route'])
+        self.assertEqual(data['payload'], {'ref': 'refs/heads/main', 'after': 'a' * 40, 'repository': {'full_name': 'o/svc'}})
+        self.assertLess(len(stored), 1000)
 
 
 class SchemaMigrationTests(unittest.TestCase):

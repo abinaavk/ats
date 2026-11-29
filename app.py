@@ -3489,6 +3489,16 @@ def rotate_webhook_secret(name: str) -> str:
     if not db.query("SELECT 1 FROM services WHERE name=?", (name,), fetch_one=True):
         raise ValueError(f"Service '{name}' not found")
     new_secret = generate_webhook_secret()
+    # Deliveries are verified against the MAPPING's secret in the cluster registry, not the service's own copy. Change it first (and let a
+    # failure stop the rotation), otherwise GitHub, updated with the new secret, would be rejected with 401 until the mapping was fixed by hand.
+    import ats_cluster
+    try:
+        registry = ats_cluster.Store()
+        node = registry.node()
+    except Exception:
+        registry = node = None                 # no cluster registry on this install: there is no mapping to keep in step
+    if node and node['role'] == 'local':
+        registry.set_mapping_secret(node['id'], name, new_secret)
     db.query("UPDATE services SET webhook_secret=?, updated_at=CURRENT_TIMESTAMP WHERE name=?", (new_secret, name))
     audit_log("WEBHOOK_SECRET_ROTATED", name)
     return new_secret
@@ -3596,6 +3606,9 @@ async def _http_reply(writer, status: int, body: str = "") -> None:
     await writer.drain()
 
 
+_WEBHOOK_SINGLE_HEADERS = frozenset({'content-length', 'transfer-encoding', 'content-type', 'host', 'x-hub-signature-256', 'x-github-event', 'x-github-delivery'})
+
+
 async def _read_webhook_request(reader) -> Tuple[str, str, Dict[str, str], bytes]:
     """Read request line, headers and (size-limited) body. Raises _BadWebhookRequest."""
     try:
@@ -3621,7 +3634,9 @@ async def _read_webhook_request(reader) -> Tuple[str, str, Dict[str, str], bytes
             key, _, val = line.partition(":")
             key = key.strip().lower()
             if key in headers:
-                raise _BadWebhookRequest(400, "duplicate content-length")
+                if key in _WEBHOOK_SINGLE_HEADERS:
+                    raise _BadWebhookRequest(400, f"duplicate {key}")     # ambiguity here would be a request-smuggling or signature trick
+                continue                                                  # a harmless header repeated by a proxy: the first one wins
             headers[key] = val.strip()
 
     if "transfer-encoding" in headers:

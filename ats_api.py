@@ -1,5 +1,6 @@
 """Headless ATS queries and backup operations; returns JSON-serializable data."""
 import contextlib
+import hmac
 import collections
 import fcntl
 import json
@@ -125,8 +126,14 @@ def webhook(a,args):
             import ats_cluster
             store=ats_cluster.Store();node=store.node()
             with store.db() as db:
-                row=db.execute('SELECT repository FROM routes WHERE server_id=? AND service=?',(node['id'],s['name'])).fetchone()
+                row=db.execute('SELECT repository,secret FROM routes WHERE server_id=? AND service=?',(node['id'],s['name'])).fetchone()
             result['service'].update(mapped=bool(row),mapped_repository=row['repository'] if row else None)
+            # Deliveries are verified against the MAPPING's secret. The registry's secret is never reported, so when it differs from the
+            # service's own copy (a mapping made with its own fresh secret) the service's copy would be a wrong answer: report none, and why.
+            if row:
+                in_sync=hmac.compare_digest(row['secret'],result['service'].get('secret') or '')
+                result['service']['secret_in_sync']=in_sync
+                if not in_sync: result['service']['secret']=''
         except Exception:
             result['service'].update(mapped=None,mapped_repository=None)
     return result
