@@ -1022,6 +1022,29 @@ class ValidationTests(AppTestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 v(bad)
 
+    def test_repo_credentials_are_hidden_wherever_they_appear_in_a_message(self):
+        # Git prints the URL in the middle of a sentence; the redaction used to work only when the URL started the string, so a
+        # token in a failed clone reached the audit log, the deployment history and the webhook event list in full.
+        r = self.app.redact_repo_url
+        self.assertEqual(r("https://tok@github.com/o/r.git"), "https://***@github.com/o/r.git")
+        self.assertEqual(r("https://user:pass@gitlab.com/o/r"), "https://***@gitlab.com/o/r")
+        self.assertEqual(r("https://github.com/o/r.git"), "https://github.com/o/r.git")        # nothing to hide
+        self.assertEqual(r("git@github.com:o/r.git"), "git@github.com:o/r.git")
+        self.assertEqual(r(None), "")
+        text = ("Cloning into 'x'...\nfatal: unable to access 'https://ghp_SECRET@github.com/o/r.git/': 403\n"
+                "also tried HTTPS://user:pw@host.example/y and https://other@host.example/z")
+        out = r(text)
+        for leaked in ("ghp_SECRET", "user:pw", "other@"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("unable to access 'https://***@github.com/o/r.git/'", out)               # the rest of the message survives
+        self.assertEqual(r("see https://github.com/o/r@v1 for details"), "see https://github.com/o/r@v1 for details")   # '@' after a path is not a login
+
+    def test_clone_failures_and_fresh_clones_never_log_the_token(self):
+        source = inspect.getsource(self.app)
+        for needle in ("Git clone failed: {error_msg}", "Fresh clone succeeded: {svc['repo_url']}", "Git clone returned non-zero (rc={returncode}): {error_msg}"):
+            for line in (l for l in source.splitlines() if needle in l):
+                self.assertIn("redact_repo_url(", line, "unredacted: " + line.strip())
+
     def test_domain_format(self):
         v = self.app.validate_domain
         self.assertEqual(v("Api.Example.COM"), "api.example.com")
