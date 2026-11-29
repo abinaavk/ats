@@ -323,13 +323,21 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
                 user(a,['git','fetch','origin',branch],directory)
                 user(a,['git','checkout','-B',branch,'FETCH_HEAD'],directory)
             say(f'Pulling the latest code from origin/{branch}...')
-            output = step(a, 'clone', lambda: user(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory))
-            unchanged = 'Already up to date' in output or 'Already up-to-date' in output
+            try:
+                output = step(a, 'clone', lambda: user(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory))
+            except a.ServiceOpError as error:
+                if 'fast-forward' in str(error):
+                    raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
+                                           'Look at it with: git log origin/' + branch + '..HEAD, then redeploy or reset it by hand.', 'conflict') from None
+                raise
+            # Whether anything changed is decided by the commit, not by git's wording: when the branch was switched above,
+            # checkout already moved to the new code and the pull then (correctly) says "Already up to date".
+            after = user(a, ['git', 'rev-parse', 'HEAD'], directory)
+            unchanged = before == after if before and after else ('Already up to date' in output or 'Already up-to-date' in output)
             if unchanged and not rebuild and not reinstall and s.get('runtime') != 'docker':
                 ops.finish(a,record,'success',ops.commit(a,s))
                 say('Already up to date: nothing to deploy', 'success')
                 return {'ok': True, 'status': 'active' if a.check_systemd_active(name) else 'inactive', 'message': 'Already up to date', 'updated': False}
-            after = user(a, ['git', 'rev-parse', 'HEAD'], directory)
             if before and after and before != after:
                 say(f'New code pulled ({before[:7]} -> {after[:7]})')
             changed = user(a, ['git','diff','--name-only',before,'HEAD','--','requirements.txt','package.json','package-lock.json'], directory) if before else ''
