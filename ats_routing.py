@@ -135,6 +135,15 @@ async def recover(a):
         db.execute('UPDATE seen SET state=\'interrupted\' WHERE scope=\'webhook\' AND state=\'running\'')
         rows = db.execute('SELECT nonce,result FROM seen WHERE scope=\'webhook\' AND state=\'pending\'').fetchall()
     for row in rows:
-        data = json.loads(row['result'])
-        if row['nonce'] == data['delivery']:
+        try:
+            data = json.loads(row['result'])
+            if row['nonce'] != data['delivery']:
+                continue                       # the content-fingerprint twin of a delivery, not a delivery of its own
             await process(a, store, row['nonce'])
+        except Exception as exc:
+            # This runs while the daemon starts: one unreadable or failing delivery must not stop it from starting or
+            # leave the deliveries after it unrecovered. It is marked failed so an operator can see and retry it.
+            a.logger.warning('Webhook delivery %s could not be recovered: %s', str(row['nonce'])[:40], type(exc).__name__)
+            with store.db() as db:
+                db.execute("UPDATE seen SET state='failed', result=? WHERE scope='webhook' AND nonce=?",
+                           (json.dumps({'error': 'could not be recovered after a restart: ' + type(exc).__name__}), row['nonce']))

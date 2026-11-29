@@ -80,11 +80,17 @@ def update_one(name, directory, branch=None):
     if not git_ok(directory, 'merge-base', '--is-ancestor', before, incoming):
         raise UpdateError(f'{name}: this checkout has commits that {target} does not; it cannot be fast-forwarded')
     commits = git(directory, 'log', '--format=%s', f'{before}..{incoming}', '-n', '10').splitlines()
-    git(directory, 'checkout', '--quiet', '--detach', incoming) if detached else git(directory, 'merge', '--ff-only', '--quiet', incoming)
+    if detached:
+        git(directory, 'checkout', '--quiet', '--detach', incoming)
+    else:
+        git(directory, 'merge', '--ff-only', '--quiet', incoming)
     try:
         check_code(name, directory)
     except (UpdateError, subprocess.SubprocessError) as exc:
-        git(directory, 'checkout', '--quiet', '--detach', before) if detached else git(directory, 'reset', '--quiet', '--hard', before)
+        if detached:
+            git(directory, 'checkout', '--quiet', '--detach', before)
+        else:
+            git(directory, 'reset', '--quiet', '--hard', before)
         raise UpdateError(f'{name}: {exc}; the previous version was restored') from None
     ats_status.forget()
     return {'changed': True, 'before': before[:7], 'after': incoming[:7], 'commits': commits, 'detached': detached}
