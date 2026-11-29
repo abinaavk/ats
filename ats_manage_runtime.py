@@ -768,11 +768,22 @@ def install_dependency(a, args):
         if not manager:
             raise a.ServiceOpError(f"No supported package manager (apt or dnf) was found. Install {spec['label']} on this server manually.", 'unsupported')
         packages = spec[manager]
-        env = dict(os.environ, DEBIAN_FRONTEND='noninteractive', LC_ALL='C', PATH=SAFE_PATH)
+        # needrestart (installed by default on Ubuntu Server) restarts "outdated" services after an apt run when it is not
+        # interactive. One of them is the ATS service this very install is running inside, which would kill the install in
+        # the middle of dpkg and drop the API (a 502 through the tunnel) until it came back. List-only mode and a suspend
+        # flag keep it from restarting anything; the operator can restart services afterwards on purpose.
+        env = dict(os.environ, DEBIAN_FRONTEND='noninteractive', LC_ALL='C', PATH=SAFE_PATH, NEEDRESTART_MODE='l', NEEDRESTART_SUSPEND='1')
+
+        def isolated(argv):
+            """Run the package manager in its own systemd scope, outside the ATS unit's control group, so restarting the ATS
+            service while it works cannot kill it half-way through dpkg. Without systemd (containers, minimal images) it runs directly."""
+            if shutil.which('systemd-run', path=SAFE_PATH) and os.path.isdir('/run/systemd/system'):
+                return ['systemd-run', '--scope', '--quiet', '--collect', '--description=ATS package install', '--'] + argv
+            return argv
 
         def stream(argv, timeout):
             tail = collections.deque(maxlen=12)
-            process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, env=env)
+            process = subprocess.Popen(isolated(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, env=env)
             timer = threading.Timer(timeout, process.kill)
             timer.start()
             try:
@@ -785,15 +796,30 @@ def install_dependency(a, args):
             finally:
                 timer.cancel()
             if code:
+                joined = ' '.join(tail).lower()
+                if 'dpkg was interrupted' in joined or 'dpkg --configure -a' in joined:
+                    raise a.ServiceOpError('A previous package installation on this server was interrupted. Run "sudo dpkg --configure -a" there, then try again.', 'busy')
                 if any('lock' in line.lower() for line in tail):
                     raise a.ServiceOpError('The package manager is busy (another update is running). Try again in a few minutes.', 'busy')
                 raise a.ServiceOpError(f'{argv[0]} failed (exit {code}): ' + ' | '.join(list(tail)[-3:]))
 
+        def prepare():
+            # A broken third-party repository (expired key, offline mirror) makes `apt-get update` exit non-zero even though
+            # the package lists we need are fine; that must not block the install, only be reported.
+            try:
+                stream(['apt-get', 'update', '-qq', '-o', 'Acquire::Retries=2'], 300)
+            except a.ServiceOpError as error:
+                if getattr(error, 'code', '') == 'busy':
+                    raise
+                warnings.append('The package lists could not be fully refreshed (' + str(error)[:160] + '); installing from the lists already on this server.')
         if manager == 'apt':
-            step(a, 'prepare', lambda: stream(['apt-get', 'update', '-qq'], 300))
+            step(a, 'prepare', prepare)
         else:
             step(a, 'prepare', lambda: None)
-        install = ['apt-get', 'install', '-y', '--no-install-recommends'] if manager == 'apt' else ['dnf', 'install', '-y']
+        # Wait for another apt/dpkg run (unattended-upgrades often holds the lock for minutes) instead of failing at once,
+        # and never stop to ask about a changed config file.
+        install = (['apt-get', 'install', '-y', '--no-install-recommends', '-o', 'DPkg::Lock::Timeout=300',
+                    '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold'] if manager == 'apt' else ['dnf', 'install', '-y'])
         step(a, 'install', lambda: stream(install + packages, 1500))
         if name == 'docker':
             def enable():
