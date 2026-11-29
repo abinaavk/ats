@@ -27,6 +27,9 @@ exit 0
 
 APT = '''#!/bin/sh
 echo "apt-get $*" >> "$FAKE_STATE/calls.log"
+echo "env NEEDRESTART_MODE=$NEEDRESTART_MODE NEEDRESTART_SUSPEND=$NEEDRESTART_SUSPEND DEBIAN_FRONTEND=$DEBIAN_FRONTEND" >> "$FAKE_STATE/calls.log"
+if [ "$FAKE_APT_FAIL" = update ] && [ "$1" = update ]; then echo "E: The repository 'http://ppa.example/ubuntu' is no longer signed." >&2; exit 100; fi
+if [ "$FAKE_APT_FAIL" = interrupted ] && [ "$1" = install ]; then echo "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem." >&2; exit 100; fi
 if [ "$FAKE_APT_FAIL" = lock ]; then echo "E: Could not get lock /var/lib/dpkg/lock-frontend" >&2; exit 100; fi
 if [ "$FAKE_APT_FAIL" = net ]; then echo "E: Failed to fetch http://deb.example/pool" >&2; exit 100; fi
 if [ "$1" = install ]; then
@@ -71,7 +74,10 @@ class Base(unittest.TestCase):
         mock.patch.dict(os.environ, {'FAKE_BIN': str(self.bin), 'PATH': isolated}).start()
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(runtime, 'SAFE_PATH', isolated).start()
-        for dangerous in ('systemctl', 'apt-get', 'dnf', 'usermod', 'docker', 'rclone', 'cloudflared'):
+        for dangerous in ('systemctl', 'apt-get', 'dnf', 'usermod', 'docker', 'rclone', 'cloudflared', 'systemd-run'):
+            if dangerous == 'systemd-run':
+                self.assertIsNone(shutil.which(dangerous, path=os.environ['PATH']), 'tests must never reach the host systemd-run')
+                continue
             self.assertEqual(shutil.which(dangerous, path=os.environ['PATH']), str(self.bin / dangerous), f'tests must never reach the host {dangerous}')
         # Start from "nothing optional is installed"; individual tests install or remove what they need.
         for name in ('docker', 'rclone', 'dnf'):
@@ -404,7 +410,7 @@ class InstallTests(Base):
         self.assertEqual((result['installed'], result['version']), (True, 'Docker version 27.0.0'))
         calls = self.env.calls()
         self.assertIn('apt-get update -qq', calls)
-        self.assertIn('apt-get install -y --no-install-recommends docker.io', calls)
+        self.assertRegex(calls, r'apt-get install -y --no-install-recommends .*docker\.io')
         self.assertIn('systemctl enable --now docker', calls)
         self.assertIn(f'usermod -aG docker {self.a.SERVICE_USER}', calls)
         self.assertEqual([i for i, s in self.steps() if s == 'start'], ['prepare', 'install', 'enable', 'access', 'verify'])
@@ -434,6 +440,48 @@ class InstallTests(Base):
         with self.assertRaisesRegex(self.a.ServiceOpError, 'Failed to fetch'):
             self.install('rclone', FAKE_APT_FAIL='net')
         self.assertFalse((self.bin / 'docker').exists())
+
+    def test_the_install_cannot_restart_the_service_it_runs_inside(self):
+        # needrestart would otherwise restart the ATS unit (and kill this install mid-dpkg, dropping the API) after apt finishes.
+        self.install('docker')
+        calls = self.env.calls()
+        self.assertEqual(calls.count('env NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive'), 2)     # update and install
+        self.assertNotIn('systemctl restart', calls)
+        self.assertNotIn('systemctl daemon-reexec', calls)
+
+    def test_a_dpkg_lock_is_waited_for_and_config_prompts_never_block(self):
+        self.install('rclone')
+        install_line = [line for line in self.env.calls().splitlines() if line.startswith('apt-get install')][0]
+        for option in ('DPkg::Lock::Timeout=300', 'Dpkg::Options::=--force-confdef', 'Dpkg::Options::=--force-confold', '-y', '--no-install-recommends'):
+            self.assertIn(option, install_line)
+
+    def test_a_broken_unrelated_repository_does_not_block_the_install(self):
+        result = self.install('docker', FAKE_APT_FAIL='update')
+        self.assertTrue(result['installed'])
+        self.assertTrue(any('package lists could not be fully refreshed' in w and 'no longer signed' in w for w in result['warnings']), result['warnings'])
+        self.assertIn('install', [i for i, s in self.steps() if s == 'done'])
+
+    def test_an_interrupted_dpkg_says_exactly_what_to_run(self):
+        with self.assertRaisesRegex(self.a.ServiceOpError, 'sudo dpkg --configure -a') as caught:
+            self.install('docker', FAKE_APT_FAIL='interrupted')
+        self.assertEqual(caught.exception.code, 'busy')
+        self.assertFalse((self.bin / 'docker').exists())
+
+    def test_with_systemd_the_install_runs_in_its_own_scope_and_without_it_directly(self):
+        self.put('systemd-run', '#!/bin/sh\necho "systemd-run $*" >> "$FAKE_STATE/calls.log"\nwhile [ "$1" != "--" ]; do shift; done; shift\nexec "$@"\n')
+        real_isdir = os.path.isdir
+        with mock.patch.object(runtime.os.path, 'isdir', lambda path: True if path == '/run/systemd/system' else real_isdir(path)):
+            result = self.install('docker')
+        self.assertTrue(result['installed'])
+        calls = self.env.calls().splitlines()
+        scoped = [line for line in calls if line.startswith('systemd-run')]
+        self.assertEqual(len(scoped), 2)                                                   # update and install
+        self.assertTrue(all('--scope' in line and '--collect' in line for line in scoped))
+        self.assertLess(calls.index(scoped[0]), calls.index('apt-get update -qq -o Acquire::Retries=2'))
+        (self.bin / 'systemd-run').unlink()
+        (self.bin / 'docker').unlink()
+        self.assertTrue(self.install('docker')['installed'])
+        self.assertEqual(len([line for line in self.env.calls().splitlines() if line.startswith('systemd-run')]), 2)   # no new scoped calls
 
     def test_an_unsupported_system_says_to_install_manually(self):
         with mock.patch.object(runtime, 'package_manager', lambda: None):
