@@ -177,6 +177,21 @@ class NotifyTests(Base):
             with self.assertRaises(ValueError, msg=bad):
                 ats_notify.validate({'watch': bad})
 
+    def test_sections_of_the_wrong_type_are_a_clear_error_never_a_crash(self):
+        for section in ('ntfy', 'telegram', 'webhook', 'enabled', 'thresholds', 'watch'):
+            for bad in (True, 5, 1.5, 'text', ['a'], ['a'] * 20):
+                with self.assertRaisesRegex(ValueError, f'{section} must be an object', msg=(section, bad)):
+                    ats_notify.validate({section: bad})
+                with self.assertRaises(ValueError, msg=(section, bad)):
+                    ats_notify.save(self.store, {section: bad})
+        for empty in (None, '', [], {}):                                  # "nothing set" in any of its spellings is fine
+            self.assertEqual(ats_notify.validate({'ntfy': empty, 'enabled': empty, 'thresholds': empty, 'watch': empty})['enabled'],
+                             {'ntfy': False, 'telegram': False, 'webhook': False})
+        for bad in ({'ntfy': {'url': ['x']}}, {'ntfy': {'token': 5}}, {'telegram': {'chat_id': [1]}}, {'enabled': {'ntfy': [1]}}, {'thresholds': {'disk': [1]}},
+                    {'thresholds': {'disk': {'a': 1}}}):
+            with self.assertRaises(ValueError, msg=bad):
+                ats_notify.validate(bad)
+
     def test_redirects_are_not_followed(self):
         self.assertIsNone(ats_notify.NoRedirect().redirect_request(None, None, 302, 'x', {}, 'https://elsewhere.example.com'))
 
@@ -340,6 +355,31 @@ class FleetTests(Base):
         self.assertEqual(self.sent, [])
         self.store.connection('b' * 32, 'disconnect')
         self.assertEqual(ats_fleet.snapshot(self.store, probe=self.probe, local=lambda: self.data())['b' * 32]['status'], 'disabled')
+
+    def test_slow_probes_run_together_and_a_crashing_probe_costs_only_that_server(self):
+        import threading, time as real_time
+        with mock.patch.object(cluster.Store, '_verified', return_value={}):
+            for index in range(2, 6):
+                self.store.pair(f'{index}' * 32, f'Extra {index}', f'https://g{index}.example.com', f'{index}' * 64)
+        started, lock = [], threading.Lock()
+
+        def slow(server):
+            with lock:
+                started.append(server['id'])
+            real_time.sleep(0.4)
+            if server['id'] == '3' * 32:
+                raise RuntimeError('boom')                                   # an unexpected error, not a TransportError
+            return True, self.data(), None
+        t0 = real_time.monotonic()
+        ats_fleet.cycle(self.store, now=0, probe=slow, send=lambda *a: {}, local=lambda: self.data())
+        elapsed = real_time.monotonic() - t0
+        self.assertEqual(len(started), 5)
+        self.assertLess(elapsed, 1.5, 'five 0.4 s probes must overlap, not add up to 2 s')
+        state = self.store.kv_get('fleet_state')
+        self.assertEqual(state['3' * 32]['fails'], 1)
+        self.assertIn('RuntimeError', state['3' * 32]['error'])
+        self.assertTrue(all(state[k]['status'] == 'up' for k in ('b' * 32, '2' * 32, '4' * 32, '5' * 32)))
+        self.assertEqual(len(ats_fleet.snapshot(self.store, probe=slow, local=lambda: self.data())), 6)    # the Refresh path survives it too
 
     def test_removed_servers_leave_no_state_behind(self):
         self.run_cycle(0)

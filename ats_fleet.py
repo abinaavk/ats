@@ -59,6 +59,25 @@ def resources(entry, name, data, thresholds):
     return found
 
 
+def safely(probe, server):
+    """One server's check, whatever happens: an unexpected error is that server's failure, never the whole cycle's."""
+    try:
+        return probe(server)
+    except Exception as exc:
+        return False, None, f'The check could not run: {type(exc).__name__}'
+
+
+def probe_all(store, summaries, probe, workers=4):
+    """Check every connected Global at once, so a few unreachable ones cannot push a cycle past its interval."""
+    from concurrent.futures import ThreadPoolExecutor
+    ids = [s['id'] for s in summaries if not s['local'] and s['paired'] and s['connected'] and not s['revocation_pending']]
+    if not ids:
+        return {}
+    servers = {sid: store.server(sid) for sid in ids}
+    with ThreadPoolExecutor(max_workers=min(workers, len(ids))) as pool:
+        return dict(zip(ids, pool.map(lambda sid: safely(probe, servers[sid]), ids)))
+
+
 def watches(entry, name, data, watch):
     """Things a server's own collector found: newly failed systemd units and newly raised alerts, and when they clear.
 
@@ -102,8 +121,10 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         events.append({'at': now, 'server_id': server_id, 'name': name, 'kind': kind, 'message': message})
         announcements.append((kind, name, message))
 
+    summaries = store.servers()
+    probed = probe_all(store, summaries, probe)
     seen = set()
-    for summary in store.servers():
+    for summary in summaries:
         sid, name = summary['id'], summary['name']
         seen.add(sid)
         entry = state.setdefault(sid, {'status': 'unknown', 'fails': 0, 'since': now, 'last_alert': 0})
@@ -120,7 +141,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         if not summary['paired'] or not summary['connected'] or summary['revocation_pending']:
             entry.update(status='disabled', fails=0, error=None)
             continue
-        ok, data, error = probe(store.server(sid))
+        ok, data, error = probed[sid]
         if ok:
             was = entry['status']
             entry.update(fails=0, last_ok=now, error=None, metrics=compact(data, now))
@@ -173,7 +194,7 @@ def snapshot(store, probe=probe, local=None, workers=4, now=None, ops_db=None):
         else:
             jobs.append(sid)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for sid, (ok, data, error) in zip(jobs, pool.map(lambda sid: probe(store.server(sid)), jobs)):
+        for sid, (ok, data, error) in zip(jobs, pool.map(lambda sid: safely(probe, store.server(sid)), jobs)):
             result[sid] = {'status': 'up' if ok else 'down', 'error': error, 'metrics': compact(data, now) if ok else None}
     return result
 
