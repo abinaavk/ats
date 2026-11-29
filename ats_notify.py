@@ -48,7 +48,15 @@ def validate(config):
     if not isinstance(config, dict):
         raise ValueError('Settings must be an object')
     result = json.loads(json.dumps(DEFAULT))
-    ntfy, telegram, webhook = (config.get(k) or {} for k in ('ntfy', 'telegram', 'webhook'))
+
+    def section(key):
+        value = config.get(key)
+        if value is None or value == '' or value == [] or value == {}:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError(f'{key} must be an object')
+        return value
+    ntfy, telegram, webhook = (section(k) for k in ('ntfy', 'telegram', 'webhook'))
     if ntfy.get('url'):
         result['ntfy']['url'] = _https(ntfy['url'], 'The ntfy address')
     if ntfy.get('token'):
@@ -65,21 +73,20 @@ def validate(config):
         result['telegram']['chat_id'] = str(telegram['chat_id'])
     if webhook.get('url'):
         result['webhook']['url'] = _https(webhook['url'], 'The webhook address')
-    enabled = config.get('enabled') or {}
+    enabled = section('enabled')
     for channel in result['enabled']:
         value = enabled.get(channel, False)
         if not isinstance(value, bool):
             raise ValueError(f'enabled.{channel} must be true or false')
         result['enabled'][channel] = value
-    limits = config.get('thresholds') or {}
+    limits = section('thresholds')
     for key, low, high in (('failures', 1, 20), ('disk', 50, 99), ('memory', 50, 99)):
         value = limits.get(key, DEFAULT['thresholds'][key])
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
             raise ValueError(f'The {key} threshold must be between {low} and {high}')
         result['thresholds'][key] = value
-    watch = config.get('watch') or {}
-    if not isinstance(watch, dict):
-        raise ValueError('watch must be an object')
+    watch = section('watch')
+
     kinds = watch.get('kinds', DEFAULT['watch']['kinds'])
     if not isinstance(kinds, list) or any(k not in KINDS for k in kinds) or len(set(kinds)) != len(kinds):
         raise ValueError('Choose alert kinds from: ' + ', '.join(KINDS))
@@ -127,7 +134,7 @@ def save(store, incoming):
     merged = json.loads(json.dumps(incoming if isinstance(incoming, dict) else {}))
     for channel, fields in SECRET_FIELDS.items():
         for field in fields:
-            if (merged.get(channel) or {}).get(field) == MASK:
+            if isinstance(merged.get(channel), dict) and merged[channel].get(field) == MASK:
                 merged[channel][field] = current[channel][field]
     clean = validate(merged)
     store.kv_set('notify', clean)
