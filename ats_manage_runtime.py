@@ -378,17 +378,24 @@ def configure(a, args):
         restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env'))
         columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update')
         active = a.check_systemd_active(name)
+        created_dns = False
         try:
             if new['repo_url'] != old['repo_url']: user(a,['git','remote','set-url','origin',new['repo_url']],directory)
             if 'env' in args: write_env(a, new, args['env'])
             atomic(a._unit_path(name), unit(a,new), 0o644)
-            if new['domain'] != old['domain']: a.cloudflare.remove_route(old['domain'])
-            if new['domain'] != old['domain'] or new['port'] != old['port']: a.cloudflare.add_route(new['domain'],new['port'])
+            if new['domain'] != old['domain']: a.cloudflare.remove_route(old['domain'], dns=False)      # old DNS record stays until success
+            if new['domain'] != old['domain'] or new['port'] != old['port']:
+                created_dns = a.cloudflare.add_route(new['domain'],new['port'], dns=new['domain'] != old['domain']) == 'created'    # a port change never depends on DNS
             a.run_root(['systemctl','daemon-reload'])
             if restart and active: a._systemctl_and_verify('restart',name)
             sql(a, 'UPDATE services SET '+','.join(k+'=?' for k in columns)+',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(new[k] for k in columns)+(name,))
             a.audit_log('CONFIG_UPDATE', name, {'fields': sorted(set(args)-{'name'})})
+            if new['domain'] != old['domain']:
+                warning = a.cloudflare.remove_dns(old['domain'])        # the rename worked: the old name's record is now dead weight
+                if warning: getattr(a, 'api_log', lambda *x: None)(warning, 'warning')
         except Exception:
+            if created_dns:
+                a.cloudflare.remove_dns(new['domain'])                  # undo the record this change created
             if new['repo_url'] != old['repo_url']:
                 try: user(a,['git','remote','set-url','origin',old['repo_url']],directory)
                 except Exception: pass
@@ -411,6 +418,48 @@ def configure(a, args):
         return detail
 
 
+DNS_OPS = {'cloudflare.dns.get', 'cloudflare.dns.set', 'cloudflare.dns.clear', 'cloudflare.dns.check'}
+
+
+def dns_ops(a, op, args):
+    """The Cloudflare API token for DNS records. The token is stored in ATS's root-only config file and is never returned."""
+    import ats_dns
+    if op == 'cloudflare.dns.get':
+        client = a.cloudflare.dns_client()
+        target = error = None
+        if client is not None:
+            try: target = client.target()
+            except ats_dns.DnsError as exc: error = str(exc)
+        return {'configured': client is not None, 'target': target, 'target_error': error}
+    if op == 'cloudflare.dns.check':
+        client = a.cloudflare.dns_client()
+        if client is None: return {'configured': False, 'domains': []}
+        services = [dict(s) for s in a.db.query('SELECT name,domain FROM services ORDER BY name', fetch_all=True)]
+        rows = []
+        for s in services[:200]:
+            state, detail = client.check(s['domain'])
+            rows.append({'name': s['name'], 'domain': s['domain'], 'state': state, 'detail': detail})
+        return {'configured': True, 'domains': rows}
+    if set(args) - {'token'}: raise ValueError('Unknown field')
+    with global_lock(a):
+        cfg = a._ats_load_config_file()
+        if op == 'cloudflare.dns.clear':
+            cfg.pop('cloudflare_api_token', None); a._ats_save_config_file(cfg)
+            a.audit_log('CLOUDFLARE_DNS_TOKEN_CLEARED', 'SYSTEM')
+            return {'configured': False}
+        token = ats_dns.validate_token(args.get('token'))
+        probe = ats_dns.Client(token, a.CLOUDFLARE_CONFIG)
+        try:
+            zones = probe.zones()
+            if not zones: raise ats_dns.DnsError('The token is valid but cannot see any Cloudflare zone. Give it Zone > Zone > Read for your domains.')
+            probe.call('GET', '/zones/%s/dns_records' % zones[0]['id'], {'per_page': 1})     # proves DNS read access; DNS edit is proven on first use
+        except ats_dns.DnsError as exc:
+            raise a.ServiceOpError(str(exc), 'validation')
+        cfg['cloudflare_api_token'] = token; a._ats_save_config_file(cfg)
+        a.audit_log('CLOUDFLARE_DNS_TOKEN_SET', 'SYSTEM', {'zones': len(zones)})
+        return {'configured': True, 'zones': sorted(z['name'] for z in zones)[:50], 'edit_checked': False}
+
+
 def cloudflare(a, op, args):
     with global_lock(a):
         with open(a.CLOUDFLARE_CONFIG) as stream: config = a.yaml.safe_load(stream)
@@ -422,7 +471,7 @@ def cloudflare(a, op, args):
             owner = owners.get(entry.get('hostname'))
             routes.append(dict(entry, owner=owner['name'] if owner else None, ok=bool(owner and entry.get('service') in (f'http://localhost:{owner["port"]}',f'http://127.0.0.1:{owner["port"]}'))))
         if op == 'cloudflare.status':
-            return {'service':a.CLOUDFLARED_SERVICE,'active':a.check_systemd_active(a.CLOUDFLARED_SERVICE),'config_path':a.CLOUDFLARE_CONFIG,'routes':routes,'missing':[s['name'] for s in services if not any(r.get('hostname')==s['domain'] for r in routes)],'orphans':[]}
+            return {'service':a.CLOUDFLARED_SERVICE,'active':a.check_systemd_active(a.CLOUDFLARED_SERVICE),'config_path':a.CLOUDFLARE_CONFIG,'routes':routes,'missing':[s['name'] for s in services if not any(r.get('hostname')==s['domain'] for r in routes)],'orphans':[],'dns':{'configured':a.cloudflare.dns_client() is not None}}
         if op == 'cloudflare.restart':
             a.restart_cloudflared_resilient(); a.audit_log('CLOUDFLARE_RESTART','SYSTEM')
             return {'active':a.check_systemd_active(a.CLOUDFLARED_SERVICE)}
@@ -433,10 +482,19 @@ def cloudflare(a, op, args):
         for s in services:
             found = next((r for r in routes if r.get('hostname')==s['domain']),None)
             if not found or not found['ok']:
-                a.cloudflare.add_route(s['domain'],s['port'])
+                a.cloudflare.add_route(s['domain'],s['port'],dns=False)
                 (fixed if found else added).append(s['domain'])
-        a.audit_log('CLOUDFLARE_SYNC','SYSTEM',{'added':added,'fixed':fixed})
-        return {'added':added,'fixed':fixed,'removed':[]}
+        dns = None
+        if a.cloudflare.dns_client() is not None:
+            dns = {'created': [], 'fixed': [], 'problems': []}
+            for s in services:      # one bad record must not stop the others
+                try:
+                    outcome = a.cloudflare.ensure_dns(s['domain'])
+                    if outcome in ('created','fixed'): dns[outcome].append(s['domain'])
+                except Exception as exc:
+                    dns['problems'].append({'domain': s['domain'], 'error': str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__})
+        a.audit_log('CLOUDFLARE_SYNC','SYSTEM',{'added':added,'fixed':fixed,'dns':dns})
+        return {'added':added,'fixed':fixed,'removed':[],'dns':dns}
 
 
 GONE = re.compile(r'not loaded|not-found|not found|does not exist|no such (file|unit|container|image)|could not be found|unknown (unit|container)', re.I)
@@ -500,7 +558,8 @@ def delete(a, args):
 
         def route():
             try:
-                a.cloudflare.remove_route(s['domain'])
+                dns_warning = a.cloudflare.remove_route(s['domain'])
+                if dns_warning: warn(dns_warning)
             except Exception as exc:
                 warn(f"The Cloudflare route for {s['domain']} was not removed ({str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__}). "
                      'The service is deleted anyway; run Cloudflare sync or edit the tunnel config to drop the route.')
@@ -844,6 +903,7 @@ def install_dependency(a, args):
 
 
 def run(a, op, args):
+    if op in DNS_OPS: return dns_ops(a, op, args)
     if op not in {'cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore','system.install','cloudflare.status','cloudflare.sync','cloudflare.restart','services.deploy','services.delete','services.config.set','services.resources','services.action','webhook.test','services.redeploy'}:
         raise a.ServiceOpError('Unsupported operation','unsupported')
     if op in ('cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore'): return cloudflare_file(a,op,args)

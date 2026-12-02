@@ -1260,8 +1260,49 @@ class CloudflareManager:
             except Exception:
                 pass
 
-    def add_route(self, domain: str, port: int):
-        """Add new route to Cloudflare Tunnel"""
+    # ── DNS (optional: only when a Cloudflare API token is stored; see ats_dns.py) ──
+    def dns_client(self):
+        import ats_dns
+        return ats_dns.client(_ats_load_config_file(), self.config_path)
+
+    def ensure_dns(self, domain: str):
+        """Create/repair the tunnel CNAME for `domain`. Returns 'created'/'fixed'/'exists'/'unmanaged', or None when no token is stored.
+        Raises ats_dns.DnsError when Cloudflare refuses or the name already holds a different record."""
+        client = self.dns_client()
+        if client is None:
+            return None
+        outcome = client.ensure(domain)
+        if outcome == 'unmanaged':
+            logger.warning(f"DNS for {domain} left to you: the Cloudflare token cannot see a zone for it")
+        else:
+            logger.info(f"Cloudflare DNS for {domain}: {outcome}")
+        return outcome
+
+    def remove_dns(self, domain: str):
+        """Best-effort removal of the tunnel CNAME. A DNS problem must never block deleting a service, so this never raises:
+        it returns a warning to show the operator, or None."""
+        try:
+            client = self.dns_client()
+            if client is None:
+                return None
+            state, message = client.remove(domain)
+            if state == 'removed':
+                logger.info(f"Cloudflare DNS record removed: {domain}")
+            elif state == 'kept':
+                logger.warning(message)
+                return f"DNS record not removed: {message}."
+            elif state == 'unmanaged':
+                logger.info(f"DNS for {domain} not touched: {message}")
+            return None
+        except Exception as e:
+            logger.warning(f"Cloudflare DNS removal failed for {domain}: {e}")
+            first = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+            return f"The DNS record for {domain} was not removed ({first}). Delete it in the Cloudflare dashboard."
+
+    def add_route(self, domain: str, port: int, dns: bool = True):
+        """Add the tunnel route and, when a Cloudflare token is stored, its DNS record.
+        Returns the DNS outcome ('created', ...) or None. If DNS fails the route change is rolled back and the error raised."""
+        changed = False
         try:
             self._backup_config()
 
@@ -1274,35 +1315,48 @@ class CloudflareManager:
             ingress = config['ingress']
 
             existing_route = next((r for r in ingress if r.get('hostname') == domain), None)
-            if existing_route:
-                if existing_route.get('service') == f'http://localhost:{port}':
-                    logger.info(f"Route {domain} already exists and is correct")
-                    return
-                else:
+            if existing_route and existing_route.get('service') == f'http://localhost:{port}':
+                logger.info(f"Route {domain} already exists and is correct")
+            else:
+                if existing_route:
                     logger.info(f"Updating existing route {domain} to port {port}")
                     existing_route['service'] = f'http://localhost:{port}'
-            else:
-                new_rule = {'hostname': domain, 'service': f'http://localhost:{port}'}
-                catch_all_idx = next((i for i, r in enumerate(ingress) if r.get('service') == 'http_status:404'), -1)
-
-                if catch_all_idx != -1:
-                    ingress.insert(catch_all_idx, new_rule)
                 else:
-                    ingress.append(new_rule)
+                    new_rule = {'hostname': domain, 'service': f'http://localhost:{port}'}
+                    catch_all_idx = next((i for i, r in enumerate(ingress) if r.get('service') == 'http_status:404'), -1)
 
-            with open(self.config_path, 'w') as f:
-                yaml.dump(config, f, sort_keys=False, default_flow_style=False)
+                    if catch_all_idx != -1:
+                        ingress.insert(catch_all_idx, new_rule)
+                    else:
+                        ingress.append(new_rule)
 
-            restart_cloudflared_resilient()
-            logger.info(f"Cloudflare route added: {domain} -> {port}")
+                with open(self.config_path, 'w') as f:
+                    yaml.dump(config, f, sort_keys=False, default_flow_style=False)
+
+                changed = True
+                restart_cloudflared_resilient()
+                logger.info(f"Cloudflare route added: {domain} -> {port}")
 
         except Exception as e:
             logger.error(f"Cloudflare add route failed: {e}")
             self._restore_config()
             raise
 
-    def remove_route(self, domain: str):
-        """Remove route from Cloudflare Tunnel"""
+        if not dns:
+            return None
+        try:
+            return self.ensure_dns(domain)
+        except Exception as e:
+            logger.error(f"Cloudflare DNS failed for {domain}: {e}")
+            if changed:
+                self._restore_config()      # no half-configured service: the route goes back to how it was
+            raise
+
+    def remove_route(self, domain: str, dns: bool = True):
+        """Remove the route from the tunnel and, unless dns=False, its DNS record.
+        Returns a warning about the DNS record (to show the operator) or None. Pass dns=False when the same name is about to be
+        added again (port change) or when the record must survive until a larger change succeeds (domain change)."""
+        route_error = None
         try:
             self._backup_config()
 
@@ -1317,18 +1371,22 @@ class CloudflareManager:
 
             if len(config['ingress']) == original_count:
                 logger.warning(f"Route {domain} not found")
-                return
+            else:
+                with open(self.config_path, 'w') as f:
+                    yaml.dump(config, f, sort_keys=False, default_flow_style=False)
 
-            with open(self.config_path, 'w') as f:
-                yaml.dump(config, f, sort_keys=False, default_flow_style=False)
-
-            restart_cloudflared_resilient()
-            logger.info(f"Cloudflare route removed: {domain}")
+                restart_cloudflared_resilient()
+                logger.info(f"Cloudflare route removed: {domain}")
 
         except Exception as e:
             logger.error(f"Cloudflare remove route failed: {e}")
             self._restore_config()
-            raise
+            route_error = e
+
+        warning = self.remove_dns(domain) if dns else None
+        if route_error is not None:
+            raise route_error
+        return warning
 
 cloudflare = CloudflareManager(CLOUDFLARE_CONFIG)
 
@@ -1981,8 +2039,10 @@ async def deploy_service_async():
 
             if domain:
                 try:
-                    cloudflare.remove_route(domain)
+                    dns_warning = cloudflare.remove_route(domain)
                     print_status("Cloudflare route removed", "success")
+                    if dns_warning:
+                        print_status(dns_warning, "warning")
                 except Exception as cf_err:
                     print_status(f"Cloudflare cleanup warning: {cf_err}", "warning")
 
@@ -2265,8 +2325,10 @@ async def destroy_service():
 
     print_status("REMOVING CLOUDFLARE ROUTE", "info")
     try:
-        cloudflare.remove_route(svc['domain'])
+        dns_warning = cloudflare.remove_route(svc['domain'])
         print_status("Route removed", "success")
+        if dns_warning:
+            print_status(dns_warning, "warning")
     except Exception as e:
         logger.warning(f"[{name}] Cloudflare route removal warning (continuing): {e}")
         print_status(f"Cloudflare route removal warning (continuing): {e}", "warning")
@@ -2891,8 +2953,8 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
             log(f"Migrating {name} from {cur['port']} to {new_port}...")
             _systemctl("stop", name)
             try:
-                cloudflare.remove_route(cur['domain'])
-                cloudflare.add_route(cur['domain'], new_port)
+                cloudflare.remove_route(cur['domain'], dns=False)      # the same name is added again below; its DNS record stays
+                cloudflare.add_route(cur['domain'], new_port, dns=False)     # a port change never depends on DNS
 
                 _rewrite_unit(name, lambda c: c
                               .replace(f"--bind 127.0.0.1:{cur['port']}", f"--bind 127.0.0.1:{new_port}")
@@ -2914,7 +2976,7 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
         # ---- domain swap ----
         if new_domain is not None:
             log(f"Swapping domain for {name} from {cur['domain']} to {new_domain}...")
-            cloudflare.remove_route(cur['domain'])
+            cloudflare.remove_route(cur['domain'], dns=False)          # keep the old DNS record until the swap has succeeded
             cloudflare.add_route(new_domain, cur['port'])
 
             # Documentation line in the generated unit file only.
@@ -2924,6 +2986,9 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
             run_root(["systemctl", "daemon-reload"])
             audit_log("CONFIG_DOMAIN", name, {"old_domain": cur['domain'], "new_domain": new_domain})
             log("Domain swap successful", "success")
+            old_dns_warning = cloudflare.remove_dns(cur['domain'])
+            if old_dns_warning:
+                log(old_dns_warning, "warning")
             cur['domain'] = new_domain
             changed.append("domain")
 

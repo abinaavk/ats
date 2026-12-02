@@ -63,6 +63,7 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
 - Cloudflare sync repairs current service routes and preserves unrelated routes
   and catch-all rules. Unowned routes require manual review rather than automatic
   deletion.
+- With a Cloudflare API token stored, deploy and delete also create and remove the service's DNS record ([docs/cloudflare-dns.md](docs/cloudflare-dns.md)); it never overwrites a record pointing elsewhere.
 
 ## Tests
 
