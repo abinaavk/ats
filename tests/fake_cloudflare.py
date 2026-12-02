@@ -1,0 +1,134 @@
+"""An in-memory Cloudflare API on 127.0.0.1 for tests. The real Cloudflare API is never contacted.
+
+Implements only what ATS uses: list zones (paginated), list/create/patch/delete DNS records. It enforces the bearer token, can deny
+reads or edits per token, injects failures, and records every request so a test can prove what was (and was not) sent.
+"""
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+TOKEN = 'T' * 40
+
+
+class FakeCloudflare:
+    def __init__(self, zones=('example.com',), token=TOKEN):
+        self.token = token
+        self.zones = {name: 'zone-%d' % i for i, name in enumerate(zones, 1)}
+        self.records = []                    # dicts with id, zone, type, name, content, proxied, comment
+        self.requests = []                   # (method, path-with-query, authorization header)
+        self.page_size = 50
+        self.allow_read = True
+        self.allow_edit = True
+        self.fail = {}                       # 'POST'/'DELETE'/'GET'/'PATCH' -> HTTP status to answer with
+        self.after_list = None               # callable run after a records listing (to simulate a race)
+        self._next = 0
+        self._lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, status, body, headers=None):
+                raw = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _handle(self, method):
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length) or b'{}') if length else {}
+                with outer._lock:
+                    outer.requests.append((method, self.path, self.headers.get('Authorization')))
+                    status, payload, headers = outer.dispatch(method, self.path, body, self.headers.get('Authorization'))
+                self._send(status, payload, headers)
+
+            do_GET = lambda self: self._handle('GET')
+            do_POST = lambda self: self._handle('POST')
+            do_PATCH = lambda self: self._handle('PATCH')
+            do_DELETE = lambda self: self._handle('DELETE')
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = 'http://127.0.0.1:%d/client/v4' % self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    # ── helpers for tests ───────────────────────────────────────────────────
+    def add_record(self, zone, type, name, content, proxied=False):
+        self._next += 1
+        record = dict(id='rec-%d' % self._next, zone=zone, type=type, name=name, content=content, proxied=proxied, comment='')
+        self.records.append(record)
+        return record
+
+    def named(self, name):
+        return [r for r in self.records if r['name'] == name]
+
+    def calls(self, method=None):
+        return [r for r in self.requests if method is None or r[0] == method]
+
+    # ── protocol ────────────────────────────────────────────────────────────
+    @staticmethod
+    def _fail(status, message, code=1000):
+        return status, {'success': False, 'errors': [{'code': code, 'message': message}], 'result': None}, None
+
+    def dispatch(self, method, target, body, authorization):
+        if authorization != 'Bearer ' + self.token:
+            return self._fail(401, 'Invalid API Token (got %s)' % (authorization or 'nothing'), 9109)
+        if method in self.fail:
+            return self._fail(self.fail[method], 'injected failure', 1234)
+        parts = urlsplit(target)
+        query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        path = parts.path.replace('/client/v4', '', 1)
+        if method == 'GET' and path == '/zones':
+            if not self.allow_read:
+                return self._fail(403, 'Authentication error', 10000)
+            names = sorted(self.zones)
+            page, size = int(query.get('page', 1)), min(int(query.get('per_page', 50)), self.page_size)
+            chunk = names[(page - 1) * size:page * size]
+            total = max(1, -(-len(names) // size))
+            return 200, {'success': True, 'errors': [], 'result': [{'id': self.zones[n], 'name': n} for n in chunk],
+                         'result_info': {'page': page, 'per_page': size, 'total_pages': total}}, None
+        match = re.fullmatch(r'/zones/([^/]+)/dns_records(?:/([^/]+))?', path)
+        if not match:
+            return self._fail(404, 'No route', 7000)
+        zone, record_id = match.groups()
+        if zone not in self.zones.values():
+            return self._fail(404, 'Zone not found', 7003)
+        if method == 'GET':
+            if not self.allow_read:
+                return self._fail(403, 'Authentication error', 10000)
+            found = [r for r in self.records if r['zone'] == zone and (not query.get('name') or r['name'] == query['name'])]
+            result = {'success': True, 'errors': [], 'result': [dict(r) for r in found]}
+            if self.after_list:
+                hook, self.after_list = self.after_list, None
+                hook(self)
+            return 200, result, None
+        if not self.allow_edit:
+            return self._fail(403, 'Authentication error', 10000)
+        if method == 'POST':
+            if any(r['zone'] == zone and r['name'] == body.get('name') and (r['type'] == 'CNAME' or body.get('type') == 'CNAME') for r in self.records):
+                return self._fail(400, 'Record already exists.', 81057)
+            record = self.add_record(zone, body['type'], body['name'], body['content'], body.get('proxied', False))
+            record['comment'] = body.get('comment', '')
+            record['ttl'] = body.get('ttl')
+            return 200, {'success': True, 'errors': [], 'result': dict(record)}, None
+        record = next((r for r in self.records if r['id'] == record_id and r['zone'] == zone), None)
+        if record is None:
+            return self._fail(404, 'Record not found', 81044)
+        if method == 'PATCH':
+            record.update({k: v for k, v in body.items() if k in ('proxied', 'content', 'comment')})
+            return 200, {'success': True, 'errors': [], 'result': dict(record)}, None
+        if method == 'DELETE':
+            self.records.remove(record)
+            return 200, {'success': True, 'errors': [], 'result': {'id': record_id}}, None
+        return self._fail(405, 'Method not allowed', 7001)
