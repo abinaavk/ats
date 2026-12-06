@@ -1,5 +1,12 @@
 # ATS
 
+Linux service manager for Python, Node and Docker apps with systemd and Cloudflare integration.
+
+**Tech stack:** Python, SQLite, systemd, optional Docker, Cloudflare tunnels and webhooks.
+
+**Status:** TODO — owner to confirm active / finished / archived. See the existing verification notes for current implementation limits.
+
+
 Root-only service manager for Python/Flask, Node and optional Docker services,
 with systemd, Cloudflare tunnel routes, signed GitHub webhooks and backups.
 
@@ -101,3 +108,7 @@ configuration; add `--install-monitor` if the Monitor companion is not installed
 failure with its fix. CLI option 12 exposes the same flow. Existing server entries
 support `server replace-credentials --server-id ID --pairing-file FILE` with
 verified, atomic credential updates. See [setup and recovery](docs/automatic-global-setup.md).
+
+## Reuse
+
+TODO: Confirm whether this project is intended for reuse and choose a project license. Existing dependency/font/vendor notices keep their own terms; they do not license this entire repository.
