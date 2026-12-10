@@ -93,6 +93,18 @@ exit 0
         self.assertTrue(self.api('webhook.deliver',{'name':'demo','delivery':'gh-2'})['skipped'])
         self.assertEqual(self.api('webhook.get',{'name':'demo'})['service']['last_events'][0]['result'],'skipped')
         self.assertEqual(self.api('webhook.deliver',{'name':'demo','commit':'not-a-sha'},ok=False)['code'],'validation')
+    def test_a_node_service_cannot_take_over_its_port_through_an_environment_variable(self):
+        # Environment-file values override the unit's Environment= lines: PORT would move the app off the port its route uses.
+        refused=self.api('services.deploy',dict(name='web',domain='web.example.com',repo_url='https://github.com/o/r.git',runtime='node',env={'PORT':'3000'}),ok=False)
+        self.assertEqual(refused['code'],'validation');self.assertIn('PORT is set by ATS for Node services',refused['error'])
+        self.assertFalse((self.systemd/'web.service').exists())
+        self.deploy('web')                                                            # node, without PORT
+        refused=self.api('services.config.set',{'name':'web','env':{'PORT':'3000','OTHER':'x'}},ok=False)
+        self.assertEqual(refused['code'],'validation')
+        self.assertNotIn('OTHER',self.api('services.get',{'name':'web'})['env'])
+        self.assertIn('EnvironmentFile=-',(self.systemd/'web.service').read_text())  # the unit really loads the file
+        py=self.api('services.deploy',dict(name='py',domain='py.example.com',repo_url='https://github.com/o/r.git',runtime='python',env={'PORT':'3000'}))
+        self.assertEqual(self.api('services.get',{'name':'py'})['env'],{'PORT':'3000'})   # Python does not use PORT: allowed
     def test_a_name_that_is_already_a_system_unit_is_refused_and_the_unit_is_never_touched(self):
         (self.units/'ssh.service').write_text('[Service]\nExecStart=/usr/sbin/sshd\n')
         result=self.deploy('ssh',ok=False)
