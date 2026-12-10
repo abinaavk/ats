@@ -110,7 +110,7 @@ def rollback(a, args):
         record = begin(a, s, 'rollback', before)
         changed = False
         try:
-            runtime.step(a, 'checkout', lambda: runtime.user(a, ['git', 'checkout', '--detach', sha], directory))
+            runtime.step(a, 'checkout', lambda: runtime.user(a, ['git', 'checkout', '--detach', sha], directory, stream=True))
             changed = True
             runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, s))
             runtime.step(a, 'start', lambda: a._systemctl_and_verify('restart', s['name']))
@@ -124,6 +124,7 @@ def rollback(a, args):
         except Exception as error:
             recovery = ''
             if changed and before:
+                runtime.log(a, 'Rollback failed: restoring the code that was running before', 'warn')
                 try:
                     runtime.step(a, 'recover', lambda: runtime.user(a, ['git', 'checkout', '--detach', before], directory))
                     runtime.dependencies(a, s)

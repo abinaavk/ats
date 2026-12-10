@@ -138,6 +138,54 @@ class Skipped(Exception):
     """A delivery that was valid but deliberately not acted on (the operator turned auto update off)."""
 
 
+FOLLOW_INTERVAL = 4                  # seconds between checks of a Global's update job
+FOLLOW_LIMIT = 45 * 60               # an update (install + build) that runs longer is left to the Global's own history
+
+
+def _remote_error(result):
+    body = result.get('body') if isinstance(result.get('body'), dict) else {}
+    text = body.get('error') if isinstance(body.get('error'), str) else ''
+    return text[:240]
+
+
+async def follow_remote_job(server, job_id, call=None, sleep=None, clock=time.monotonic):
+    """Wait for a Global's update job and return (result, message) for the Local's delivery record.
+
+    The Local only knew "dispatched" before, so a deploy that failed on the Global looked like a success here."""
+    call = call or (lambda payload: asyncio.to_thread(remote, server, payload))
+    sleep = sleep or asyncio.sleep
+    deadline, failures = clock() + FOLLOW_LIMIT, 0
+    while clock() < deadline:
+        await sleep(FOLLOW_INTERVAL)
+        try:
+            # The largest offset the job route accepts: status only, no log lines.
+            reply = await call({'kind': 'http', 'method': 'GET', 'path': '/api/manage/jobs/' + job_id + '?since=999999999'})
+        except (TransportError, ValueError, OSError):
+            reply = None
+        if isinstance(reply, dict) and reply.get('status') == 404:
+            return 'dispatched', 'Forwarded to ' + server['name'] + '; its job record is gone (check its webhook history)'
+        body = reply.get('body') if isinstance(reply, dict) and isinstance(reply.get('body'), dict) else {}
+        data = body.get('data') if isinstance(body.get('data'), dict) else {}
+        status, outcome = data.get('status'), data.get('result') or {}
+        if not isinstance(reply, dict) or reply.get('status') != 200 or status not in ('running', 'done', 'failed'):
+            # Unreachable, or an answer that is not a job status: never wait on it for the whole limit.
+            failures += 1
+            if failures >= 5:
+                return 'dispatched', 'Forwarded to ' + server['name'] + '; its result could not be read (check its webhook history)'
+            continue
+        failures = 0
+        if status == 'running':
+            continue
+        if status == 'done':
+            info = outcome.get('data') or {}
+            if info.get('skipped'):
+                return 'skipped', 'On ' + server['name'] + ': ' + str(info.get('message') or 'auto update is off')[:200]
+            return 'updated', 'On ' + server['name'] + ': ' + str(info.get('message') or 'updated')[:200]
+        if status == 'failed':
+            return ('busy' if outcome.get('code') == 'busy' else 'failed'), 'On ' + server['name'] + ': ' + str(outcome.get('error') or 'the update failed')[:220]
+    return 'dispatched', 'Forwarded to ' + server['name'] + '; still running after 45 minutes (check its webhook history)'
+
+
 async def process(a, store, delivery):
     with store.db() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -147,6 +195,7 @@ async def process(a, store, delivery):
         db.execute('UPDATE seen SET state=\'running\' WHERE scope=\'webhook\' AND nonce=?', (delivery,))
     data = json.loads(row['result']); mapping = data['route']
     status = 'failed'
+    job_id = server = None
     try:
         server = store.server(mapping['server_id'])
         if server['local']:
@@ -165,9 +214,14 @@ async def process(a, store, delivery):
             result = await asyncio.to_thread(remote, server, {'kind': 'http', 'method': 'POST',
                 'path': '/api/manage/services/'+mapping['service']+'/action',
                 'body': {'action': 'update'}, 'delivery': delivery,
-                'repository': mapping['repository'], 'branch': mapping['branch']})
+                'repository': mapping['repository'], 'branch': mapping['branch'],
+                'ref': data['payload'].get('ref'), 'commit': data['payload'].get('after')})
             if result.get('status', 500) >= 400:
-                raise ValueError('Global deployment request failed')
+                reason = _remote_error(result)
+                raise ValueError(server['name'] + ' refused the update' + (': ' + reason if reason else f" (HTTP {result.get('status')})"))
+            body = result.get('body') if isinstance(result.get('body'), dict) else {}
+            job_id = (body.get('data') or {}).get('job_id') if isinstance(body.get('data'), dict) else None
+            result = {'dispatched': True, 'job_id': job_id}
         status = 'updated' if server['local'] else 'dispatched'
     except Skipped as skipped:
         status, result = 'skipped', {'skipped': str(skipped)}
@@ -178,26 +232,48 @@ async def process(a, store, delivery):
     nonces = [delivery] + ([data['fingerprint']] if data.get('fingerprint') else [])        # the delivery row and its content-fingerprint twin
     with store.db() as db:
         db.execute('UPDATE seen SET state=?,result=? WHERE scope=\'webhook\' AND nonce IN (%s)' % ','.join('?' * len(nonces)), (status, json.dumps(result), *nonces))
-    a.record_webhook_event(mapping['service'], 'push', data['payload']['ref'], data['payload']['after'],
-                           status, json.dumps(result)[:500], delivery=delivery, signature='verified')
+    message = ('Forwarded to ' + server['name'] + '; waiting for its update to finish') if status == 'dispatched' and job_id else json.dumps(result)[:500]
+    event = a.record_webhook_event(mapping['service'], 'push', data['payload']['ref'], data['payload']['after'],
+                                   status, message, delivery=delivery, signature='verified')
+    if status == 'dispatched' and job_id and isinstance(job_id, str) and re.fullmatch('[0-9a-f]{16}', job_id):
+        final, text = await follow_remote_job(server, job_id)
+        a.update_webhook_event(event, final, text)
+        with store.db() as db:
+            db.execute('UPDATE seen SET state=? WHERE scope=\'webhook\' AND nonce IN (%s)' % ','.join('?' * len(nonces)), (final, *nonces))
 
 
 async def recover(a):
+    """Run deliveries that were accepted but not started before a restart. Each runs as its own task: a delivery that
+    waits for a Global's update must never hold up the daemon (and its webhook listener) while it starts."""
     store = Store()
     # An interrupted running delivery has an uncertain outcome and requires operator inspection.
     with store.db() as db:
         db.execute('UPDATE seen SET state=\'interrupted\' WHERE scope=\'webhook\' AND state=\'running\'')
         rows = db.execute('SELECT nonce,result FROM seen WHERE scope=\'webhook\' AND state=\'pending\'').fetchall()
+
+    async def one(nonce):
+        try:
+            await process(a, store, nonce)
+        except Exception as exc:
+            # One unreadable or failing delivery must not affect the others. It is marked failed so an operator can see and retry it.
+            a.logger.warning('Webhook delivery %s could not be recovered: %s', str(nonce)[:40], type(exc).__name__)
+            with store.db() as db:
+                db.execute("UPDATE seen SET state='failed', result=? WHERE scope='webhook' AND nonce=?",
+                           (json.dumps({'error': 'could not be recovered after a restart: ' + type(exc).__name__}), nonce))
+
+    tasks = getattr(a, '_WEBHOOK_TASKS', None)
     for row in rows:
         try:
             data = json.loads(row['result'])
             if row['nonce'] != data['delivery']:
                 continue                       # the content-fingerprint twin of a delivery, not a delivery of its own
-            await process(a, store, row['nonce'])
-        except Exception as exc:
-            # This runs while the daemon starts: one unreadable or failing delivery must not stop it from starting or
-            # leave the deliveries after it unrecovered. It is marked failed so an operator can see and retry it.
+        except (ValueError, TypeError, KeyError) as exc:
             a.logger.warning('Webhook delivery %s could not be recovered: %s', str(row['nonce'])[:40], type(exc).__name__)
             with store.db() as db:
                 db.execute("UPDATE seen SET state='failed', result=? WHERE scope='webhook' AND nonce=?",
                            (json.dumps({'error': 'could not be recovered after a restart: ' + type(exc).__name__}), row['nonce']))
+            continue
+        task = asyncio.create_task(one(row['nonce']))
+        if tasks is not None:
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)

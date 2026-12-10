@@ -25,6 +25,7 @@ args=sys.argv[1:]
 with open(os.environ['FAKE_STATE']+'/calls.log','a') as f:f.write('git '+' '.join(args)+'\\n')
 if os.getenv('FAIL_CLONE') and args[0]=='clone':sys.exit(1)
 if args[0]=='clone':
+ sys.stderr.write("Cloning into 'demo'...\\rReceiving objects:  50%\\rReceiving objects: 100% (12/12), done.\\nremote: fetched from https://token@github.com/o/r.git\\n")
  p=Path(args[-1]);p.mkdir(exist_ok=True);(p/'package.json').write_text('{}');(p/'Dockerfile').write_text('FROM scratch');(p/'app.py').write_text('app=None')
 if args[0]=='rev-parse':print('abc1234')
 if args[0]=='rev-list':print('0 0')
@@ -66,6 +67,32 @@ exit 0
         return result['data'] if ok else result
     def deploy(self,name='demo',runtime='node',ok=True):
         return self.api('services.deploy',dict(name=name,domain=name+'.example.com',repo_url='https://token@github.com/o/r.git',runtime=runtime,env={'TOKEN':'private-value'}),ok=ok)
+    def events(self,op,args=None):
+        r=subprocess.run(self.cli+['--api',op],input=json.dumps(args or {}),text=True,capture_output=True,timeout=30)
+        return [json.loads(l) for l in r.stdout.splitlines()]
+    def test_job_logs_show_progress_and_live_command_output_without_credentials(self):
+        records=self.events('services.deploy',dict(name='demo',domain='demo.example.com',repo_url='https://token@github.com/o/r.git',runtime='node'))
+        self.assertTrue(records[-1]['ok'],records[-1])
+        lines=[r['m'] for r in records if r['t']=='log']
+        self.assertIn('▸ Getting the code...',lines)
+        self.assertIn('Receiving objects: 100% (12/12), done.',lines)            # git's own output, one line per progress state
+        self.assertIn('▸ Starting the service...',lines)
+        self.assertFalse([l for l in lines if 'token@' in l],lines)              # the clone URL's credential never reaches the log
+        self.assertTrue([l for l in lines if '***@github.com' in l])
+        update=[r['m'] for r in self.events('services.action',{'name':'demo','action':'update'}) if r['t']=='log']
+        self.assertTrue(any('Pulling the latest code' in l for l in update),update)
+        self.assertIn('Updating abc..def',update)
+    def test_a_forwarded_webhook_delivery_is_recorded_on_this_server_with_its_outcome(self):
+        self.deploy()
+        records=self.events('webhook.deliver',{'name':'demo','delivery':'gh-1','commit':'b'*40,'ref':'refs/heads/main'})
+        self.assertTrue(records[-1]['ok'],records[-1])
+        self.assertTrue(any('Pulling the latest code' in r.get('m','') for r in records))
+        events=self.api('webhook.get',{'name':'demo'})['service']['last_events']
+        self.assertEqual((events[0]['result'],events[0]['commit'],events[0]['delivery']),('updated','b'*40,'gh-1'))
+        self.api('webhook.set',{'name':'demo','auto_update':False})
+        self.assertTrue(self.api('webhook.deliver',{'name':'demo','delivery':'gh-2'})['skipped'])
+        self.assertEqual(self.api('webhook.get',{'name':'demo'})['service']['last_events'][0]['result'],'skipped')
+        self.assertEqual(self.api('webhook.deliver',{'name':'demo','commit':'not-a-sha'},ok=False)['code'],'validation')
     def test_a_name_that_is_already_a_system_unit_is_refused_and_the_unit_is_never_touched(self):
         (self.units/'ssh.service').write_text('[Service]\nExecStart=/usr/sbin/sshd\n')
         result=self.deploy('ssh',ok=False)

@@ -366,9 +366,23 @@ try:
     status, text, body = deliver(remote_secret, delivery='delivery-1', commit='b' * 40)
     check(status == 202, f'valid push accepted before work starts: {status} {text}')
     result = wait_event('hooksvc', 1)
-    check(result is not None and result[0] == 'dispatched', f'Local forwarded it to the Global (event recorded as dispatched): {result}')
+    check(result is not None and result[0] in ('dispatched', 'updated', 'failed'), f'Local forwarded it to the Global: {result}')
     jobs = [json.loads(m.read_text()) for m in (G / 'adapter' / 'jobs').glob('*/meta.json')]
-    check(any(j.get('op') == 'services.action' and j.get('name') == 'hooksvc' for j in jobs), 'the Global started its own update job for hooksvc (jobs: %s)' % [(j.get("op"), j.get("name")) for j in jobs])
+    check(any(j.get('op') == 'webhook.deliver' and j.get('name') == 'hooksvc' for j in jobs), 'the Global started its own delivery job for hooksvc (jobs: %s)' % [(j.get("op"), j.get("name")) for j in jobs])
+    def final_event(service, count, seconds=90):
+        end = time.time() + seconds
+        while time.time() < end:
+            rows = events(service)
+            if len(rows) >= count and rows[count - 1][0] not in ('pending', 'running', 'dispatched'):
+                return rows[count - 1]
+            time.sleep(1)
+        return events(service)[count - 1] if len(events(service)) >= count else None
+    # hooksvc has no checkout on the Global, so its update fails there: the Local must learn that, not keep saying "dispatched".
+    final = final_event('hooksvc', 1)
+    check(final is not None and final[0] == 'failed' and final[1].startswith('On E2E Global:'), f"the Local's record ends with the Global's real outcome: {final}")
+    with sqlite3.connect(G / 'home' / 'ats.db') as database:
+        remote_rows = database.execute("SELECT result,delivery,commit_sha FROM webhook_events WHERE service_name='hooksvc'").fetchall()
+    check(any(r[1] == 'delivery-1' and r[2] == 'b' * 40 for r in remote_rows), f"the Global's own webhook history shows the delivery: {remote_rows}")
     check(any(j.get('server_id') == sid for j in jobs), 'the job is stamped with the Global identity, not the Local')
     status, text, _ = deliver(remote_secret, delivery='delivery-1', commit='b' * 40)
     check(status == 200 and 'Duplicate' in text, f'an exact replay is not deployed twice: {status} {text}')
@@ -386,7 +400,7 @@ try:
     check(len(events('hooksvc')) == 1, 'nothing was dispatched while disconnected')
     call('POST', f'/api/servers/{sid}/reconnect', {}, headers={'X-CSRF-Token': csrf()})
     status, text, _ = deliver(remote_secret, commit='e' * 40)
-    check(status == 202 and wait_event('hooksvc', 2) and wait_event('hooksvc', 2)[0] == 'dispatched', 'after reconnecting, deliveries are forwarded again')
+    check(status == 202 and wait_event('hooksvc', 2) and wait_event('hooksvc', 2)[0] in ('dispatched', 'updated', 'failed'), 'after reconnecting, deliveries are forwarded again')
     probe = http.client.HTTPConnection('127.0.0.1', HOOK_PORT, timeout=10); probe.request('GET', '/webhook/hooksvc')
     check(probe.getresponse().status == 405, 'GET is refused with 405'); probe.close()
     os.killpg(hook_daemon.pid, signal.SIGTERM)

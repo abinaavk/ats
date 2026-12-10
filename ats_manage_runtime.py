@@ -128,8 +128,25 @@ def logrotate(a, s):
 ''', 0o644)
 
 
+STEP_TITLES = {
+    'clone': 'Getting the code', 'deps': 'Installing dependencies', 'build': 'Building the Docker image', 'unit': 'Writing the systemd unit',
+    'cloudflare': 'Adding the Cloudflare route', 'start': 'Starting the service', 'health': 'Checking that the service is healthy',
+    'backup': 'Backing up', 'stop': 'Stopping the service', 'disable': 'Disabling at boot', 'container': 'Removing the container and image',
+    'files': 'Deleting service files', 'backups': 'Deleting backups', 'record': 'Removing the service from ATS', 'reload': 'Reloading systemd',
+    'validate': 'Validating the config', 'write': 'Writing the config', 'restart': 'Restarting', 'checkout': 'Checking out the commit',
+    'recover': 'Restoring the previous code', 'prepare': 'Updating package lists', 'install': 'Installing packages', 'enable': 'Starting the service',
+    'access': 'Granting access', 'verify': 'Verifying',
+}
+
+
+def log(a, message, level='info'):
+    """A progress line for whoever started the job (Monitor's job log); silent for callers without one."""
+    getattr(a, 'api_log', lambda message, level='info': None)(message, level)
+
+
 def step(a, name, fn):
     emit = getattr(a, 'api_emit', lambda event: None)
+    log(a, '▸ ' + STEP_TITLES.get(name, name.replace('_', ' ').capitalize()) + '...')
     emit({'t': 'step', 'id': name, 'state': 'start'})
     try:
         result = fn()
@@ -140,7 +157,14 @@ def step(a, name, fn):
     return result
 
 
-def user(a, argv, directory, timeout=600):
+def user(a, argv, directory, timeout=600, stream=False):
+    """Run a command as the service user. `stream=True` (slow steps: clone, pull, installs, builds) sends each output line to
+    the job log as it appears; quick queries whose output is parsed (rev-parse, status) are never streamed."""
+    if stream and getattr(a, 'api_log', None) and hasattr(a, 'run_as_gaia_streaming'):
+        rc, out = a.run_as_gaia_streaming(argv, cwd=directory, timeout=timeout, on_line=lambda line: log(a, line))
+        if rc:
+            raise a.ServiceOpError(a.redact_repo_url((out or 'Command failed')[-2000:]))
+        return out.strip()
     rc, out, err = a.run_as_gaia(argv, cwd=directory, timeout=timeout, capture=True)
     if rc:
         # Commands may contain private repository URLs; redact before surfacing.
@@ -154,20 +178,20 @@ def dependencies(a, s, recreate=False):
         if not os.path.isfile(os.path.join(directory, 'Dockerfile')):
             raise ValueError('Docker runtime requires a Dockerfile in the repository root; Compose is unsupported')
         argv = ['docker', 'build'] + (['--no-cache'] if recreate else []) + ['-t', 'ats-' + s['name'] + ':latest', '.']
-        user(a, argv, directory, timeout=1800)
+        user(a, argv, directory, timeout=1800, stream=True)
     elif s['runtime'] == 'node':
         if not os.path.isfile(os.path.join(directory, 'package.json')):
             raise ValueError('Node runtime requires package.json')
-        user(a, ['npm', 'ci' if os.path.isfile(os.path.join(directory, 'package-lock.json')) else 'install', '--omit=dev'], directory)
+        user(a, ['npm', 'ci' if os.path.isfile(os.path.join(directory, 'package-lock.json')) else 'install', '--omit=dev'], directory, stream=True)
     else:
         venv = os.path.join(directory, 'venv')
         if not os.path.isfile(os.path.join(venv, 'bin', 'python')):
-            user(a, ['python3', '-m', 'venv', venv], directory)
+            user(a, ['python3', '-m', 'venv', venv], directory, stream=True)
         python = os.path.join(venv, 'bin', 'python')
         req = os.path.join(directory, 'requirements.txt')
         if os.path.isfile(req):
-            user(a, [python, '-m', 'pip', 'install', '-r', req], directory)
-        user(a, [python, '-m', 'pip', 'install', 'gunicorn', 'flask'], directory)
+            user(a, [python, '-m', 'pip', 'install', '-r', req], directory, stream=True)
+        user(a, [python, '-m', 'pip', 'install', 'gunicorn', 'flask'], directory, stream=True)
 
 
 def sql(a, statement, values=()):
@@ -256,7 +280,7 @@ def deploy(a, args):
             os.makedirs(database, mode=0o750)
             for path in (directory, database):
                 shutil.chown(path, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
-            step(a, 'clone', lambda: user(a, ['git', 'clone', '--branch', s['branch'], '--single-branch', '--', s['repo_url'], directory], os.path.dirname(directory)))
+            step(a, 'clone', lambda: user(a, ['git', 'clone', '--progress', '--branch', s['branch'], '--single-branch', '--', s['repo_url'], directory], os.path.dirname(directory), stream=True))
             logs = os.path.join(directory, 'logs')
             if os.path.lexists(logs):
                 if os.path.islink(logs) or not os.path.isdir(logs):
@@ -314,6 +338,8 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
     directory, _ = paths(a, s)
     with a.service_lock(name):
         import ats_operations as ops
+        if not os.path.isdir(directory):
+            raise a.ServiceOpError(f'The code folder for {name} is missing ({directory}). Redeploy the service to recreate it.', 'conflict')
         if user(a, ['git','status','--porcelain','--untracked-files=no'], directory):
             raise a.ServiceOpError('Preserve tracked local changes before updating','conflict')
         before = user(a, ['git', 'rev-parse', 'HEAD'], directory)
@@ -330,11 +356,11 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             branch = s.get('branch') or 'main'
             if current_branch != branch:
                 say(f'Switching to branch {branch}...')
-                user(a,['git','fetch','origin',branch],directory)
+                user(a,['git','fetch','origin',branch],directory,stream=True)
                 user(a,['git','checkout','-B',branch,'FETCH_HEAD'],directory)
             say(f'Pulling the latest code from origin/{branch}...')
             try:
-                output = step(a, 'clone', lambda: user(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory))
+                output = step(a, 'clone', lambda: user(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, stream=True))
             except a.ServiceOpError as error:
                 if 'fast-forward' in str(error):
                     raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
@@ -916,7 +942,7 @@ def install_dependency(a, args):
 
 def run(a, op, args):
     if op in DNS_OPS: return dns_ops(a, op, args)
-    if op not in {'cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore','system.install','cloudflare.status','cloudflare.sync','cloudflare.restart','services.deploy','services.delete','services.config.set','services.resources','services.action','webhook.test','services.redeploy'}:
+    if op not in {'cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore','system.install','cloudflare.status','cloudflare.sync','cloudflare.restart','services.deploy','services.delete','services.config.set','services.resources','services.action','webhook.test','webhook.deliver','services.redeploy'}:
         raise a.ServiceOpError('Unsupported operation','unsupported')
     if op in ('cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore'): return cloudflare_file(a,op,args)
     if op=='system.install': return install_dependency(a,args)
@@ -935,12 +961,35 @@ def run(a, op, args):
     if op=='services.action':
         action=args.get('action')
         if action in ('start','stop','restart'): return getattr(a,'service_'+action)(name,s,log=getattr(a,'api_log',a._logger_log))
-        if action in ('update','rebuild','reinstall_deps'): return update(a,name,s,rebuild=action=='rebuild',reinstall=action=='reinstall_deps')
+        if action in ('update','rebuild','reinstall_deps'): return update(a,name,s,log=getattr(a,'api_log',None),rebuild=action=='rebuild',reinstall=action=='reinstall_deps')
         raise ValueError('Invalid service action')
+    if op=='webhook.deliver':
+        # A GitHub push the Local's receiver verified and forwarded to this (Global) server. Recorded here too, so this
+        # server's own webhook history shows it, then run through the same update path as every other update.
+        ref = args.get('ref') or 'refs/heads/'+s['branch']
+        commit, delivery = args.get('commit'), args.get('delivery') or ''
+        if not isinstance(ref, str) or len(ref) > 200 or (commit is not None and (not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40,64}', commit))) \
+                or not isinstance(delivery, str) or (delivery and not re.fullmatch('[A-Za-z0-9_-]{1,100}', delivery)):
+            raise ValueError('Invalid delivery')
+        event = a.record_webhook_event(name, 'push', ref, commit, 'accepted', 'Forwarded by the Local webhook receiver', delivery=delivery, signature='verified')
+        if not s.get('auto_update', 1):
+            a.update_webhook_event(event, 'skipped', 'Auto update is turned off for this service')
+            log(a, 'Auto update is turned off for this service: the push was recorded, nothing was deployed', 'warn')
+            return {'updated': False, 'skipped': True, 'message': 'Auto update is turned off for this service'}
+        try:
+            outcome = update(a, name, s, log=getattr(a, 'api_log', None))
+        except a.ServiceBusyError as error:
+            a.update_webhook_event(event, 'busy', str(error))
+            raise
+        except Exception as error:
+            a.update_webhook_event(event, 'failed', a.redact_repo_url(str(error)))
+            raise
+        a.update_webhook_event(event, 'updated', outcome.get('message', ''))
+        return dict(outcome, delivery=delivery)
     if op=='webhook.test':
         event = a.record_webhook_event(name, 'test', 'refs/heads/'+s['branch'], None, 'accepted', 'Manual test')
         try:
-            update(a,name,s)
+            update(a,name,s,log=getattr(a,'api_log',None))
             a.update_webhook_event(event, 'updated', 'Manual test completed')
         except Exception as error:
             a.update_webhook_event(event, 'failed', a.redact_repo_url(str(error)))
@@ -960,8 +1009,8 @@ def run(a, op, args):
             record=ops.begin(a,replacement,'redeploy',ops.commit(a,s))
             try:
                 shutil.chown(staging,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
-                user(a,['git','clone','--branch',branch,'--single-branch','--',repo,staging],os.path.dirname(directory))
-                a._systemctl('stop',name)
+                step(a,'clone',lambda:user(a,['git','clone','--progress','--branch',branch,'--single-branch','--',repo,staging],os.path.dirname(directory),stream=True))
+                step(a,'stop',lambda:a._systemctl('stop',name))
                 os.rename(directory,saved); moved=True
                 os.rename(staging,directory)
                 for filename in ('.ats.env','.ats.docker.env'):
@@ -975,9 +1024,11 @@ def run(a, op, args):
                     if os.path.islink(logs) or not os.path.isdir(logs): raise ValueError('Invalid repository logs directory')
                 else: os.mkdir(logs,0o750)
                 shutil.chown(logs,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
-                dependencies(a,s)
-                a._systemctl_and_verify('start',name)
-                if not a.health_check_deployment(name,s['port']): raise a.ServiceOpError('Replacement failed health check')
+                step(a,'build' if s['runtime']=='docker' else 'deps',lambda:dependencies(a,s))
+                step(a,'start',lambda:a._systemctl_and_verify('start',name))
+                def health():
+                    if not a.health_check_deployment(name,s['port']): raise a.ServiceOpError('Replacement failed health check')
+                step(a,'health',health)
                 sql(a,'UPDATE services SET repo_url=?,branch=?,updated_at=CURRENT_TIMESTAMP WHERE name=?',(repo,branch,name))
                 previous_logs = os.path.join(saved, 'logs')
                 if os.path.isdir(previous_logs): shutil.copytree(previous_logs, logs, dirs_exist_ok=True)
@@ -987,6 +1038,7 @@ def run(a, op, args):
             except Exception as error:
                 ops.finish(a,record,'failed',ops.commit(a,replacement),error)
                 if moved:
+                    log(a,'Redeploy failed: putting the previous code back','warn')
                     if os.path.isdir(directory): shutil.rmtree(directory)
                     os.rename(saved,directory)
                     if s['runtime']=='docker': dependencies(a,s)
