@@ -301,6 +301,10 @@ def collect(a):
             for row in c.execute('SELECT name FROM ops_config').fetchall():
                 if row['name'] not in names:
                     c.execute('DELETE FROM ops_config WHERE name=?', (row['name'],))
+            # A deleted service can no longer recover, so its alerts would stay "active" (and on the fleet page) forever.
+            for row in c.execute("SELECT DISTINCT name FROM ops_alerts WHERE active=1 AND name!='SYSTEM'").fetchall():
+                if row['name'] not in names:
+                    c.execute('UPDATE ops_alerts SET active=0,last_seen=? WHERE name=? AND active=1', (now, row['name']))
             c.execute('DELETE FROM ops_alerts WHERE active=0 AND last_seen<?', (now - 30 * 86400,))
         return {'collected_at': now, 'services': len(services), 'errors': errors}
 

@@ -169,14 +169,37 @@ def _ats_load_config_file() -> Dict:
     return {}
 
 
-def _ats_save_config_file(cfg: Dict):
-    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        yaml.dump(cfg, f, sort_keys=False, default_flow_style=False)
+def _atomic_write_text(path: str, text: str, mode: Optional[int] = None) -> None:
+    """Replace `path` in one step: a crash or a full disk leaves the old file, never a truncated one.
+    The new file gets `mode` (default: the old file's mode, else 0600) before any byte is written, and keeps the old owner."""
+    path = os.path.realpath(path)          # write through a symlinked config instead of replacing the link
+    directory = os.path.dirname(path)
     try:
-        os.chmod(CONFIG_FILE, 0o600)
-    except Exception:
-        pass
+        info = os.stat(path)
+    except FileNotFoundError:
+        info = None
+    fd, temporary = tempfile.mkstemp(prefix='.ats-', dir=directory)
+    try:
+        os.fchmod(fd, mode if mode is not None else (info.st_mode & 0o7777 if info else 0o600))
+        if info is not None:
+            try:
+                os.fchown(fd, info.st_uid, info.st_gid)
+            except PermissionError:
+                pass
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _ats_save_config_file(cfg: Dict):
+    # This file can hold the Cloudflare API token: it is private from the first byte (never 0644, then chmod).
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    _atomic_write_text(CONFIG_FILE, yaml.dump(cfg, sort_keys=False, default_flow_style=False), 0o600)
 
 
 def _ats_resolve_value(key: str, cfg: Dict):
@@ -1260,6 +1283,30 @@ class CloudflareManager:
             except Exception:
                 pass
 
+    def route_for(self, domain: str) -> Optional[str]:
+        """The service an existing tunnel rule sends `domain` to, or None when the hostname is not routed."""
+        try:
+            with open(self.config_path, 'r') as f:
+                config = yaml.safe_load(f) or {}
+        except FileNotFoundError:
+            return None
+        wanted = (domain or '').strip().lower()
+        for rule in (config.get('ingress') or []) if isinstance(config, dict) else []:
+            if isinstance(rule, dict) and str(rule.get('hostname') or '').strip().lower() == wanted:
+                return str(rule.get('service') or '')
+        return None
+
+    def ensure_hostname_free(self, domain: str, port: Optional[int] = None) -> None:
+        """Refuse to take over a hostname the tunnel already sends somewhere else (another app on this server).
+        add_route would silently repoint it, and a failed deploy's cleanup would then delete it."""
+        target = self.route_for(domain)
+        if target is None:
+            return
+        if port is not None and target in (f'http://localhost:{port}', f'http://127.0.0.1:{port}'):
+            return
+        raise ValueError(f"{domain} is already routed by the Cloudflare tunnel (to {target or 'an unnamed service'}). "
+                         "Remove that route from the tunnel config first, or use another domain.")
+
     # ── DNS (optional: only when a Cloudflare API token is stored; see ats_dns.py) ──
     def dns_client(self):
         import ats_dns
@@ -1330,8 +1377,7 @@ class CloudflareManager:
                     else:
                         ingress.append(new_rule)
 
-                with open(self.config_path, 'w') as f:
-                    yaml.dump(config, f, sort_keys=False, default_flow_style=False)
+                _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
 
                 changed = True
                 restart_cloudflared_resilient()
@@ -1372,8 +1418,7 @@ class CloudflareManager:
             if len(config['ingress']) == original_count:
                 logger.warning(f"Route {domain} not found")
             else:
-                with open(self.config_path, 'w') as f:
-                    yaml.dump(config, f, sort_keys=False, default_flow_style=False)
+                _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
 
                 restart_cloudflared_resilient()
                 logger.info(f"Cloudflare route removed: {domain}")
@@ -1545,6 +1590,11 @@ async def deploy_service_async():
         validate_service_name(name)
         if db.query("SELECT 1 FROM services WHERE name=?", (name,), fetch_one=True):
             raise ValueError(f"Service '{name}' already exists")
+        try:
+            ensure_unit_name_free(name)
+        except ValueError:
+            name = None   # nothing of ours exists: the rollback must not stop or delete the system unit
+            raise
 
         # Exclude any other deploy/update/restart of this name (CLI, daemon, API).
         try:
@@ -1580,6 +1630,11 @@ async def deploy_service_async():
             domain = validate_domain(input(f"  Full domain: ").strip())
 
         port = validate_port(input(f"{C_BOLD}Port (1024-65535):{C_RESET} ").strip())
+        try:
+            cloudflare.ensure_hostname_free(domain)
+        except ValueError:
+            domain = None   # not ours: the rollback must leave that route alone
+            raise
         repo_url = validate_git_url(input(f"{C_BOLD}Git Repository URL:{C_RESET} ").strip())
         branch = validate_branch(input(f"{C_BOLD}Git Branch [main]:{C_RESET} ").strip() or "main")
 
@@ -1623,6 +1678,11 @@ async def deploy_service_async():
         db_dir = os.path.join(storage, "database", name)
         log_dir = os.path.join(api_dir, "logs")
         svc_file = f"{SYSTEMD_DIR}/{name}.service"
+        existing = [p for p in (api_dir, db_dir, svc_file) if os.path.lexists(p)]
+        if existing:
+            # The rollback below deletes these paths; never let it delete something this deploy did not create.
+            api_dir = db_dir = svc_file = None
+            raise ValueError("A service path already exists; move it away before deploying: " + ", ".join(existing))
 
         print(f"\n{C_CYAN}Deployment structure:{C_RESET}")
         print(f"  Storage:   {storage}")
@@ -2704,6 +2764,24 @@ def _unit_path(name: str) -> str:
     return f"{SYSTEMD_DIR}/{name}.service"
 
 
+# Every place systemd loads a "<name>.service" from (plus SysV scripts it wraps). A new ATS service
+# named like one of these (ssh, cron, docker, cloudflared, ...) would shadow the real unit from
+# /etc/systemd/system, and a failed deploy's cleanup would then stop and disable the real one.
+SYSTEM_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
+                    "/lib/systemd/system", "/usr/lib/systemd/system",
+                    "/run/systemd/generator", "/run/systemd/generator.late")
+SYSV_INIT_DIR = "/etc/init.d"
+
+
+def ensure_unit_name_free(name: str) -> None:
+    """Refuse a new service whose name already belongs to a unit on this host."""
+    candidates = [os.path.join(d, name + ".service") for d in (SYSTEMD_DIR, *SYSTEM_UNIT_DIRS)]
+    candidates.append(os.path.join(SYSV_INIT_DIR, name))
+    for path in candidates:
+        if os.path.lexists(path):
+            raise ValueError(f"'{name}' is already a system service on this server ({path}); choose another name")
+
+
 def _rewrite_unit(name: str, transform: Callable[[str], str]) -> None:
     """Read the unit file, apply `transform` to its text and write it back."""
     path = _unit_path(name)
@@ -2953,6 +3031,11 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
             log(f"Migrating {name} from {cur['port']} to {new_port}...")
             _systemctl("stop", name)
             try:
+                with open(_unit_path(name)) as f:
+                    unit_before = f.read()
+            except OSError:
+                unit_before = None
+            try:
                 cloudflare.remove_route(cur['domain'], dns=False)      # the same name is added again below; its DNS record stays
                 cloudflare.add_route(cur['domain'], new_port, dns=False)     # a port change never depends on DNS
 
@@ -2961,6 +3044,18 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
                               .replace(f'Environment="PORT={cur["port"]}"', f'Environment="PORT={new_port}"'))
                 db.query("UPDATE services SET port=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (new_port, cur['id']))
             except Exception:
+                # Undo whatever part of the migration happened: the route and the unit go back to the old port.
+                try:
+                    cloudflare.add_route(cur['domain'], cur['port'], dns=False)
+                except Exception as route_err:
+                    log(f"The route for {cur['domain']} could not be put back on port {cur['port']}: {route_err}", "error")
+                if unit_before is not None:
+                    try:
+                        with open(_unit_path(name), 'w') as f:
+                            f.write(unit_before)
+                        run_root(["systemctl", "daemon-reload"])
+                    except Exception:
+                        pass
                 try:
                     _systemctl("start", name)   # don't leave the service down on a failed migration
                 except Exception:
@@ -2976,8 +3071,18 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
         # ---- domain swap ----
         if new_domain is not None:
             log(f"Swapping domain for {name} from {cur['domain']} to {new_domain}...")
+            if new_domain != cur['domain']:
+                cloudflare.ensure_hostname_free(new_domain, cur['port'])     # never repoint another app's hostname
             cloudflare.remove_route(cur['domain'], dns=False)          # keep the old DNS record until the swap has succeeded
-            cloudflare.add_route(new_domain, cur['port'])
+            try:
+                cloudflare.add_route(new_domain, cur['port'])
+            except Exception:
+                # Put the old route back: a failed swap must not leave the service with no route at all.
+                try:
+                    cloudflare.add_route(cur['domain'], cur['port'], dns=False)
+                except Exception as restore_err:
+                    log(f"The old route for {cur['domain']} could not be restored: {restore_err}", "error")
+                raise
 
             # Documentation line in the generated unit file only.
             _rewrite_unit(name, lambda c: c.replace(

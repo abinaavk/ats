@@ -121,6 +121,16 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         events.append({'at': now, 'server_id': server_id, 'name': name, 'kind': kind, 'message': message})
         announcements.append((kind, name, message))
 
+    def observe(entry, name, data):
+        """What a server's status says, and its compact metrics. A malformed answer (another ATS version, a partial
+        reply) costs that server its details for one cycle; it must never stop the whole cycle from being saved."""
+        try:
+            entry['metrics'] = compact(data, now)
+            return resources(entry, name, data, thresholds) + watches(entry, name, data, watch)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            log.warning('Fleet status from %s could not be read: %s', name, type(exc).__name__)
+            return []
+
     summaries = store.servers()
     probed = probe_all(store, summaries, probe)
     seen = set()
@@ -134,8 +144,8 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
                 data = local()
             except Exception:
                 continue
-            entry.update(status='up', fails=0, last_ok=now, error=None, metrics=compact(data, now))
-            for kind, message in resources(entry, name, data, thresholds) + watches(entry, name, data, watch):
+            entry.update(status='up', fails=0, last_ok=now, error=None)
+            for kind, message in observe(entry, name, data):
                 record(kind, sid, name, message)
             continue
         if not summary['paired'] or not summary['connected'] or summary['revocation_pending']:
@@ -144,12 +154,12 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         ok, data, error = probed[sid]
         if ok:
             was = entry['status']
-            entry.update(fails=0, last_ok=now, error=None, metrics=compact(data, now))
+            entry.update(fails=0, last_ok=now, error=None)
             if was != 'up':
                 entry.update(status='up', since=now)
             if was == 'down':
                 record('recovered', sid, name, f'{name} is reachable again')
-            for kind, message in resources(entry, name, data, thresholds) + watches(entry, name, data, watch):
+            for kind, message in observe(entry, name, data):
                 record(kind, sid, name, message)
         else:
             entry['fails'] += 1

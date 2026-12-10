@@ -16,6 +16,7 @@ class HostAPI(unittest.TestCase):
     def setUp(self):
         self.env=harness.load_app();self.a=self.env.app
         root=Path(self.env.root);self.systemd=root/'systemd';self.systemd.mkdir();self.rotate=root/'rotate';self.rotate.mkdir()
+        self.units=root/'lib-systemd';self.units.mkdir();self.initd=root/'init.d';self.initd.mkdir()
         self.a.SYSTEMD_DIR=str(self.systemd);self.a.LOGROTATE_DIR=str(self.rotate)
         self.fake('git', '''#!/usr/bin/env python3
 import os,sys
@@ -49,7 +50,7 @@ esac
 exit 0
 ''')
         fixture=root/'fixture.py'
-        fixture.write_text('import os\nos.geteuid=lambda:0\nexec(compile(open('+repr(str(ROOT/'app.py'))+').read(),'+repr(str(ROOT/'app.py'))+',"exec"),globals())\nSYSTEMD_DIR='+repr(str(self.systemd))+'\nLOGROTATE_DIR='+repr(str(self.rotate))+'\nhealth_check_deployment=lambda *a,**k:True\nRESTART_SETTLE_SECONDS=0\n')
+        fixture.write_text('import os\nos.geteuid=lambda:0\nexec(compile(open('+repr(str(ROOT/'app.py'))+').read(),'+repr(str(ROOT/'app.py'))+',"exec"),globals())\nSYSTEMD_DIR='+repr(str(self.systemd))+'\nLOGROTATE_DIR='+repr(str(self.rotate))+'\nSYSTEM_UNIT_DIRS=('+repr(str(self.units))+',)\nSYSV_INIT_DIR='+repr(str(self.initd))+'\nhealth_check_deployment=lambda *a,**k:True\nRESTART_SETTLE_SECONDS=0\n')
         launcher=root/'launch.py'
         launcher.write_text('import sys\nsys.path.insert(0,'+repr(str(ROOT))+')\nfrom ats_headless import main\nsys.exit(main('+repr(str(fixture))+'))\n')
         self.cli=[sys.executable,str(launcher)]
@@ -63,8 +64,29 @@ exit 0
         self.assertEqual(sum(x['t']=='result' for x in records),1,(r.stdout,r.stderr))
         result=records[-1];self.assertEqual(result['ok'],ok,(result,r.stderr));self.assertEqual(r.returncode,0 if ok else 1)
         return result['data'] if ok else result
-    def deploy(self,name='demo',runtime='node'):
-        return self.api('services.deploy',dict(name=name,domain=name+'.example.com',repo_url='https://token@github.com/o/r.git',runtime=runtime,env={'TOKEN':'private-value'}))
+    def deploy(self,name='demo',runtime='node',ok=True):
+        return self.api('services.deploy',dict(name=name,domain=name+'.example.com',repo_url='https://token@github.com/o/r.git',runtime=runtime,env={'TOKEN':'private-value'}),ok=ok)
+    def test_a_name_that_is_already_a_system_unit_is_refused_and_the_unit_is_never_touched(self):
+        (self.units/'ssh.service').write_text('[Service]\nExecStart=/usr/sbin/sshd\n')
+        result=self.deploy('ssh',ok=False)
+        self.assertEqual(result['code'],'conflict');self.assertIn('already a system service',result['error'])
+        self.assertFalse((self.systemd/'ssh.service').exists())
+        self.assertNotIn('systemctl stop ssh',self.env.calls());self.assertNotIn('systemctl disable ssh',self.env.calls())
+        (self.initd/'legacy').write_text('#!/bin/sh\n')
+        self.assertEqual(self.deploy('legacy',ok=False)['code'],'conflict')
+    def test_a_hostname_the_tunnel_already_routes_elsewhere_is_not_taken_over(self):
+        cf=Path(self.env.cf_config)
+        cf.write_text('tunnel: test\ningress:\n  - hostname: demo.example.com\n    service: http://localhost:3000\n  - service: http_status:404\n')
+        result=self.deploy(ok=False)
+        self.assertEqual(result['code'],'conflict');self.assertIn('already routed',result['error'])
+        self.assertIn('http://localhost:3000',cf.read_text());self.assertFalse((self.systemd/'demo.service').exists())
+    def test_a_backup_record_whose_file_is_gone_can_still_be_deleted(self):
+        self.deploy();database=Path(self.env.storage)/'database'/'demo';(database/'db.sqlite').write_text('x')
+        made=self.api('backups.create',{'name':'demo'})
+        listed=[b for b in self.api('backups.list',{'name':'demo'})['backups'] if b['filename']==made['filename']][0]
+        Path(listed['local_path'] or os.path.join(self.a.BACKUP_DIR,made['filename'])).unlink()
+        self.assertTrue(self.api('backups.delete',{'id':listed['id']})['deleted'])
+        self.assertFalse([b for b in self.api('backups.list',{'name':'demo'})['backups'] if b['id']==listed['id']])
     def test_complete_service_and_backup_flow(self):
         deployed=self.deploy();self.assertEqual(deployed['runtime'],'node')
         self.assertTrue((self.systemd/'demo.service').is_file())
