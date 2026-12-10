@@ -100,7 +100,8 @@ def disks(extra=()):
                 continue
             seen.add(device)
             usage = shutil.disk_usage(path)
-            result.append({'path': path, 'total': usage.total, 'free': usage.free, 'used_percent': round(100.0 * (usage.total - usage.free) / usage.total, 1)})
+            # Same as df and the Monitor's Overview: used / (used + available); blocks reserved for root count as neither.
+            result.append({'path': path, 'total': usage.total, 'free': usage.free, 'used_percent': round(100.0 * usage.used / (usage.used + usage.free), 1)})
         except (OSError, ZeroDivisionError):
             continue
     return result

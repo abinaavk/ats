@@ -1332,6 +1332,20 @@ class SharedOperationTests(AppTestCase):
         self.assertEqual((u["pid"], u["cpu_percent"], u["memory_mb"], u["threads"], u["children"]),
                          (4242, 12.5, 50.0, 4, 2))
 
+    def test_live_usage_is_the_whole_service_from_systemd_like_the_history_and_the_limits(self):
+        # The live tiles used to read only the main process (missing every worker), while the history used systemd's figure.
+        svc = self.add_service()
+        readings = iter([{"ActiveState": "active", "MainPID": "4242", "CPUUsageNSec": "1000000000", "MemoryCurrent": "1", "TasksCurrent": "5"},
+                         {"ActiveState": "active", "MainPID": "4242", "CPUUsageNSec": "1250000000", "MemoryCurrent": str(300 * 1024 * 1024), "TasksCurrent": "5"}])
+        with mock.patch.object(self.app, "_unit_counters", side_effect=lambda name: next(readings)), \
+                mock.patch.object(self.app.time, "sleep"), mock.patch.object(self.app.time, "monotonic", side_effect=[10.0, 11.0]):
+            u = self.app.service_resource_usage("svc", svc)
+        self.assertEqual((u["cpu_percent"], u["memory_mb"], u["pid"], u["children"], u["source"]), (25.0, 300.0, 4242, 4, "systemd"))
+        # without systemd accounting it still falls back to the main process
+        with mock.patch.object(self.app, "_unit_counters", return_value={}), mock.patch.object(self.app, "psutil", None):
+            with self.assertRaises(self.app.ServiceOpError):
+                self.app.service_resource_usage("svc", svc)
+
     def test_update_config_resources_domain_and_port(self):
         svc = self.add_service()
         self.app.cloudflare.add_route("svc.example.com", 18001)
