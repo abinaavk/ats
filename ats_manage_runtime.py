@@ -241,6 +241,14 @@ def validate(a, args, current=None):
     safe_path(s['storage_path'])
     if 'env' in s:
         environment(s['env'])
+        # Variables from the service's environment file override the unit's own Environment= lines in systemd, whatever
+        # their order. A Node service gets PORT from ATS (the port its route and health check use): a PORT variable would
+        # silently move the app to another port and take the site down.
+        reserved = {'node': {'PORT'}}.get(s['runtime'], set())
+        clash = sorted(set(s['env']) & reserved)
+        if clash:
+            raise ValueError(f"{', '.join(clash)} is set by ATS for Node services (it is always the service's port, {s['port']}). "
+                             "Remove it from the environment variables; change the port in the configuration instead.")
     if 'auto_update' in args and not isinstance(args['auto_update'], bool):
         raise ValueError('auto_update must be boolean')
     s['auto_update'] = bool(s.get('auto_update', True))
