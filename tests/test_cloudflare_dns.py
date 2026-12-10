@@ -345,8 +345,11 @@ class DnsHostTests(base.HostAPI):
         self.deploy()
         self.cf.token = 'R' * 40                                         # revoked since: every API call now fails
         mark = len(self.cf.requests)
-        changed = self.api('services.config.set', {'name': 'demo', 'port': 8100})
-        self.assertEqual(changed['port'], 8100)
+        with socket.socket() as probe:                                   # any port that is free on this host, not a fixed one
+            probe.bind(('0.0.0.0', 0))
+            port = probe.getsockname()[1]
+        changed = self.api('services.config.set', {'name': 'demo', 'port': port})
+        self.assertEqual(changed['port'], port)
         self.assertEqual(self.requests_after(mark), [])
 
     def test_renaming_a_domain_moves_the_record_only_after_the_change_succeeded(self):

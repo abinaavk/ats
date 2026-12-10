@@ -230,6 +230,16 @@ def deploy(a, args):
         if a.db.query('SELECT id FROM services WHERE name=?', (name,), fetch_one=True):
             raise a.ServiceOpError('Service already exists', 'conflict')
         s = validate(a, args)
+        if hasattr(a, 'ensure_unit_name_free'):
+            try:
+                a.ensure_unit_name_free(name)
+            except ValueError as exc:
+                raise a.ServiceOpError(str(exc), 'conflict') from None
+        if hasattr(a.cloudflare, 'ensure_hostname_free'):
+            try:
+                a.cloudflare.ensure_hostname_free(s['domain'])
+            except ValueError as exc:
+                raise a.ServiceOpError(str(exc), 'conflict') from None
         directory, database = paths(a, s)
         log_path = os.path.join(getattr(a, 'LOGROTATE_DIR', '/etc/logrotate.d'), 'ats-' + name)
         locations = [directory, database, a._unit_path(name), log_path]
@@ -375,6 +385,8 @@ def configure(a, args):
         files = [a._unit_path(name), os.path.join(directory,'.ats.env'), os.path.join(directory,'.ats.docker.env')]
         snapshots = {p: open(p,'rb').read() if os.path.isfile(p) else None for p in files}
         with open(a.CLOUDFLARE_CONFIG,'rb') as stream: routes = stream.read()
+        if new['domain'] != old['domain'] and hasattr(a.cloudflare, 'ensure_hostname_free'):
+            a.cloudflare.ensure_hostname_free(new['domain'])     # never repoint another app's hostname
         restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env'))
         columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update')
         active = a.check_systemd_active(name)

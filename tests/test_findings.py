@@ -1361,6 +1361,46 @@ class SharedOperationTests(AppTestCase):
         port_event = [e for e in audit if e["action"] == "CONFIG_PORT"][-1]
         self.assertEqual((port_event["metadata"]["old_port"], port_event["metadata"]["new_port"]), (18001, new_port))
 
+    def test_a_failed_domain_swap_puts_the_old_route_back(self):
+        svc = self.add_service()
+        self.app.cloudflare.add_route("svc.example.com", 18001)
+        real_add = self.app.cloudflare.add_route
+
+        def add(domain, port, dns=True):
+            if domain == "broken.example.com":
+                raise RuntimeError("cloudflared did not become active")
+            return real_add(domain, port, dns=dns)
+        with mock.patch.object(self.app.cloudflare, "add_route", side_effect=add):
+            with self.assertRaises(RuntimeError):
+                self.app.service_update_config("svc", svc, domain="broken.example.com", log=lambda *a: None)
+        cf = slurp(self.env.cf_config)
+        self.assertIn("svc.example.com", cf)                       # the service still has its route
+        self.assertIn("http://localhost:18001", cf)
+        self.assertEqual(self.app.db.query("SELECT domain FROM services WHERE name='svc'", fetch_one=True)["domain"], "svc.example.com")
+
+    def test_a_domain_swap_never_takes_over_another_apps_hostname(self):
+        svc = self.add_service()
+        self.app.cloudflare.add_route("svc.example.com", 18001)
+        self.app.cloudflare.add_route("other.example.com", 3000)
+        with self.assertRaises(ValueError) as cm:
+            self.app.service_update_config("svc", svc, domain="other.example.com", log=lambda *a: None)
+        self.assertIn("already routed", str(cm.exception))
+        cf = slurp(self.env.cf_config)
+        self.assertIn("http://localhost:3000", cf)
+        self.assertIn("svc.example.com", cf)
+
+    def test_a_failed_port_migration_restores_route_and_unit(self):
+        svc = self.add_service()
+        self.app.cloudflare.add_route("svc.example.com", 18001)
+        before = self.unit_text()
+        new_port = free_port()
+        with mock.patch.object(self.app, "_rewrite_unit", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.app.service_update_config("svc", svc, port=str(new_port), log=lambda *a: None)
+        self.assertIn("http://localhost:18001", slurp(self.env.cf_config))
+        self.assertNotIn(f"http://localhost:{new_port}", slurp(self.env.cf_config))
+        self.assertEqual(self.unit_text(), before)
+
     def test_redeploy_replaces_code_and_updates_db(self):
         svc = self.add_service()
         spit(os.path.join(self.env.storage, "api", "svc", "OLD"), "x")

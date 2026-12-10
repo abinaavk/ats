@@ -324,7 +324,11 @@ def backup_restore(a,args):
 def backup_delete(a,args):
     b=find_backup(a,args);name=a.validate_service_name(b['service_name'])
     with a.service_lock(name):
-        if b['location']=='local':backup_path(a,b['filename']).unlink()
+        if b['location']=='local':
+            # A record whose file is already gone (deleted by hand, disk replaced) must still be removable.
+            p=Path(b['local_path']) if b.get('local_path') else Path(a.BACKUP_DIR)/filename(b['filename'])
+            if p.is_symlink():raise ValueError('Backup cannot be a symlink')
+            if p.is_file():p.unlink()
         else:
             r=command(['rclone','deletefile',remote(a,name,b['filename'])],timeout=120)
             if r.returncode:raise a.ServiceOpError('Drive deletion failed: '+r.stderr[-500:])
