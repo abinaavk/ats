@@ -3030,6 +3030,39 @@ def service_systemd_status(name: str, svc=None) -> str:
     return (result.stdout or "") + (result.stderr or "")
 
 
+def _unit_counters(name: str) -> Dict[str, str]:
+    try:
+        result = subprocess.run(["systemctl", "show", name, "--property=ActiveState,MainPID,CPUUsageNSec,MemoryCurrent,TasksCurrent"],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode:
+        return {}
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def _unit_resource_usage(name: str, window: float = 1.0) -> Optional[Dict]:
+    """CPU and memory of the WHOLE service from systemd's own accounting (every worker and child process).
+
+    This is the figure systemd enforces CPUQuota and MemoryMax against, and the one the operations collector
+    records every minute, so the live reading, the history and the limits all agree. None when systemd has no
+    accounting for the unit (then the caller falls back to the main process)."""
+    first = _unit_counters(name)
+    if first.get("ActiveState") not in ("active", "activating", "reloading") or not first.get("CPUUsageNSec", "").isdigit():
+        return None
+    started = time.monotonic()
+    time.sleep(window)
+    second = _unit_counters(name)
+    if not second.get("CPUUsageNSec", "").isdigit() or not second.get("MemoryCurrent", "").isdigit():
+        return None
+    elapsed = max(0.001, time.monotonic() - started)
+    cpu = max(0, int(second["CPUUsageNSec"]) - int(first["CPUUsageNSec"])) / 1e9 / elapsed * 100
+    tasks = int(second["TasksCurrent"]) if second.get("TasksCurrent", "").isdigit() else None
+    pid = int(second["MainPID"]) if second.get("MainPID", "").isdigit() and int(second["MainPID"]) > 0 else None
+    return {"running": True, "pid": pid, "cpu_percent": round(cpu, 1), "memory_mb": round(int(second["MemoryCurrent"]) / 1024 / 1024, 1),
+            "threads": tasks, "children": max(0, tasks - 1) if tasks else 0, "source": "systemd"}
+
+
 def service_resource_usage(name: str, svc=None) -> Dict:
     """
     CPU/memory/thread usage of the service's main process.
@@ -3037,6 +3070,9 @@ def service_resource_usage(name: str, svc=None) -> Dict:
     {"running": True, "pid", "cpu_percent", "memory_mb", "threads", "children"}.
     Raises ServiceOpError(code="unsupported") when psutil is not installed.
     """
+    usage = _unit_resource_usage(name)
+    if usage is not None:
+        return usage
     if not psutil:
         raise ServiceOpError("psutil not available - install with: pip install psutil", "unsupported")
     pid = get_service_pid(name)
