@@ -543,6 +543,11 @@ def print_status(msg: str, status: str = "info"):
     symbols = {"info": "▶", "success": "✓", "error": "✗", "warning": "⚠"}
     color = colors.get(status, C_CYAN)
     symbol = symbols.get(status, "▶")
+    api_log = globals().get("api_log")
+    if api_log is not None:
+        # Headless (--api) job: the message belongs in the job log Monitor shows, not on the hidden terminal.
+        api_log(str(msg), {"error": "error", "warning": "warn"}.get(status, "info"))
+        return
     print(f"{color}{symbol} {msg}{C_RESET}")
 
 # ==============================================================================
@@ -1001,6 +1006,63 @@ def run_as_gaia(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300, c
 
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"Command timeout: {' '.join(cmd)}")
+
+STREAM_MAX_LINES = 1500          # per command; a huge docker build or npm install must not flood a job log
+
+
+def run_as_gaia_streaming(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300,
+                          on_line: Optional[Callable[[str], None]] = None) -> Tuple[int, str]:
+    """Run a command as SERVICE_USER and hand every output line (stdout and stderr merged) to `on_line` as it appears.
+
+    Used for the slow steps of a job (git clone/pull, pip, npm, docker build) so Monitor shows live progress.
+    Returns (returncode, last lines of output). The caller redacts credentials before showing anything.
+    """
+    env = os.environ.copy()
+    env["HOME"] = f"/home/{SERVICE_USER}"
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    full_cmd = ["sudo", "-u", SERVICE_USER] + cmd
+    logger.info(f"EXEC(GAIA,stream): {' '.join(cmd)}")
+    tail: List[str] = []
+    shown = hidden = 0
+    timed_out = threading.Event()
+    process = subprocess.Popen(full_cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1)
+
+    def expire():
+        timed_out.set()
+        process.kill()
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        for raw in process.stdout:
+            # Progress bars redraw with \r; show each state once instead of one giant line.
+            for line in raw.rstrip("\n").split("\r"):
+                line = line.rstrip()
+                if not line:
+                    continue
+                tail.append(line[:2000])
+                del tail[:-80]
+                if on_line is None:
+                    continue
+                if shown < STREAM_MAX_LINES:
+                    shown += 1
+                    on_line(line[:500])
+                else:
+                    hidden += 1
+        returncode = process.wait()
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if hidden and on_line is not None:
+        on_line(f"... {hidden} more lines not shown")
+    if timed_out.is_set():
+        raise TimeoutError(f"Command timeout: {' '.join(cmd)}")
+    return returncode, "\n".join(tail)
+
 
 def run_root(cmd: List[str], timeout: int = 60):
     """

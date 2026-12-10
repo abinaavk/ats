@@ -40,8 +40,32 @@ class RecoveryTests(unittest.TestCase):
             row(db, 'twin-of-' + nonce, state, data)          # route() stores a second row keyed by the content fingerprint
 
     def recover(self, process):
+        async def run():
+            self.a._WEBHOOK_TASKS = set()
+            await ats_routing.recover(self.a)
+            await asyncio.gather(*list(self.a._WEBHOOK_TASKS))          # the daemon keeps running them; the test waits for them
         with mock.patch.object(ats_routing, 'process', process):
-            asyncio.run(ats_routing.recover(self.a))
+            asyncio.run(run())
+
+    def test_a_slow_delivery_never_holds_up_the_daemon_start(self):
+        # A delivery forwarded to a Global now waits for that server's update; start-up must not wait with it.
+        self.delivery('slow')
+        finished = []
+
+        async def process(a, store, nonce):
+            await asyncio.sleep(0.5)
+            finished.append(nonce)
+
+        async def run():
+            self.a._WEBHOOK_TASKS = set()
+            began = time.monotonic()
+            await ats_routing.recover(self.a)
+            self.assertLess(time.monotonic() - began, 0.2)
+            self.assertEqual(finished, [])
+            await asyncio.gather(*list(self.a._WEBHOOK_TASKS))
+            self.assertEqual(finished, ['slow'])
+        with mock.patch.object(ats_routing, 'process', process):
+            asyncio.run(run())
 
     def test_pending_deliveries_run_once_each_and_their_fingerprint_twins_are_ignored(self):
         self.delivery('d1')
