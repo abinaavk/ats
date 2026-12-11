@@ -1,4 +1,6 @@
 """Off-host copies of the registry backup: encrypted only, chunked, verified, fetched back, over a real TLS Global."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import base64
 import hashlib
 import os

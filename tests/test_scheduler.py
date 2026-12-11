@@ -1,4 +1,6 @@
 """The nightly backup scheduler: what it backs up, how it retries, and that one bad night never ends the schedule."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import asyncio
 import datetime
 import json

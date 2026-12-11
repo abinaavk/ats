@@ -1,4 +1,6 @@
 """Operators must be told *why* a Global is unreachable, without leaking secrets."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import json
 import os
 from pathlib import Path

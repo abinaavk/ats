@@ -1,4 +1,6 @@
 """Credential recovery keeps the selected server and explicit routes consistent."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 from pathlib import Path
 import secrets
 import sqlite3

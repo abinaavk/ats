@@ -1,4 +1,6 @@
 """Deleting services reliably, editing the Cloudflare tunnel config safely, installing Docker/rclone on demand."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import hashlib
 import os
 import re

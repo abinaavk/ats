@@ -3,6 +3,8 @@
 Only systemctl, sudo and the health check are the harness fakes; git is the real one, so what git actually does
 (detached HEAD, another branch checked out, diverged history, dirty tree, unreachable origin) is what is tested.
 """
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import asyncio
 import io
 import os

@@ -2,6 +2,8 @@
 
 Everything talks to tests/fake_cloudflare.py on 127.0.0.1; the real Cloudflare API is never contacted.
 """
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import json
 import os
 from pathlib import Path

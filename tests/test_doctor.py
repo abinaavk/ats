@@ -1,4 +1,6 @@
 """server doctor: every failure names its cause and fix, and nothing secret is printed."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import contextlib
 import io
 import json

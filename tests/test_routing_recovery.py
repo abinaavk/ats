@@ -1,4 +1,6 @@
 """Webhook deliveries left pending or running when the daemon stopped are recovered at start-up, one by one."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import asyncio
 import json
 import logging

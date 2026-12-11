@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 
+import ats_github
+
 
 def row(a, name):
     a.validate_service_name(name)
@@ -172,6 +174,37 @@ def user(a, argv, directory, timeout=600, stream=False):
     return out.strip()
 
 
+def git_remote(a, argv, directory, url, timeout=600, stream=True):
+    """A git command that talks to the repository (clone, fetch, pull). A failure that looks like GitHub refusing access
+    ends with what to do about it (log the service user in with gh), instead of git's bare "could not read Username"."""
+    try:
+        return user(a, argv, directory, timeout=timeout, stream=stream)
+    except a.ServiceOpError as error:
+        extra = ats_github.hint(str(error), url, a.SERVICE_USER)
+        if not extra:
+            raise
+        raise a.ServiceOpError(str(error).rstrip() + '\n' + extra.strip(), getattr(error, 'code', 'failed')) from None
+
+
+def adopt_gh(a, name, s, directory, say):
+    """A service whose URL still carries a token switches to gh once gh can read the repository: the token leaves the
+    database and .git/config. If the check fails nothing changes, so the update goes on with the token as before."""
+    url = s.get('repo_url') or ''
+    if not ats_github.has_token(url) or not ats_github.ready(a.SERVICE_USER):
+        return
+    clean = ats_github.plain(url)
+    try:
+        user(a, ['git', 'ls-remote', '--exit-code', '--heads', '--', clean, s.get('branch') or 'main'], directory, timeout=60)
+    except a.ServiceOpError:
+        say('gh cannot read this repository yet, so its URL keeps the existing token.', 'warning')
+        return
+    user(a, ['git', 'remote', 'set-url', 'origin', clean], directory)
+    sql(a, 'UPDATE services SET repo_url=?,updated_at=CURRENT_TIMESTAMP WHERE name=?', (clean, name))
+    s['repo_url'] = clean
+    a.audit_log('REPO_URL_GH', name, {'repo_url': clean})
+    say('GitHub access now goes through gh: the token was removed from the repository URL.')
+
+
 def dependencies(a, s, recreate=False):
     directory, _ = paths(a, s)
     if s['runtime'] == 'docker':
@@ -288,7 +321,7 @@ def deploy(a, args):
             os.makedirs(database, mode=0o750)
             for path in (directory, database):
                 shutil.chown(path, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
-            step(a, 'clone', lambda: user(a, ['git', 'clone', '--progress', '--branch', s['branch'], '--single-branch', '--', s['repo_url'], directory], os.path.dirname(directory), stream=True))
+            step(a, 'clone', lambda: git_remote(a, ['git', 'clone', '--progress', '--branch', s['branch'], '--single-branch', '--', s['repo_url'], directory], os.path.dirname(directory), s['repo_url']))
             logs = os.path.join(directory, 'logs')
             if os.path.lexists(logs):
                 if os.path.islink(logs) or not os.path.isdir(logs):
@@ -362,13 +395,14 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
         try:
             # Fetch/reset is the same branch policy used by the webhook and manual updates.
             branch = s.get('branch') or 'main'
+            adopt_gh(a, name, s, directory, say)
             if current_branch != branch:
                 say(f'Switching to branch {branch}...')
-                user(a,['git','fetch','origin',branch],directory,stream=True)
+                git_remote(a,['git','fetch','origin',branch],directory,s.get('repo_url'))
                 user(a,['git','checkout','-B',branch,'FETCH_HEAD'],directory)
             say(f'Pulling the latest code from origin/{branch}...')
             try:
-                output = step(a, 'clone', lambda: user(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, stream=True))
+                output = step(a, 'clone', lambda: git_remote(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url')))
             except a.ServiceOpError as error:
                 if 'fast-forward' in str(error):
                     raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
@@ -1017,7 +1051,7 @@ def run(a, op, args):
             record=ops.begin(a,replacement,'redeploy',ops.commit(a,s))
             try:
                 shutil.chown(staging,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
-                step(a,'clone',lambda:user(a,['git','clone','--progress','--branch',branch,'--single-branch','--',repo,staging],os.path.dirname(directory),stream=True))
+                step(a,'clone',lambda:git_remote(a,['git','clone','--progress','--branch',branch,'--single-branch','--',repo,staging],os.path.dirname(directory),repo))
                 step(a,'stop',lambda:a._systemctl('stop',name))
                 os.rename(directory,saved); moved=True
                 os.rename(staging,directory)

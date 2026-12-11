@@ -16,6 +16,7 @@ import time
 import ats_cluster
 import ats_global_setup as gs
 import ats_server_cli as cli
+import yaml
 
 OK, WARN, FAIL = 'ok', 'warn', 'fail'
 MARK = {OK: '✔', WARN: '!', FAIL: '✖'}
@@ -245,6 +246,30 @@ def failed_unit_line(report, label, units, ignore=()):
         report.add(OK, f'{label}: failed services', 'none')
 
 
+def github_line(report):
+    """Private github.com repositories are cloned and pulled through gh, logged in as the service user."""
+    import ats_github
+    if not ats_github.enabled():
+        return
+    try:
+        user = cli.ats_settings().get('service_user') or os.environ.get('ATS_SERVICE_USER')
+    except (OSError, ValueError, yaml.YAMLError):
+        user = os.environ.get('ATS_SERVICE_USER')
+    if not user:
+        return
+    state = ats_github.status(user, refresh=True)
+    login = f'sudo -u {user} -H gh auth login (choose HTTPS)'
+    if not state['installed']:
+        report.add(WARN, 'GitHub', 'the GitHub CLI (gh) is not installed: private repositories need a token in their URL',
+                   'install gh (https://cli.github.com, or: sudo apt-get install gh), then run: ' + login)
+    elif not state['logged_in']:
+        report.add(WARN, 'GitHub', f'gh is installed but {user} is not logged in: private repositories need a token in their URL',
+                   'run: ' + login)
+    else:
+        who = f' as {state["account"]}' if state['account'] else ''
+        report.add(OK, 'GitHub', f'gh is logged in for {user}{who}; github.com is cloned and pulled without tokens in URLs')
+
+
 def tool_checks(report):
     """Docker and rclone are optional, but deployments and backups need them; say what is missing and how to add it."""
     def run_quiet(argv, timeout=10):
@@ -274,6 +299,7 @@ def tool_checks(report):
             report.add(OK, 'rclone', f'{len(remotes)} remote(s) configured')
         else:
             report.add(WARN, 'rclone', 'installed but no remote is configured', 'run: rclone config')
+    github_line(report)
     import ats_terminal
     ok, reason = ats_terminal.available()
     report.add(OK if ok else WARN, 'Terminal', 'this server can open terminals for Monitor' if ok else (reason or 'not available'),

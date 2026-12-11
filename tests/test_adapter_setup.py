@@ -1,4 +1,6 @@
 """Adapter previews use the configured instance and leave runtime state untouched."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import contextlib
 import io
 import os

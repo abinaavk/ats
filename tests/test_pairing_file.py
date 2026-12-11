@@ -1,4 +1,6 @@
 """Private automatic export and option 12 behavior; no real service operations."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import argparse
 import asyncio
 import contextlib

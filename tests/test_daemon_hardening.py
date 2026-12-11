@@ -1,4 +1,6 @@
 """Small daemon behaviours that were untested: the instance lock, the offload timeout, and the Python version guard."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import asyncio
 import io
 import os

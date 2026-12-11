@@ -1,4 +1,6 @@
 """The Local follows a Global's update job, so a webhook delivery's record ends with the real outcome, not "dispatched"."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import asyncio
 import unittest
 

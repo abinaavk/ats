@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Optional, Dict, List, Tuple, Callable
 from dataclasses import dataclass
 import threading
+import ats_github                 # git → github.com through gh when the service user is logged in
 
 # --- DEPENDENCY SAFEGUARD ---
 try:
@@ -984,8 +985,10 @@ def run_as_gaia(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300, c
     """
     env = os.environ.copy()
     env["HOME"] = f"/home/{SERVICE_USER}"
-    full_cmd = ["sudo", "-u", SERVICE_USER] + cmd
-    logger.info(f"EXEC(GAIA): {' '.join(cmd)}")
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    # git reaches github.com through gh when the service user is logged in to it (ats_github); other commands are unchanged
+    full_cmd = ["sudo", "-u", SERVICE_USER] + ats_github.wrap(cmd, SERVICE_USER)
+    logger.info(f"EXEC(GAIA): {redact_repo_url(' '.join(cmd))}")
 
     try:
         result = subprocess.run(
@@ -1021,8 +1024,8 @@ def run_as_gaia_streaming(cmd: List[str], cwd: Optional[str] = None, timeout: in
     env["HOME"] = f"/home/{SERVICE_USER}"
     env.setdefault("PYTHONUNBUFFERED", "1")
     env["GIT_TERMINAL_PROMPT"] = "0"
-    full_cmd = ["sudo", "-u", SERVICE_USER] + cmd
-    logger.info(f"EXEC(GAIA,stream): {' '.join(cmd)}")
+    full_cmd = ["sudo", "-u", SERVICE_USER] + ats_github.wrap(cmd, SERVICE_USER)
+    logger.info(f"EXEC(GAIA,stream): {redact_repo_url(' '.join(cmd))}")
     tail: List[str] = []
     shown = hidden = 0
     timed_out = threading.Event()
@@ -1311,7 +1314,8 @@ def validate_git_url(url: str) -> str:
             raise ValueError("Invalid Git URL format.")
     else:
         raise ValueError("Invalid Git URL format (only https:// and git@ URLs are accepted; plain http:// is rejected).")
-    return url
+    # With gh logged in for the service user, github.com needs no token in the URL: store it without one.
+    return ats_github.preferred(url, SERVICE_USER)
 
 # ==============================================================================
 #   CLOUDFLARE MANAGEMENT
@@ -1789,7 +1793,7 @@ async def deploy_service_async():
 
             # Clone repository
             returncode, stdout, stderr = await run_async_command(
-                ["sudo", "-u", SERVICE_USER, "git", "clone", "-b", branch, repo_url, name],
+                ["sudo", "-u", SERVICE_USER] + ats_github.wrap(["git", "clone", "-b", branch, repo_url, name], SERVICE_USER),
                 cwd=api_parent,
                 timeout=300
             )
