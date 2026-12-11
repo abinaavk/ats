@@ -90,6 +90,26 @@ class RealGitUpdateTests(base.AppTestCase):
         self.assertIn('brought up to date', shown)
         self.assertEqual(self.option4().count('brought up to date'), 0)          # once only: the next update leaves it alone
 
+    def test_a_unit_changed_by_hand_is_never_replaced(self):
+        # The ATS Monitor's instructions ask users to edit its unit (start command, user, environment): ATS must keep it.
+        edited = self.unit().replace('User=root', 'User=root\nEnvironment="ATS_SECURITY_DB=/var/lib/monitor/security.sqlite3"')
+        Path(self.systemd_dir, 'svc.service').write_text(edited)
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
+        shown = self.option4()
+        self.assertEqual(self.unit(), edited)
+        self.assertEqual(self.restarts(), 0)
+        self.assertIn('changed by hand', shown)
+
+    def test_a_replaced_unit_is_backed_up_first(self):
+        before = self.unit()
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
+        self.option4()
+        folder = Path(self.app.ATS_HOME, 'unit-backups')
+        kept = sorted(folder.glob('svc.*.service'))
+        self.assertTrue(kept, 'no backup was kept')
+        self.assertEqual(kept[-1].read_text(), before)
+        self.assertEqual(oct(kept[-1].stat().st_mode & 0o777), '0o600')
+
     def test_a_refreshed_unit_that_does_not_come_up_healthy_is_put_back(self):
         before = self.unit()
         (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")

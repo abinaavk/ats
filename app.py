@@ -1513,7 +1513,7 @@ cloudflare = CloudflareManager(CLOUDFLARE_CONFIG)
 #   SYSTEMD SERVICE GENERATION
 # ==============================================================================
 
-def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, db_dir: str) -> str:
+def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, db_dir: str, own_config: bool = True) -> str:
     """Generate systemd service file — supports Python (gunicorn) and Node.js (npm start)"""
 
     if config.runtime == "node":
@@ -1523,7 +1523,7 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
             f'Environment="NODE_ENV=production"\n'
             f'Environment="PORT={config.port}"'
         )
-    elif os.path.isfile(os.path.join(api_dir, "gunicorn.conf.py")):
+    elif own_config and os.path.isfile(os.path.join(api_dir, "gunicorn.conf.py")):
         # The app ships its own gunicorn configuration (worker class, worker count, timeouts): it knows what it needs.
         # A WebSocket app such as ATS Monitor needs ONE gevent-websocket worker; forcing several sync workers on it broke
         # Socket.IO ("400 Invalid session"). ATS still decides the port and where the logs go: command-line options win.

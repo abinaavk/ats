@@ -74,7 +74,7 @@ def write_env(a, s, env):
         shutil.chown(os.path.join(directory, filename), user=a.SERVICE_USER, group=a.SERVICE_GROUP)
 
 
-def unit(a, s):
+def unit(a, s, own_config=True):
     directory, database = paths(a, s)
     safe_path(directory); safe_path(database)
     logs = os.path.join(directory, 'logs')
@@ -82,7 +82,7 @@ def unit(a, s):
                           repo_url=s['repo_url'], workers=s['workers'], max_memory_mb=s['max_memory_mb'],
                           cpu_quota=s['cpu_quota'], runtime=s['runtime'])
     if s['runtime'] != 'docker':
-        content = a.generate_systemd_service(cfg, directory, logs, database)
+        content = a.generate_systemd_service(cfg, directory, logs, database, own_config=own_config)
         return content.replace('# Environment\n', f'# Environment\nEnvironmentFile=-{directory}/.ats.env\n')
     docker = shutil.which('docker')
     if not docker:
@@ -371,9 +371,34 @@ def deploy(a, args):
             raise
 
 
-def refresh_unit(a, name, s):
-    """Rewrite a service's systemd unit when the one on disk is not what this ATS would write now (ATS changed how services
-    start, or the app gained its own gunicorn.conf.py). Returns the previous unit to restore if the restart fails, else None."""
+def backup_unit(a, name, content):
+    """Keep a copy of a unit before ATS replaces it (ATS_HOME/unit-backups/NAME.TIMESTAMP.service, private), so a unit edited
+    by hand can always be put back. Returns the path, or None when it could not be written."""
+    try:
+        folder = os.path.join(a.ATS_HOME, 'unit-backups')
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+        for n in range(100):                          # two backups in the same second get distinct names
+            path = os.path.join(folder, f"{name}.{stamp}{'-' + str(n) if n else ''}.service")
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                continue
+        else:
+            return None
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(content)
+        return path
+    except OSError:
+        return None
+
+
+def refresh_unit(a, name, s, say=None):
+    """Bring a service's unit up to date with how this ATS starts services (e.g. an app's own gunicorn.conf.py) - but only a
+    unit that is exactly what an earlier ATS wrote. A unit someone edited by hand (the ATS Monitor's own instructions ask for
+    that) is never replaced: it may carry the user, environment and permissions that service needs. Whatever is replaced is
+    backed up first. Returns the previous unit to restore if the restart fails, else None."""
     path = a._unit_path(name)
     try:
         with open(path) as stream:
@@ -383,6 +408,17 @@ def refresh_unit(a, name, s):
     wanted = unit(a, s)
     if current == wanted:
         return None
+    directory, database = paths(a, s)
+    cfg = a.ServiceConfig(name=s['name'], port=s['port'], domain=s['domain'], storage_path=s['storage_path'], repo_url=s['repo_url'],
+                          workers=s['workers'], max_memory_mb=s['max_memory_mb'], cpu_quota=s['cpu_quota'], runtime=s['runtime'])
+    earlier = {unit(a, s, own_config=False),                                                   # deployed by an earlier ATS
+               a.generate_systemd_service(cfg, directory, os.path.join(directory, 'logs'), database, own_config=False)}   # older CLI deploy
+    if current not in earlier:
+        if say:
+            say('This service\'s systemd unit was changed by hand, so ATS left it as it is.')
+        return None
+    if not backup_unit(a, name, current):
+        return None                                   # never replace a unit that could not be kept first
     atomic(path, wanted, 0o644)
     a.run_root(['systemctl', 'daemon-reload'])
     return current
@@ -432,7 +468,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             unchanged = before == after if before and after else ('Already up to date' in output or 'Already up-to-date' in output)
             # An outdated unit is brought up to date here, so an ATS upgrade reaches services already deployed (the next update
             # or push), and the service is restarted with it even when no new code arrived.
-            previous_unit = refresh_unit(a, name, s) if s.get('runtime') != 'docker' else None
+            previous_unit = refresh_unit(a, name, s, say) if s.get('runtime') != 'docker' else None
             if previous_unit is not None:
                 say('The way this service is started was brought up to date with this ATS version.')
             if unchanged and not rebuild and not reinstall and s.get('runtime') != 'docker' and previous_unit is None:
@@ -492,6 +528,13 @@ def configure(a, args):
         try:
             if new['repo_url'] != old['repo_url']: user(a,['git','remote','set-url','origin',new['repo_url']],directory)
             if 'env' in args: write_env(a, new, args['env'])
+            try:
+                with open(a._unit_path(name)) as stream:
+                    before_unit = stream.read()
+            except OSError:
+                before_unit = None
+            if before_unit is not None and before_unit != unit(a, new):
+                backup_unit(a, name, before_unit)          # a hand-edited unit can always be put back from ATS_HOME/unit-backups
             atomic(a._unit_path(name), unit(a,new), 0o644)
             if new['domain'] != old['domain']: a.cloudflare.remove_route(old['domain'], dns=False)      # old DNS record stays until success
             if new['domain'] != old['domain'] or new['port'] != old['port']:
