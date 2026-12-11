@@ -214,8 +214,11 @@ def configure(store, args, interactive):
             import sqlite3
             with open(cfgpath) as f:
                 cfg = yaml.safe_load(f) or {}
-            dbpath = Path(ats_home_of(cfg)) / 'ats.db'
-            if dbpath.exists():
+            try:
+                dbpath = Path(ats_home_of(cfg)) / 'ats.db'
+            except ValueError:
+                dbpath = None              # ATS itself is not configured yet, so no service can be using the hostname
+            if dbpath and dbpath.exists():
                 with sqlite3.connect(dbpath) as db:
                     if db.execute('SELECT 1 FROM services WHERE domain=?', (host,)).fetchone():
                         raise ValueError('Webhook hostname is already used by a service')

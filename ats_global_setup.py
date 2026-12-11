@@ -240,6 +240,9 @@ def build_plan(store, *, port=None, config_path=None, monitor_adapter=None,
         known = [checkout.parent/'ats-monitor'/'remote_host.py', Path(DEFAULT_MONITOR_DIR)/'remote_host.py',
                  *sorted(storage.glob('api/*/remote_host.py')), *sorted(Path('/opt').glob('ats-monitor*/remote_host.py'))]
         found = list(dict.fromkeys(str(p.resolve()) for p in known if p.is_file()))
+        if len(found) > 1:
+            raise MonitorMissing('Several Monitor companions were found (' + ', '.join(found) + '); choose one with '
+                                 '--monitor-adapter /absolute/path/remote_host.py')
         if len(found) != 1:
             raise MonitorMissing('Monitor companion not found. Re-run with --install-monitor to install it into '+DEFAULT_MONITOR_DIR+
                              ', or select an existing copy with --monitor-adapter /absolute/path/remote_host.py')

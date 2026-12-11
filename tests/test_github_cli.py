@@ -108,12 +108,28 @@ class GitWrapTests(FakeGh):
 
 
 class PreferredAndHintTests(FakeGh):
-    def test_token_is_dropped_only_when_gh_works(self):
+    def test_token_is_dropped_only_when_gh_can_read_the_repository(self):
         self.gh(False)
         self.assertEqual(ats_github.preferred(TOKEN_URL, self.user), TOKEN_URL)
         self.gh(True); ats_github._cache.clear()
-        self.assertEqual(ats_github.preferred(TOKEN_URL, self.user), PLAIN_URL)
+        with unittest.mock.patch.object(ats_github, 'can_read', return_value=True) as check:
+            self.assertEqual(ats_github.preferred(TOKEN_URL, self.user), PLAIN_URL)
+            check.assert_called_once_with(PLAIN_URL, self.user)
+        with unittest.mock.patch.object(ats_github, 'can_read', return_value=False):      # the token reaches what gh's account cannot
+            self.assertEqual(ats_github.preferred(TOKEN_URL, self.user), TOKEN_URL)
         self.assertEqual(ats_github.preferred('https://tok@gitlab.com/o/r', self.user), 'https://tok@gitlab.com/o/r')
+
+    def test_can_read_asks_git_through_gh_and_caches(self):
+        path = self.gh(True)
+        ats_github._reads.clear(); self.addCleanup(ats_github._reads.clear)
+        self.assertTrue(ats_github.ready(self.user))                         # the gh status is cached before git is mocked
+        with unittest.mock.patch('subprocess.run', return_value=unittest.mock.Mock(returncode=0)) as run:
+            self.assertTrue(ats_github.can_read(PLAIN_URL, self.user))
+            self.assertTrue(ats_github.can_read(PLAIN_URL, self.user))
+        argv = run.call_args_list[-1][0][0]
+        self.assertEqual(argv[0], 'git'); self.assertIn(f'credential.https://github.com.helper=!{path} auth git-credential', argv)
+        self.assertEqual(argv[-4:], ['--exit-code', '--', PLAIN_URL, 'HEAD'])
+        self.assertEqual(sum(1 for c in run.call_args_list if c[0][0][0] == 'git'), 1)        # the second answer came from the cache
 
     def test_hints(self):
         refused = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
