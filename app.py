@@ -2820,8 +2820,35 @@ SYSTEMCTL_TIMEOUT = 60
 RESTART_SETTLE_SECONDS = 2
 
 
+def _own_service_logs(name: str) -> None:
+    """Hand an ATS service's log files back to its service user before the service starts.
+
+    ATS points gunicorn at <service>/logs/error.log and access.log. A file there left owned by root (the service once ran as root,
+    or a root command created it) makes gunicorn exit at once ("error.log isn't writable"), so the service never comes up. Only
+    the logs folder itself and the regular files directly in it are touched, never symlinks, so nothing outside it can be reached."""
+    try:
+        import grp, pwd, stat as st
+        row = db.query("SELECT name, storage_path, runtime FROM services WHERE name=?", (name,), fetch_one=True)
+        row = dict(row) if row else None
+        if not row or row.get("runtime") == "docker":
+            return
+        logs = os.path.join(get_service_path(row["storage_path"], row["name"]), "logs")
+        uid, gid = pwd.getpwnam(str(SERVICE_USER)).pw_uid, grp.getgrnam(str(SERVICE_GROUP)).gr_gid
+        top = os.lstat(logs)
+        if not st.S_ISDIR(top.st_mode):
+            return
+        for entry in [logs] + [os.path.join(logs, f) for f in os.listdir(logs)]:
+            info = os.lstat(entry)
+            if (st.S_ISREG(info.st_mode) or st.S_ISDIR(info.st_mode)) and (info.st_uid, info.st_gid) != (uid, gid):
+                os.chown(entry, uid, gid, follow_symlinks=False)
+    except Exception:
+        pass                                 # best effort: never block a start over log ownership
+
+
 def _systemctl(action: str, name: str) -> None:
     """Run `systemctl <action> <name>`; raise ServiceOpError on failure."""
+    if action in ("start", "restart"):
+        _own_service_logs(name)
     try:
         result = subprocess.run(["systemctl", action, name], capture_output=True, text=True,
                                 timeout=SYSTEMCTL_TIMEOUT)
