@@ -589,7 +589,8 @@ logger.addFilter(_RedactCredentials())
 def audit_log(action: str, target: str, metadata: Optional[Dict] = None):
     """Enhanced audit logging with structured data"""
     entry = {
-        "timestamp": datetime.datetime.now().isoformat(),
+        # With the server's UTC offset ("2026-12-11T15:58:00+00:00"): a browser in another time zone shows the real moment.
+        "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "action": action,
         "target": target,
         "user": os.environ.get('SUDO_USER', getpass.getuser()),
@@ -6677,7 +6678,7 @@ async def update_database_async():
 
                 db.query(
                     "UPDATE services SET status=?, last_health_check=? WHERE id=?",
-                    (status, datetime.datetime.now().isoformat(), svc['id'])
+                    (status, datetime.datetime.now().astimezone().isoformat(timespec="seconds"), svc['id'])
                 )
                 updated_count += 1
                 status_icon = f"{C_GREEN}●{C_RESET}" if is_healthy else f"{C_RED}●{C_RESET}"
