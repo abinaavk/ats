@@ -143,7 +143,7 @@ def _ats_detect_service_user() -> str:
             return sorted(candidates)[0]
     except Exception:
         pass
-    return "gaia"
+    return ""          # no regular user on this machine: the setup wizard asks instead of assuming a name
 
 
 def _ats_detect_cloudflare_config() -> Optional[str]:
@@ -280,7 +280,10 @@ def _ats_first_run_wizard(cfg: Dict) -> Dict:
             instance_name = re.sub(r"[^a-zA-Z0-9_-]", "", env_instance) or None
 
         detected_user = cfg.get("service_user") or _ats_detect_service_user()
-        service_user = input(f"  Service user to run apps as [{detected_user}]: ").strip() or detected_user
+        service_user = ""
+        while not service_user:
+            prompt = f"  Service user to run apps as [{detected_user}]: " if detected_user else "  Service user to run apps as (an existing non-root user): "
+            service_user = input(prompt).strip() or detected_user
 
         existing_domain = cfg.get("main_domain")
         while True:
@@ -380,7 +383,11 @@ def load_ats_config() -> Dict:
             continue
 
         if key == "service_user":
-            resolved[key] = _ats_detect_service_user()
+            detected = _ats_detect_service_user()
+            if detected:
+                resolved[key] = detected
+            else:
+                needs_wizard = True
         elif key == "cloudflare_config":
             resolved[key] = _ats_detect_cloudflare_config() or "/etc/cloudflared/config.yml"
         elif key == "default_storage":

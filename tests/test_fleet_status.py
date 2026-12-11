@@ -67,7 +67,8 @@ class StatusTests(Repos):
         self.assertTrue(metrics['disks'] and all(0 <= d['used_percent'] <= 100 for d in metrics['disks']))
         self.assertEqual(len(metrics['load']), 3)
         self.assertEqual(data['companion'], {'available': False})
-        text = json.dumps(data)
+        # The checkout's latest commit subject is free text written by people (it may well say "token"): judge everything else.
+        text = json.dumps(dict(data, ats={k: v for k, v in data.get('ats', {}).items() if k != 'subject'}))
         for private in ('secret', 'password', 'token', 'ATS_CLUSTER_DB'):
             self.assertNotIn(private, text)
 

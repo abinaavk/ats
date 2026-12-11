@@ -214,7 +214,7 @@ def configure(store, args, interactive):
             import sqlite3
             with open(cfgpath) as f:
                 cfg = yaml.safe_load(f) or {}
-            dbpath = Path(cfg.get('ats_home', os.environ.get('ATS_HOME', '/home/gaia'))) / 'ats.db'
+            dbpath = Path(ats_home_of(cfg)) / 'ats.db'
             if dbpath.exists():
                 with sqlite3.connect(dbpath) as db:
                     if db.execute('SELECT 1 FROM services WHERE domain=?', (host,)).fetchone():
@@ -239,6 +239,16 @@ def configure(store, args, interactive):
         print('Local configuration saved. Existing webhook routes were preserved.')
 
 
+def ats_home_of(settings):
+    """ATS's data folder, decided exactly as the daemon decides it: the settings file, ATS_HOME, else /home/<service user>/ats."""
+    if settings.get('ats_home') or os.environ.get('ATS_HOME'):
+        return settings.get('ats_home') or os.environ['ATS_HOME']
+    user = settings.get('service_user') or os.environ.get('ATS_SERVICE_USER')
+    if not user:
+        raise ValueError('ATS is not configured on this server yet (no service user): run sudo python3 app.py once')
+    return f'/home/{user}/ats'
+
+
 def ats_settings():
     """This instance's ATS settings file, found the same way the daemon finds it."""
     instance = os.environ.get('ATS_INSTANCE', '')
@@ -250,7 +260,7 @@ def ats_settings():
 
 def ats_database():
     """This instance's service database."""
-    return Path(ats_settings().get('ats_home') or os.environ.get('ATS_HOME') or '/home/gaia') / 'ats.db'
+    return Path(ats_home_of(ats_settings())) / 'ats.db'
 
 
 def github_repository(url):

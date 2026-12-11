@@ -234,9 +234,12 @@ def build_plan(store, *, port=None, config_path=None, monitor_adapter=None,
     updated_cf = api_route(configured_cf, origin.hostname, port)
     adapter = monitor_adapter or os.environ.get('ATS_MONITOR_ADAPTER') or saved_env.get('ATS_MONITOR_ADAPTER') or settings.get('monitor_adapter')
     if not adapter:
+        # Where a Monitor normally is: next to this checkout, the default install folder, deployed as an ATS service under
+        # this server's storage root, or any /opt/ats-monitor* copy. Nothing machine-specific is listed.
+        storage = Path(str(settings.get('default_storage') or '/opt'))
         known = [checkout.parent/'ats-monitor'/'remote_host.py', Path(DEFAULT_MONITOR_DIR)/'remote_host.py',
-                 Path('/opt/api/monitor/remote_host.py'), Path('/opt/ats-monitor-server2/remote_host.py')]
-        found = [str(p) for p in known if p.is_file()]
+                 *sorted(storage.glob('api/*/remote_host.py')), *sorted(Path('/opt').glob('ats-monitor*/remote_host.py'))]
+        found = list(dict.fromkeys(str(p.resolve()) for p in known if p.is_file()))
         if len(found) != 1:
             raise MonitorMissing('Monitor companion not found. Re-run with --install-monitor to install it into '+DEFAULT_MONITOR_DIR+
                              ', or select an existing copy with --monitor-adapter /absolute/path/remote_host.py')
