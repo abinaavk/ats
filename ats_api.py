@@ -75,6 +75,8 @@ def summary(a,s):
     result={k:v for k,v in s.items() if k not in ('webhook_secret',)}
     result['repo_url']=a.redact_repo_url(s['repo_url'])
     result['path']=a.get_service_path(s['storage_path'],s['name'])
+    # The app's own gunicorn.conf.py decides its workers (see generate_systemd_service): the Workers setting does not apply then.
+    result['own_gunicorn_config']=s.get('runtime')=='python' and os.path.isfile(os.path.join(result['path'],'gunicorn.conf.py'))
     try:status=command(['systemctl','is-active',s['name']]).stdout.strip()
     except (OSError,subprocess.SubprocessError):status='unknown'
     result.update(status=status or 'unknown',healthy=status=='active',auto_update=bool(s.get('auto_update',1)),webhook_configured=bool(s.get('webhook_secret')))

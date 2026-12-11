@@ -371,6 +371,23 @@ def deploy(a, args):
             raise
 
 
+def refresh_unit(a, name, s):
+    """Rewrite a service's systemd unit when the one on disk is not what this ATS would write now (ATS changed how services
+    start, or the app gained its own gunicorn.conf.py). Returns the previous unit to restore if the restart fails, else None."""
+    path = a._unit_path(name)
+    try:
+        with open(path) as stream:
+            current = stream.read()
+    except OSError:
+        return None
+    wanted = unit(a, s)
+    if current == wanted:
+        return None
+    atomic(path, wanted, 0o644)
+    a.run_root(['systemctl', 'daemon-reload'])
+    return current
+
+
 def update(a, name, s, log=None, rebuild=False, reinstall=False):
     started = time.time()
     # Progress goes to whoever asked (the CLI menu prints it, webhooks log it). Only step names and short
@@ -392,6 +409,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
         record = ops.begin(a,s,'rebuild' if rebuild else 'dependencies' if reinstall else 'update',before)
         current_branch = user(a, ['git','branch','--show-current'],directory)
         a.audit_log('UPDATE_STARTED', name)
+        previous_unit = None
         try:
             # Fetch/reset is the same branch policy used by the webhook and manual updates.
             branch = s.get('branch') or 'main'
@@ -412,7 +430,12 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             # checkout already moved to the new code and the pull then (correctly) says "Already up to date".
             after = user(a, ['git', 'rev-parse', 'HEAD'], directory)
             unchanged = before == after if before and after else ('Already up to date' in output or 'Already up-to-date' in output)
-            if unchanged and not rebuild and not reinstall and s.get('runtime') != 'docker':
+            # An outdated unit is brought up to date here, so an ATS upgrade reaches services already deployed (the next update
+            # or push), and the service is restarted with it even when no new code arrived.
+            previous_unit = refresh_unit(a, name, s) if s.get('runtime') != 'docker' else None
+            if previous_unit is not None:
+                say('The way this service is started was brought up to date with this ATS version.')
+            if unchanged and not rebuild and not reinstall and s.get('runtime') != 'docker' and previous_unit is None:
                 ops.finish(a,record,'success',ops.commit(a,s))
                 say('Already up to date: nothing to deploy', 'success')
                 return {'ok': True, 'status': 'active' if a.check_systemd_active(name) else 'inactive', 'message': 'Already up to date', 'updated': False}
@@ -435,6 +458,13 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             say('Service restarted with new code', 'success')
             return {'ok': True, 'status': 'active', 'message': 'Service restarted with new code', 'updated': True}
         except Exception as error:
+            if previous_unit is not None:          # the new start command did not come up healthy: go back to the previous one
+                try:
+                    atomic(a._unit_path(name), previous_unit, 0o644)
+                    a.run_root(['systemctl', 'daemon-reload'])
+                    a._systemctl('restart', name)
+                except Exception:
+                    pass
             ops.finish(a,record,'failed',ops.commit(a,s),error)
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds,error_message) VALUES (?,?,?,?)', (name,'failed',time.time()-started,a.redact_repo_url(str(error))))
             a.audit_log('UPDATE_FAILED', name, {'error': a.redact_repo_url(str(error))})
