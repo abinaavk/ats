@@ -6,6 +6,8 @@ other backslash is kept; EnvironmentFile= does no $-expansion or %-specifiers) a
 left-trimmed, '#' starts a comment, the value after the first '=' is literal).
 """
 import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
+import os
 from pathlib import Path
 import sys
 import tempfile

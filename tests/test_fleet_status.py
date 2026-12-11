@@ -1,4 +1,6 @@
 """Fleet status and safe self-update, using real git repositories in temporary directories."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import http.client
 import json
 import os

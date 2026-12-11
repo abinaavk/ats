@@ -1,4 +1,6 @@
 """Protocol and runtime boundary tests; no host services required."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import contextlib
 import importlib.util
 import io

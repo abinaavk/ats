@@ -9,6 +9,8 @@ Run (PyYAML must be importable, e.g. via PYTHONPATH):
 
     PYTHONPATH=/path/with/pyyaml python3 -m unittest discover -s tests -v
 """
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import ast
 import asyncio
 import hashlib

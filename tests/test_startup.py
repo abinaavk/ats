@@ -1,4 +1,6 @@
 """Upgrade/startup setup runs before background tasks; all storage is temporary."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import asyncio
 import os
 from pathlib import Path

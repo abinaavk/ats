@@ -1,4 +1,6 @@
 """Operations behavior on a disposable host, including real Git rollback."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import json
 import os
 from pathlib import Path

@@ -1,4 +1,6 @@
 """Global terminal sessions: real PTYs, bounded and idempotent, as the service user, over the signed channel."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import base64
 import http.client
 import json

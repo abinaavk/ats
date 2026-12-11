@@ -1,4 +1,6 @@
 """Real ATS --api through the Flask bridge against a disposable fake host."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import importlib.util
 import json
 import os

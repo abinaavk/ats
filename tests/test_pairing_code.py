@@ -1,4 +1,6 @@
 """One-time pairing codes and in-channel key rotation, over a real TLS Global listener."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import http.client
 import json
 import os
