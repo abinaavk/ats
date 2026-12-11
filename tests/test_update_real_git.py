@@ -41,6 +41,8 @@ class RealGitUpdateTests(base.AppTestCase):
         self.dir = Path(self.env.storage) / 'api' / 'svc'
         shutil.rmtree(self.dir)
         subprocess.run(['git', 'clone', '-q', str(self.origin), str(self.dir)], check=True, env=ENV)
+        import ats_manage_runtime                     # the unit as ATS writes it for THIS fresh checkout (not the previous test's)
+        Path(self.systemd_dir, 'svc.service').write_text(ats_manage_runtime.unit(self.app, self.svc))
 
     def commit(self, text, name='app.py'):
         (self.origin / name).write_text(text)
@@ -63,6 +65,40 @@ class RealGitUpdateTests(base.AppTestCase):
         self.assertEqual((self.dir / 'app.py').read_text(), '2\n')
         self.assertEqual(self.restarts(), 1)
         self.assertIn('restarted with new code', shown)
+
+    def unit(self):
+        return Path(self.systemd_dir, 'svc.service').read_text()
+
+    def test_an_app_with_its_own_gunicorn_config_is_started_with_it(self):
+        # ATS Monitor needs ONE gevent-websocket worker; ATS's usual "--workers N --worker-class sync" broke its Socket.IO.
+        before = self.unit()
+        self.assertIn('--worker-class sync', before)
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\nworker_class = 'gevent'\n")
+        import ats_manage_runtime
+        wanted = ats_manage_runtime.unit(self.app, self.svc)
+        self.assertIn(f'--config {self.dir}/gunicorn.conf.py', wanted)
+        self.assertIn(f'--bind 127.0.0.1:{self.svc["port"]}', wanted)                   # ATS still decides the port
+        self.assertIn(f'--access-logfile {self.dir}/logs/access.log', wanted)            # and where the logs go
+        self.assertNotIn('--workers', wanted)
+        self.assertNotIn('--worker-class', wanted)
+
+    def test_an_outdated_unit_is_brought_up_to_date_and_restarted_even_without_new_code(self):
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")              # e.g. ATS upgraded under a deployed Monitor
+        shown = self.option4()
+        self.assertIn('--config', self.unit())
+        self.assertEqual(self.restarts(), 1)
+        self.assertIn('brought up to date', shown)
+        self.assertEqual(self.option4().count('brought up to date'), 0)          # once only: the next update leaves it alone
+
+    def test_a_refreshed_unit_that_does_not_come_up_healthy_is_put_back(self):
+        before = self.unit()
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
+        with unittest.mock.patch.object(self.app, 'health_check_deployment', return_value=False):
+            try:
+                self.option4()
+            except Exception:
+                pass
+        self.assertEqual(self.unit(), before)
 
     def test_nothing_new_changes_nothing_and_says_so(self):
         shown = self.option4()

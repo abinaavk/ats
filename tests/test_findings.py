@@ -114,9 +114,13 @@ class AppTestCase(unittest.TestCase):
             os.makedirs(d, exist_ok=True)
         cfg = app.ServiceConfig(name=name, port=port, domain=domain, storage_path=self.env.storage,
                                 repo_url=repo_url, workers=2, max_memory_mb=256, cpu_quota=50, runtime=runtime)
+        row = dict(app.db.query("SELECT * FROM services WHERE name=?", (name,), fetch_one=True))
+        # The unit exactly as ATS writes it today (ats_manage_runtime.unit), so an update does not see it as outdated.
+        import ats_manage_runtime
+        content = ats_manage_runtime.unit(app, row) if runtime != "docker" else app.generate_systemd_service(cfg, api_dir, log_dir, db_dir)
         with open(os.path.join(self.systemd_dir, f"{name}.service"), "w") as f:
-            f.write(app.generate_systemd_service(cfg, api_dir, log_dir, db_dir))
-        return dict(app.db.query("SELECT * FROM services WHERE name=?", (name,), fetch_one=True))
+            f.write(content)
+        return row
 
     def unit_text(self, name="svc"):
         return slurp(os.path.join(self.systemd_dir, f"{name}.service"))

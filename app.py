@@ -1523,6 +1523,23 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
             f'Environment="NODE_ENV=production"\n'
             f'Environment="PORT={config.port}"'
         )
+    elif os.path.isfile(os.path.join(api_dir, "gunicorn.conf.py")):
+        # The app ships its own gunicorn configuration (worker class, worker count, timeouts): it knows what it needs.
+        # A WebSocket app such as ATS Monitor needs ONE gevent-websocket worker; forcing several sync workers on it broke
+        # Socket.IO ("400 Invalid session"). ATS still decides the port and where the logs go: command-line options win.
+        exec_start = (
+            f"{api_dir}/venv/bin/gunicorn \\\n"
+            f"    --config {api_dir}/gunicorn.conf.py \\\n"
+            f"    --bind 127.0.0.1:{config.port} \\\n"
+            f"    --access-logfile {log_dir}/access.log \\\n"
+            f"    --error-logfile {log_dir}/error.log \\\n"
+            f"    --log-level info \\\n"
+            f"    app:app"
+        )
+        env_block = (
+            f'Environment="PATH={api_dir}/venv/bin:/usr/local/bin:/usr/bin"\n'
+            f'Environment="PYTHONUNBUFFERED=1"'
+        )
     else:
         exec_start = (
             f"{api_dir}/venv/bin/gunicorn \\\n"
