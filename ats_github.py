@@ -100,9 +100,34 @@ def wrap(cmd, service_user):
     return [cmd[0], *extra, *cmd[1:]] if extra else list(cmd)
 
 
+_reads = {}
+
+
+def can_read(url, service_user):
+    """Whether git, with gh as its helper and as `service_user`, can read `url` (a quick ls-remote; cached a minute)."""
+    key = (str(service_user), url)
+    hit = _reads.get(key)
+    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
+        return hit[1]
+    argv = wrap(['git', 'ls-remote', '--exit-code', '--', url, 'HEAD'], service_user)
+    if os.geteuid() == 0 and str(service_user) not in ('root', '0'):
+        argv = ['sudo', '-u', str(service_user), '-H'] + argv
+    try:
+        ok = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                            env=dict(os.environ, GIT_TERMINAL_PROMPT='0')).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    _reads[key] = (time.monotonic(), ok)
+    return ok
+
+
 def preferred(url, service_user):
-    """The URL to store for a new or edited service: without its token once gh can authenticate github.com."""
-    return plain(url) if has_token(url) and ready(service_user) else url
+    """The URL to store for a new or edited service: without its token once gh can read that repository. A token that
+    reaches something gh's account cannot (another organisation, say) is kept, so it keeps working."""
+    if not has_token(url) or not ready(service_user):
+        return url
+    clean = plain(url)
+    return clean if can_read(clean, service_user) else url
 
 
 def hint(output, url, service_user):
