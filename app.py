@@ -2820,11 +2820,35 @@ SYSTEMCTL_TIMEOUT = 60
 RESTART_SETTLE_SECONDS = 2
 
 
+def _unit_run_as(name: str) -> Tuple[str, Optional[str]]:
+    """The User= and Group= a service's unit runs it as. A unit edited by hand (ATS Monitor's runs as root) wins over
+    SERVICE_USER / SERVICE_GROUP, which only describe the units ATS writes itself. Group None: the user's primary group."""
+    user, group = str(SERVICE_USER), str(SERVICE_GROUP)
+    try:
+        with open(_unit_path(name)) as stream:
+            text = stream.read()
+    except OSError:
+        return user, group
+    section, found = None, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+        elif section == "[Service]" and "=" in line and not line.startswith(("#", ";")):
+            key, _, value = line.partition("=")
+            if key.strip() in ("User", "Group"):
+                found[key.strip()] = value.strip()      # the last setting wins, as in systemd
+    if "User" not in found:
+        return "root", None                             # a system unit without User= runs as root
+    return found["User"], found.get("Group")
+
+
 def _own_service_logs(name: str) -> None:
     """Hand an ATS service's log files back to its service user before the service starts.
 
     ATS points gunicorn at <service>/logs/error.log and access.log. A file there left owned by root (the service once ran as root,
-    or a root command created it) makes gunicorn exit at once ("error.log isn't writable"), so the service never comes up. Only
+    or a root command created it) makes gunicorn exit at once ("error.log isn't writable"), so the service never comes up. The
+    owner is the user the service's own unit runs as (see _unit_run_as), so a hand-edited unit keeps working. Only
     the logs folder itself and the regular files directly in it are touched, never symlinks, so nothing outside it can be reached."""
     try:
         import grp, pwd, stat as st
@@ -2833,7 +2857,12 @@ def _own_service_logs(name: str) -> None:
         if not row or row.get("runtime") == "docker":
             return
         logs = os.path.join(get_service_path(row["storage_path"], row["name"]), "logs")
-        uid, gid = pwd.getpwnam(str(SERVICE_USER)).pw_uid, grp.getgrnam(str(SERVICE_GROUP)).gr_gid
+        user, group = _unit_run_as(name)
+        if user in ("root", "0"):
+            return                           # root can write any log already; don't take the files from their owner
+        account = pwd.getpwnam(user)
+        uid = account.pw_uid
+        gid = grp.getgrnam(group).gr_gid if group else account.pw_gid
         top = os.lstat(logs)
         if not st.S_ISDIR(top.st_mode):
             return
