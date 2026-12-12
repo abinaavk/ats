@@ -3,6 +3,7 @@
 Settings live in the private cluster registry (the same trust level as the server keys). API and UI only ever see
 masked values; saving a masked value keeps the stored secret.
 """
+import http.client
 import json
 import re
 import ssl
@@ -147,14 +148,21 @@ def _post(url, body, headers, timeout, opener=None):
         with (opener or urlopen)(request, timeout) as response:
             if not 200 <= response.status < 300:
                 raise NotifyError(f'HTTP {response.status}')
+    except NotifyError:
+        raise                                          # already says what went wrong (and is itself a ValueError)
     except urllib.error.HTTPError as exc:
         raise NotifyError(f'HTTP {exc.code}') from None
     except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
         raise NotifyError(type(getattr(exc, 'reason', exc)).__name__) from None
+    except http.client.HTTPException as exc:          # the far end answered, but not with HTTP (BadStatusLine, IncompleteRead...)
+        raise NotifyError('bad reply: ' + type(exc).__name__) from None
+    except ValueError as exc:                          # http.client refuses a header or URL it cannot send
+        raise NotifyError('could not send: ' + type(exc).__name__) from None
 
 
 def _ascii(text):
-    return text.encode('ascii', 'replace').decode()[:120]
+    """One printable ASCII line for an HTTP header (a CR or LF would make http.client refuse the whole request)."""
+    return re.sub(r'[\x00-\x1f\x7f]+', ' ', text.encode('ascii', 'replace').decode())[:120]
 
 
 def send(config, title, message, level='info', timeout=10, opener=None):
