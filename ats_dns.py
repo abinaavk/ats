@@ -11,6 +11,7 @@ Safety rules (each one is tested):
 
 Standard library only (urllib), so there is nothing to install.
 """
+import http.client
 import json
 import os
 import re
@@ -61,8 +62,12 @@ class Client:
             with _opener.open(request, timeout=TIMEOUT) as response:
                 raw = response.read(4_000_000)
         except urllib.error.HTTPError as error:
-            status, raw = error.code, error.read(200_000)
-        except (urllib.error.URLError, OSError, TimeoutError) as error:
+            try:
+                status, raw = error.code, error.read(200_000)
+            except (OSError, http.client.HTTPException):
+                status, raw = error.code, b''
+        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as error:
+            # HTTPException: a reply cut short (IncompleteRead) or not HTTP at all - "cannot reach", never a raw traceback.
             reason = getattr(error, 'reason', error)
             raise DnsError('Cannot reach Cloudflare (' + _scrub(reason, self.token)[:120] + ')') from None
         try:

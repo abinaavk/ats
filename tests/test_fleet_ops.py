@@ -197,6 +197,66 @@ class NotifyTests(Base):
     def test_redirects_are_not_followed(self):
         self.assertIsNone(ats_notify.NoRedirect().redirect_request(None, None, 302, 'x', {}, 'https://elsewhere.example.com'))
 
+    def test_an_endpoint_that_does_not_answer_http_costs_only_its_own_channel(self):
+        # A webhook URL pointing at something that is not an HTTP server raised http.client.BadStatusLine out of send(),
+        # so the alert was lost on every channel.
+        import http.client
+        import socket
+        import threading
+        import urllib.request
+        server = socket.socket()
+        server.bind(('127.0.0.1', 0))
+        server.listen(4)
+        self.addCleanup(server.close)
+
+        def serve():
+            for _ in range(2):
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                with client:
+                    client.recv(65536)
+                    client.sendall(b'not http at all\r\n\r\n')
+        threading.Thread(target=serve, daemon=True).start()
+        port = server.getsockname()[1]
+        config = ats_notify.validate(self.CONFIG)
+        seen = []
+
+        def opener(request, timeout):
+            seen.append(request.full_url)
+            if 'hooks' in request.full_url:                 # only the webhook goes to the broken endpoint, over the real http.client
+                request.full_url = f'http://127.0.0.1:{port}/'
+                return urllib.request.build_opener(ats_notify.NoRedirect).open(request, timeout=timeout)
+            return FakeResponse()
+        outcome = ats_notify.send(config, 'down', 'it broke', 'down', opener=opener)
+        self.assertEqual({k: v['ok'] for k, v in outcome.items()}, {'ntfy': True, 'telegram': True, 'webhook': False})
+        self.assertIn('BadStatusLine', outcome['webhook']['error'])
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(issubclass(http.client.BadStatusLine, http.client.HTTPException))
+
+    def test_a_title_with_line_breaks_is_sent_as_one_header_line(self):
+        config = ats_notify.validate(self.CONFIG)
+        headers = []
+
+        def opener(request, timeout):
+            headers.append(dict(request.header_items()))
+            return FakeResponse()
+        outcome = ats_notify.send(config, 'web\r\nX-Injected: 1\tdown', 'it broke', 'down', opener=opener)
+        self.assertTrue(all(v['ok'] for v in outcome.values()), outcome)
+        title = next(h['Title'] for h in headers if 'Title' in h)
+        self.assertNotIn('\n', title)
+        self.assertNotIn('\r', title)
+        self.assertEqual(title, 'web X-Injected: 1 down')
+
+    def test_a_header_http_client_refuses_is_a_channel_error_not_a_crash(self):
+        config = ats_notify.validate(self.CONFIG)
+
+        def opener(request, timeout):
+            raise ValueError('Invalid header value')
+        outcome = ats_notify.send(config, 'down', 'it broke', 'down', opener=opener)
+        self.assertEqual({k: v['ok'] for k, v in outcome.items()}, {'ntfy': False, 'telegram': False, 'webhook': False})
+
 
 class FleetTests(Base):
     def setUp(self):

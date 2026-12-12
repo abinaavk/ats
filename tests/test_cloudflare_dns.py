@@ -120,6 +120,14 @@ class ClientTests(unittest.TestCase):
                                   'slow.example.com': 'unproxied', 'x.nowhere.net': 'unmanaged'})
         self.assertEqual(self.cf.records, before)
 
+    def test_a_reply_cut_short_or_not_http_is_a_dns_error_not_a_traceback(self):
+        import http.client
+        for failure in (http.client.IncompleteRead(b'{"succ'), http.client.BadStatusLine('garbage')):
+            with mock.patch.object(ats_dns._opener, 'open', side_effect=failure), self.assertRaises(ats_dns.DnsError) as caught:
+                self.client.zones()
+            self.assertIn('Cannot reach Cloudflare', str(caught.exception))
+            self.assertNotIn(TOKEN, str(caught.exception))
+
     def test_a_rejected_token_gives_an_actionable_error_that_never_contains_the_token(self):
         bad = ats_dns.Client('Z' * 40, self.config)
         with self.assertRaises(ats_dns.DnsError) as caught:
