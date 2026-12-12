@@ -1409,6 +1409,23 @@ class SharedOperationTests(AppTestCase):
         self.assertIn("http://localhost:3000", cf)
         self.assertIn("svc.example.com", cf)
 
+    def test_a_unit_rewrite_that_fails_while_writing_leaves_the_old_unit(self):
+        self.add_service()
+        before = self.unit_text()
+        path = os.path.join(self.systemd_dir, "svc.service")
+        mode = os.stat(path).st_mode & 0o777
+
+        def explode(text):
+            raise OSError(28, "No space left on device")
+        with mock.patch("os.fdopen", side_effect=lambda fd, *a, **k: (os.close(fd), explode(""))[1]):
+            with self.assertRaises(OSError):
+                self.app._rewrite_unit("svc", lambda c: c.replace("Restart=", "Restart=always\n#"))
+        self.assertEqual(self.unit_text(), before)                               # never truncated
+        self.app._rewrite_unit("svc", lambda c: c + "# edited\n")
+        self.assertTrue(self.unit_text().endswith("# edited\n"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, mode)
+        self.assertEqual([f for f in os.listdir(self.systemd_dir) if f.startswith(".ats-")], [])
+
     def test_a_failed_port_migration_restores_route_and_unit(self):
         svc = self.add_service()
         self.app.cloudflare.add_route("svc.example.com", 18001)
@@ -1432,7 +1449,8 @@ class SharedOperationTests(AppTestCase):
         self.assertEqual((row["repo_url"], row["branch"]), ("https://tok123@github.com/o/new.git", "dev"))
         self.assertFalse(os.path.exists(os.path.join(self.env.storage, "api", "svc", "OLD")))
         self.assertTrue(os.path.exists(os.path.join(self.env.storage, "api", "svc", "app.py")))
-        self.assertIn("git clone -b dev https://tok123@github.com/o/new.git svc", self.env.calls())
+        self.assertRegex(self.env.calls(), r"git clone -b dev https://tok123@github\.com/o/new\.git \.svc\.redeploy-[0-9a-f]{8}\n")
+        self.assertEqual([d for d in os.listdir(os.path.join(self.env.storage, "api")) if d.startswith(".")], [])   # no staging or saved copy left
         audit = slurp(self.app.AUDIT_FILE)
         self.assertNotIn("tok123", audit)                                  # credentials never audited
         for _, m in msgs:
@@ -1442,6 +1460,56 @@ class SharedOperationTests(AppTestCase):
                 self.app.service_redeploy("svc", svc, bad, "main", log)
         with self.assertRaises(ValueError):
             self.app.service_redeploy("svc", svc, "https://github.com/o/x.git", "--evil", log)
+
+    def _fake(self, name, body):
+        """Replace one fake tool for this test only (the fake bin directory is shared by the whole class)."""
+        path = os.path.join(self.env.bin, name)
+        original = slurp(path)
+        self.addCleanup(lambda: (spit(path, original), os.chmod(path, 0o755)))
+        spit(path, body)
+        os.chmod(path, 0o755)
+
+    def test_a_redeploy_whose_clone_fails_changes_nothing(self):
+        svc = self.add_service()
+        spit(os.path.join(self.env.storage, "api", "svc", "OLD"), "x")
+        self._fake("git", '#!/bin/sh\necho "git $*" >> "$FAKE_STATE/calls.log"\necho "fatal: repository not found" >&2\nexit 128\n')
+        msgs, log = self.collect()
+        with self.assertRaisesRegex(self.app.ServiceOpError, "Git clone failed"):
+            self.app.service_redeploy("svc", svc, "https://github.com/o/missing.git", "main", log)
+        self.assertTrue(os.path.exists(os.path.join(self.env.storage, "api", "svc", "OLD")))     # the running code was never touched
+        self.assertNotIn("systemctl stop svc", self.env.calls())                                 # nor even stopped
+        row = self.app.db.query("SELECT repo_url FROM services WHERE name='svc'", fetch_one=True)
+        self.assertEqual(row["repo_url"], "https://github.com/o/svc.git")
+        self.assertEqual([d for d in os.listdir(os.path.join(self.env.storage, "api")) if d.startswith(".")], [])
+
+    def test_a_redeploy_whose_new_code_does_not_start_puts_the_old_code_back(self):
+        svc = self.add_service()
+        code = os.path.join(self.env.storage, "api", "svc")
+        spit(os.path.join(code, "OLD"), "x")
+        spit(os.path.join(code, ".ats.env"), "TOKEN=kept\n")
+        # The service is active only while the old code (the OLD marker) is in place.
+        self._fake("systemctl", '#!/bin/sh\necho "systemctl $*" >> "$FAKE_STATE/calls.log"\n'
+                   'if [ "$1" = is-active ]; then if [ -f "' + code + '/OLD" ]; then echo active; exit 0; fi; echo failed; exit 3; fi\nexit 0\n')
+        msgs, log = self.collect()
+        with self.assertRaisesRegex(self.app.ServiceOpError, "did not start.*previous code was put back"):
+            self.app.service_redeploy("svc", svc, "https://github.com/o/new.git", "main", log)
+        self.assertTrue(os.path.exists(os.path.join(code, "OLD")))
+        self.assertEqual(slurp(os.path.join(code, ".ats.env")), "TOKEN=kept\n")
+        self.assertTrue(self.env.calls().rstrip().endswith("systemctl start svc") or "systemctl start svc" in self.env.calls().splitlines()[-3:])
+        row = self.app.db.query("SELECT repo_url FROM services WHERE name='svc'", fetch_one=True)
+        self.assertEqual(row["repo_url"], "https://github.com/o/svc.git")                    # the record still describes what runs
+        last = [json.loads(l)["action"] for l in slurp(self.app.AUDIT_FILE).splitlines() if '"REDEPLOY_' in l][-2:]
+        self.assertEqual(last, ["REDEPLOY_START", "REDEPLOY_FAILED"])                       # never reported as a success
+
+    def test_a_redeploy_keeps_the_environment_file_and_logs(self):
+        svc = self.add_service()
+        code = os.path.join(self.env.storage, "api", "svc")
+        spit(os.path.join(code, ".ats.env"), "TOKEN=kept\n")
+        spit(os.path.join(code, "logs", "stdout.log"), "old line\n")
+        msgs, log = self.collect()
+        self.app.service_redeploy("svc", svc, "https://github.com/o/new.git", "main", log)
+        self.assertEqual(slurp(os.path.join(code, ".ats.env")), "TOKEN=kept\n")
+        self.assertEqual(slurp(os.path.join(code, "logs", "stdout.log")), "old line\n")
 
     def test_shared_functions_have_the_documented_signatures(self):
         names = ["service_restart", "service_stop", "service_start", "service_git_update", "service_reinstall_deps",
@@ -1516,6 +1584,31 @@ class SharedOperationTests(AppTestCase):
             asyncio.run(self.app.service_operations())
         self.assertIn("REDEPLOYMENT COMPLETE", out.getvalue())
         self.assertIn("git clone", self.env.calls())
+
+    def test_menu_destroy_uses_the_safe_delete(self):
+        svc = self.add_service(name="gone", port=18333)
+        code = os.path.join(self.env.storage, "api", "gone")
+        spit(os.path.join(self.env.state, "active_gone"), "inactive")          # stops cleanly
+        self.fake_input([str(svc["id"]), "DELETE gone", ""])
+        with redirect_stdout(io.StringIO()) as out:
+            asyncio.run(self.app.destroy_service())
+        self.assertIn("SERVICE 'gone' DESTROYED", out.getvalue())
+        self.assertFalse(os.path.exists(code))
+        self.assertFalse(os.path.exists(os.path.join(self.systemd_dir, "gone.service")))
+        self.assertIsNone(self.app.db.query("SELECT 1 FROM services WHERE name='gone'", fetch_one=True))
+        self.assertIsNone(self.app.__dict__.get("api_log"))                     # the progress hook is removed again
+
+    def test_menu_destroy_deletes_nothing_while_the_service_still_runs(self):
+        svc = self.add_service(name="stuck", port=18334)
+        code = os.path.join(self.env.storage, "api", "stuck")
+        spit(os.path.join(self.env.state, "active_stuck"), "active")           # ignores the stop request
+        self.fake_input([str(svc["id"]), "DELETE stuck", ""])
+        with redirect_stdout(io.StringIO()) as out:
+            asyncio.run(self.app.destroy_service())
+        self.assertIn("DESTROY STOPPED", out.getvalue())
+        self.assertIn("still running", out.getvalue())
+        self.assertTrue(os.path.isdir(code))                                      # files of a running service are never deleted
+        self.assertIsNotNone(self.app.db.query("SELECT 1 FROM services WHERE name='stuck'", fetch_one=True))
 
     # ---- deploy shows the webhook secret ------------------------------------
     def test_deploy_stores_branch_and_secret_and_prints_github_settings(self):

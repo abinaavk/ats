@@ -1651,8 +1651,41 @@ WantedBy=multi-user.target
 #   HEALTH CHECKING
 # ==============================================================================
 
+def check_http_health(port: int, path: str = "/", expected: Optional[int] = None, timeout: float = 5.0) -> Tuple[bool, str]:
+    """Does the app answer HTTP on its port? With `expected`, that exact status; otherwise any status below 500 (a 404 at /
+    is a working app that simply has no home page; a 5xx is an app that is up but broken). Returns (ok, what was seen)."""
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Connection": "close", "User-Agent": "ATS-deploy-check/1", "Host": "localhost"})
+        status = conn.getresponse().status
+        ok = status == expected if expected else status < 500
+        return ok, f"HTTP {status}"
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        return False, f"no HTTP answer ({type(e).__name__})"
+    finally:
+        conn.close()
+
+
+def _health_target(name: str) -> Tuple[str, Optional[int]]:
+    """The path and status a deploy/update checks: the service's own health check when one is set up in Deploys & health,
+    else GET / answered with anything below 500."""
+    try:
+        import ats_operations
+        module = sys.modules[__name__]
+        ats_operations.init(module)
+        cfg = ats_operations.config(module, name)
+        if cfg.get("health_enabled"):
+            return cfg.get("health_path") or "/", cfg.get("expected_status")
+    except Exception as e:
+        logger.debug(f"[{name}] No health settings ({e}); checking / instead")
+    return "/", None
+
+
 def health_check_deployment(name: str, port: int, max_retries: int = 5) -> bool:
-    """Synchronous health check for deployment"""
+    """After a deploy, update, redeploy or rollback: the unit is active, its port is open AND the app answers HTTP correctly
+    (see check_http_health). An app that starts but answers every request with an error is not healthy."""
+    path, expected = _health_target(name)
     for attempt in range(max_retries):
         print_status(f"Health check attempt {attempt + 1}/{max_retries}...", "info")
 
@@ -1662,10 +1695,13 @@ def health_check_deployment(name: str, port: int, max_retries: int = 5) -> bool:
             continue
 
         if check_port_listening(port, timeout=2.0):
-            print_status("Health check PASSED", "success")
-            return True
-
-        print(f"  {C_YELLOW}└─ Port {port} not responding{C_RESET}")
+            ok, seen = check_http_health(port, path, expected)
+            if ok:
+                print_status(f"Health check PASSED (GET {path}: {seen})", "success")
+                return True
+            print(f"  {C_YELLOW}└─ GET {path} on port {port}: {seen}" + (f", expected HTTP {expected}" if expected else "") + f"{C_RESET}")
+        else:
+            print(f"  {C_YELLOW}└─ Port {port} not responding{C_RESET}")
 
         if attempt < max_retries - 1:
             time.sleep(2)
@@ -2462,77 +2498,43 @@ async def destroy_service():
         return
 
     print(f"\n{C_YELLOW}{'=' * 70}{C_RESET}")
-    print_status("STOPPING SERVICE", "info")
+    # The same delete the Monitor runs: under the service and global locks (a webhook update cannot run halfway through),
+    # nothing is removed while the service is still running, a Docker service's container and image go too, and every step
+    # can be repeated, so an interrupted destroy is finished by simply running it again.
+    import ats_manage_runtime
 
-    # Every step below is independently fault-tolerant. Destroy's job is to
-    # guarantee the service ends up fully gone (systemd unit, files, route,
-    # DB record) regardless of what partial/inconsistent state it started
-    # in -- e.g. a unit that's already not loaded, a route that's already
-    # missing, or files that were already cleaned up manually. None of
-    # those should block the remaining cleanup steps or leave the DB record
-    # orphaned and permanently un-deletable through this menu.
+    def progress(message, level="info"):
+        _print_log(message, level)
+
+    def run():
+        previous = globals().get("api_log")
+        globals()["api_log"] = progress                     # step names and warnings print here as they happen
+        try:
+            return ats_manage_runtime.delete(sys.modules[__name__], {"name": name, "confirm": name, "delete_files": True})
+        finally:
+            if previous is None:
+                globals().pop("api_log", None)
+            else:
+                globals()["api_log"] = previous
+
     try:
-        run_root(["systemctl", "stop", name])
+        result = await loop.run_in_executor(None, run)
     except Exception as e:
-        logger.warning(f"[{name}] systemctl stop warning (continuing): {e}")
-        print_status(f"Service already stopped or not loaded (continuing): {e}", "warning")
-
-    try:
-        run_root(["systemctl", "disable", name])
-    except Exception as e:
-        logger.warning(f"[{name}] systemctl disable warning (continuing): {e}")
-
-    try:
-        svc_file = f"{SYSTEMD_DIR}/{name}.service"
-        if os.path.exists(svc_file):
-            os.remove(svc_file)
-        run_root(["systemctl", "daemon-reload"])
-        print_status("Service stopped and disabled", "success")
-    except Exception as e:
-        logger.warning(f"[{name}] Service file cleanup warning (continuing): {e}")
-        print_status(f"Service file cleanup warning (continuing): {e}", "warning")
-
-    print_status("REMOVING CLOUDFLARE ROUTE", "info")
-    try:
-        dns_warning = cloudflare.remove_route(svc['domain'])
-        print_status("Route removed", "success")
-        if dns_warning:
-            print_status(dns_warning, "warning")
-    except Exception as e:
-        logger.warning(f"[{name}] Cloudflare route removal warning (continuing): {e}")
-        print_status(f"Cloudflare route removal warning (continuing): {e}", "warning")
-
-    print_status("DELETING SERVICE DATA", "info")
-    try:
-        service_root = get_service_path(svc['storage_path'], name)
-        if os.path.exists(service_root):
-            shutil.rmtree(service_root)
-
-        db_root = os.path.join(svc['storage_path'], "database", name)
-        if os.path.exists(db_root):
-            shutil.rmtree(db_root)
-        print_status("Data deleted", "success")
-    except Exception as e:
-        logger.warning(f"[{name}] Data deletion warning (continuing): {e}")
-        print_status(f"Data deletion warning (continuing): {e}", "warning")
-
-    try:
-        print_status("UPDATING DATABASE", "info")
-        db.query("DELETE FROM services WHERE id=?", (svc['id'],))
-        db.query("DELETE FROM webhook_events WHERE service_name=?", (name,))
-        print_status("Database updated", "success")
-
-        audit_log("DESTROY", name, {"domain": svc['domain'], "port": svc['port']})
-
+        logger.error(f"[{name}] Destroy failed: {e}")
+        print(f"\n{C_RED}{'=' * 70}{C_RESET}")
+        print_status(f"DESTROY STOPPED: {redact_repo_url(str(e))}", "error")
+        print_status("Fix the cause and run Destroy again: it continues where it stopped.", "warning")
+        print(f"{C_RED}{'=' * 70}{C_RESET}\n")
+    else:
+        try:
+            db.query("DELETE FROM webhook_events WHERE service_name=?", (name,))
+        except Exception as e:
+            logger.warning(f"[{name}] Webhook history not removed: {e}")
         print(f"\n{C_GREEN}{'=' * 70}{C_RESET}")
         print_status(f"SERVICE '{name}' DESTROYED", "success")
+        for warning in result.get("warnings", []):
+            print_status(warning, "warning")
         print(f"{C_GREEN}{'=' * 70}{C_RESET}\n")
-    except Exception as e:
-        # This is the one step where failure genuinely matters -- if the DB
-        # record itself couldn't be removed, the service will still show up
-        # in listings even though everything else was cleaned up.
-        logger.error(f"[{name}] Failed to remove database record: {e}")
-        print_status(f"Cleanup done, but failed to remove database record: {e}", "error")
 
     input(f"\n{C_CYAN}Press Enter to return to main menu...{C_RESET}")
 
@@ -2729,6 +2731,11 @@ def _print_log(msg: str, level: str = "info") -> None:
 def _logger_log(msg: str, level: str = "info") -> None:
     """`log` callback that writes to the ATS logger (used by the daemon/webhook path)."""
     {"warn": logger.warning, "error": logger.error}.get(level, logger.info)(msg)
+
+
+def _svc_dict(svc) -> Dict:
+    """A service row (sqlite3.Row or dict) as a plain dict."""
+    return dict(svc) if isinstance(svc, dict) else {k: svc[k] for k in svc.keys()}
 
 
 def _svc_field(svc, key: str, default=None):
@@ -2948,12 +2955,12 @@ def ensure_unit_name_free(name: str) -> None:
 
 
 def _rewrite_unit(name: str, transform: Callable[[str], str]) -> None:
-    """Read the unit file, apply `transform` to its text and write it back."""
+    """Read the unit file, apply `transform` to its text and write it back in one step (a crash or a full disk leaves the
+    old unit, never an empty one; mode and owner are kept)."""
     path = _unit_path(name)
     with open(path, 'r') as f:
         content = f.read()
-    with open(path, 'w') as f:
-        f.write(transform(content))
+    _atomic_write_text(path, transform(content))
 
 
 # ── restart / stop / start ───────────────────────────────────────────────────
@@ -3334,13 +3341,15 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
 
 def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: Callable = _print_log) -> Dict:
     """
-    Redeploy from a new repository: stop, delete the code directory, clone,
-    reinstall dependencies, start, then record the new repo/branch.
+    Redeploy from a new repository: clone it beside the current code, stop the service, swap the new code in,
+    reinstall dependencies, start it, then record the new repo/branch.
+
+    The current code is kept until the new code is running: a failed clone changes nothing (the service is not even
+    stopped), and a failure after the swap - including a service that does not start - puts the previous code back and
+    starts it again. The service's environment files and logs carry over to the new checkout.
 
     Validates repo_url/branch first (ValueError). Returns
-    {"ok", "started": bool, "repo_url", "branch", "runtime", "warnings": [...]}.
-    A service that fails to come back up is reported via started=False (the
-    new code IS deployed); everything earlier raises ServiceOpError.
+    {"ok", "started": True, "repo_url", "branch", "runtime", "warnings": [...]}; every failure raises ServiceOpError.
     """
     repo_url = validate_git_url((repo_url or "").strip())
     branch = validate_branch((branch or "main").strip() or "main")
@@ -3357,9 +3366,29 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
             "branch": branch
         })
 
+        api_parent = os.path.dirname(service_path)
+        os.makedirs(api_parent, exist_ok=True)
+        token = secrets.token_hex(4)
+        staging_name = f".{name}.redeploy-{token}"
+        staging = os.path.join(api_parent, staging_name)
+        saved = os.path.join(api_parent, f".{name}.previous-{token}")
+        swapped = False
         try:
-            # Stop service
-            log("[1/6] Stopping service...")
+            # Clone first, beside the running code: a wrong URL, a missing branch or no access changes nothing.
+            log("[1/6] Cloning new repository...")
+            returncode, _stdout, stderr = run_as_gaia(
+                ["git", "clone", "-b", branch, repo_url, staging_name],
+                cwd=api_parent, capture=True, timeout=300
+            )
+            if returncode != 0:
+                error_msg = stderr.strip() if stderr else "Unknown git error"
+                logger.error(f"[{name}] Git clone failed: {redact_repo_url(error_msg)}")
+                raise RuntimeError(f"Git clone failed: {redact_repo_url(error_msg)}")
+            if not os.path.isdir(staging) or os.path.islink(staging):
+                raise RuntimeError("Git clone completed but the new checkout was not found")
+            log("Repository cloned", "success")
+
+            log("[2/6] Stopping service...")
             try:
                 _systemctl("stop", name)
                 time.sleep(1)
@@ -3368,42 +3397,38 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                 log("Service was not running", "warn")
                 logger.warning(f"[{name}] Redeploy stop: {stop_err}")
 
-            # Remove old code directory
-            log("[2/6] Removing old code directory...")
-            if os.path.exists(service_path):
-                try:
-                    shutil.rmtree(service_path)
-                    log("Old code removed", "success")
-                except Exception as rm_err:
-                    logger.error(f"[{name}] Failed to remove old code: {rm_err}")
-                    raise RuntimeError(f"Failed to remove old code: {rm_err}")
-            else:
-                log("Old code directory not found — continuing", "warn")
-
-            # Clone new repo
-            log("[3/6] Cloning new repository...")
-            api_parent = os.path.dirname(service_path)
-            os.makedirs(api_parent, exist_ok=True)
-            returncode, _stdout, stderr = run_as_gaia(
-                ["git", "clone", "-b", branch, repo_url, name],
-                cwd=api_parent, capture=True, timeout=300
-            )
-            if returncode != 0:
-                error_msg = stderr.strip() if stderr else "Unknown git error"
-                logger.error(f"[{name}] Git clone failed: {redact_repo_url(error_msg)}")
-                raise RuntimeError(f"Git clone failed: {redact_repo_url(error_msg)}")
-            if not os.path.exists(service_path):
-                raise RuntimeError(f"Git clone completed but directory not found: {service_path}")
-            log(f"Repository cloned to {service_path}", "success")
+            log("[3/6] Swapping in the new code...")
+            if os.path.islink(service_path):
+                raise RuntimeError(f"Refusing to replace a symlinked code directory: {service_path}")
+            if os.path.lexists(service_path):
+                os.rename(service_path, saved)
+            os.rename(staging, service_path)
+            swapped = True
+            for env_name in (".ats.env", ".ats.docker.env"):          # the service's settings carry over to the new code
+                previous_env = os.path.join(saved, env_name)
+                if os.path.isfile(previous_env) and not os.path.islink(previous_env):
+                    shutil.copy2(previous_env, os.path.join(service_path, env_name))
+                    shutil.chown(os.path.join(service_path, env_name), user=SERVICE_USER, group=SERVICE_GROUP)
+            log(f"New code is in {service_path}", "success")
 
             # Create logs directory
             log_dir = os.path.join(service_path, "logs")
+            if os.path.islink(log_dir) or (os.path.lexists(log_dir) and not os.path.isdir(log_dir)):
+                raise RuntimeError("The repository's logs path must be a regular directory")
             os.makedirs(log_dir, exist_ok=True)
+            previous_logs = os.path.join(saved, "logs")
+            if os.path.isdir(previous_logs) and not os.path.islink(previous_logs):
+                shutil.copytree(previous_logs, log_dir, dirs_exist_ok=True, symlinks=True)
             shutil.chown(log_dir, user=SERVICE_USER, group=SERVICE_GROUP)
             os.chmod(log_dir, 0o750)
 
             # Reinstall dependencies
-            if runtime == "node":
+            if runtime == "docker":
+                log("[4/6] Building the Docker image...")
+                import ats_manage_runtime
+                ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime="docker"))
+                log("Docker image built", "success")
+            elif runtime == "node":
                 log("[4/6] Installing Node.js dependencies...")
                 if os.path.exists(os.path.join(service_path, "package.json")):
                     try:
@@ -3457,24 +3482,23 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
 
             # Start service
             log("[6/6] Starting service...")
-            started_ok = False
             try:
                 _systemctl("start", name)
-                time.sleep(RESTART_SETTLE_SECONDS)
-                if check_systemd_active(name):
-                    started_ok = True
-                    log("Service started successfully", "success")
-                else:
-                    log(f"Service failed to start. Check logs: journalctl -u {name} -n 50", "error")
             except Exception as start_err:
-                log(f"Service start failed: {start_err}", "error")
                 logger.error(f"[{name}] Service start exception after redeploy: {start_err}")
+                raise RuntimeError(f"The new code did not start: {start_err}")
+            time.sleep(RESTART_SETTLE_SECONDS)
+            if not check_systemd_active(name):
+                raise RuntimeError(f"The new code did not start. Check logs: journalctl -u {name} -n 50")
+            log("Service started successfully", "success")
 
             # Update database with new repo
             db.query(
                 "UPDATE services SET repo_url=?, branch=?, updated_at=CURRENT_TIMESTAMP WHERE name=?",
                 (repo_url, branch, name)
             )
+            if os.path.isdir(saved):
+                shutil.rmtree(saved, ignore_errors=True)
             audit_log("REDEPLOY_SUCCESS", name, {
                 "old_repo": redact_repo_url(old_repo),
                 "new_repo": redact_repo_url(repo_url),
@@ -3482,15 +3506,38 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                 "runtime": runtime
             })
         except Exception as e:
+            restored = ""
+            if swapped and os.path.isdir(saved):
+                log("Redeploy failed: putting the previous code back...", "warn")
+                try:
+                    try:
+                        _systemctl("stop", name)
+                    except Exception:
+                        pass
+                    if os.path.isdir(service_path) and not os.path.islink(service_path):
+                        shutil.rmtree(service_path)
+                    os.rename(saved, service_path)
+                    if runtime == "docker":
+                        import ats_manage_runtime
+                        ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime="docker"))
+                    _systemctl("start", name)
+                    restored = "; the previous code was put back and started"
+                    log("Previous code restored and started", "success")
+                except Exception as restore_err:
+                    restored = f"; putting the previous code back failed too ({restore_err}): check {service_path}"
+                    logger.error(f"[{name}] Redeploy restore failed: {restore_err}")
             logger.error(f"[{name}] Redeployment failed: {e}")
             audit_log("REDEPLOY_FAILED", name, {
                 "new_repo": redact_repo_url(repo_url),
                 "branch": branch,
-                "error": str(e)
+                "error": redact_repo_url(str(e)) + restored
             })
-            raise ServiceOpError(str(e))
+            raise ServiceOpError(redact_repo_url(str(e)) + restored)
+        finally:
+            if os.path.isdir(staging) and not os.path.islink(staging):
+                shutil.rmtree(staging, ignore_errors=True)
 
-    return {"ok": True, "started": started_ok, "repo_url": redact_repo_url(repo_url), "branch": branch,
+    return {"ok": True, "started": True, "repo_url": redact_repo_url(repo_url), "branch": branch,
             "runtime": runtime, "warnings": warnings}
 
 
