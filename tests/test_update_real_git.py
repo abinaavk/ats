@@ -92,7 +92,9 @@ class RealGitUpdateTests(base.AppTestCase):
 
     def test_a_unit_changed_by_hand_is_never_replaced(self):
         # The ATS Monitor's instructions ask users to edit its unit (start command, user, environment): ATS must keep it.
-        edited = self.unit().replace('User=root', 'User=root\nEnvironment="ATS_SECURITY_DB=/var/lib/monitor/security.sqlite3"')
+        user = f'User={self.app.SERVICE_USER}'                                     # root or not, depending on who runs the tests
+        edited = self.unit().replace(user, user + '\nEnvironment="ATS_SECURITY_DB=/var/lib/monitor/security.sqlite3"')
+        self.assertNotEqual(edited, self.unit())
         Path(self.systemd_dir, 'svc.service').write_text(edited)
         (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
         shown = self.option4()
@@ -119,6 +121,25 @@ class RealGitUpdateTests(base.AppTestCase):
             except Exception:
                 pass
         self.assertEqual(self.unit(), before)
+
+    def test_an_update_run_from_inside_the_service_itself_does_not_rewrite_its_unit(self):
+        # Restarting would kill the update before it could check the new unit and put the old one back.
+        before = self.unit()
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
+        import ats_manage_runtime
+        with unittest.mock.patch.object(ats_manage_runtime, 'inside_unit', return_value=True):
+            shown = self.option4()
+        self.assertEqual(self.unit(), before)
+        self.assertNotIn('brought up to date', shown)
+
+    def test_inside_unit_reads_the_cgroup(self):
+        import ats_manage_runtime
+        cgroup = Path(self.tmp.name) / 'cgroup'
+        cgroup.write_text('0::/system.slice/svc.service\n')
+        self.assertTrue(ats_manage_runtime.inside_unit('svc', str(cgroup)))
+        self.assertFalse(ats_manage_runtime.inside_unit('sv', str(cgroup)))
+        cgroup.write_text('0::/system.slice/ats.service\n')
+        self.assertFalse(ats_manage_runtime.inside_unit('svc', str(cgroup)))
 
     def test_nothing_new_changes_nothing_and_says_so(self):
         shown = self.option4()
