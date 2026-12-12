@@ -372,14 +372,16 @@ def deploy(a, args):
 
 
 def backup_unit(a, name, content):
-    """Keep a copy of a unit before ATS replaces it (ATS_HOME/unit-backups/NAME.TIMESTAMP.service, private), so a unit edited
+    """Keep a copy of a unit before ATS replaces it (ATS_HOME/unit-backups/NAME.YYYYmmdd-HHMMSS-micro-NN.service, private), so a unit edited
     by hand can always be put back. Returns the path, or None when it could not be written."""
     try:
         folder = os.path.join(a.ATS_HOME, 'unit-backups')
         os.makedirs(folder, mode=0o700, exist_ok=True)
-        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-        for n in range(100):                          # two backups in the same second get distinct names
-            path = os.path.join(folder, f"{name}.{stamp}{'-' + str(n) if n else ''}.service")
+        # Every name has the same shape (microseconds and a two-digit counter), so sorting the names sorts the backups by time.
+        # The old "-1" suffix sorted BEFORE the plain name ('-' < '.'), so the newest of two same-second backups looked oldest.
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        for n in range(100):                          # two backups in the same microsecond still get distinct names
+            path = os.path.join(folder, f"{name}.{stamp}-{n:02d}.service")
             try:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 break
