@@ -403,6 +403,19 @@ def inside_unit(name, cgroup_file='/proc/self/cgroup'):
         return False
 
 
+def ats_written(a, s, current):
+    """True when the unit text `current` is exactly what this or an earlier ATS writes for service `s`; False when someone
+    edited it by hand (the ATS Monitor's own instructions ask for that: user, environment, permissions)."""
+    if current == unit(a, s):
+        return True
+    directory, database = paths(a, s)
+    cfg = a.ServiceConfig(name=s['name'], port=s['port'], domain=s['domain'], storage_path=s['storage_path'], repo_url=s['repo_url'],
+                          workers=s['workers'], max_memory_mb=s['max_memory_mb'], cpu_quota=s['cpu_quota'], runtime=s['runtime'])
+    earlier = {unit(a, s, own_config=False),                                                   # deployed by an earlier ATS
+               a.generate_systemd_service(cfg, directory, os.path.join(directory, 'logs'), database, own_config=False)}   # older CLI deploy
+    return current in earlier
+
+
 def refresh_unit(a, name, s, say=None):
     """Bring a service's unit up to date with how this ATS starts services (e.g. an app's own gunicorn.conf.py) - but only a
     unit that is exactly what an earlier ATS wrote. A unit someone edited by hand (the ATS Monitor's own instructions ask for
@@ -417,12 +430,7 @@ def refresh_unit(a, name, s, say=None):
     wanted = unit(a, s)
     if current == wanted:
         return None
-    directory, database = paths(a, s)
-    cfg = a.ServiceConfig(name=s['name'], port=s['port'], domain=s['domain'], storage_path=s['storage_path'], repo_url=s['repo_url'],
-                          workers=s['workers'], max_memory_mb=s['max_memory_mb'], cpu_quota=s['cpu_quota'], runtime=s['runtime'])
-    earlier = {unit(a, s, own_config=False),                                                   # deployed by an earlier ATS
-               a.generate_systemd_service(cfg, directory, os.path.join(directory, 'logs'), database, own_config=False)}   # older CLI deploy
-    if current not in earlier:
+    if not ats_written(a, s, current):
         if say:
             say('This service\'s systemd unit was changed by hand, so ATS left it as it is.')
         return None
@@ -462,6 +470,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
         current_branch = user(a, ['git','branch','--show-current'],directory)
         a.audit_log('UPDATE_STARTED', name)
         previous_unit = None
+        rebuilt = False
         try:
             # Fetch/reset is the same branch policy used by the webhook and manual updates.
             branch = s.get('branch') or 'main'
@@ -496,6 +505,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             changed = user(a, ['git','diff','--name-only',before,'HEAD','--','requirements.txt','package.json','package-lock.json'], directory) if before else ''
             if s.get('runtime') == 'docker' or changed or reinstall or rebuild:
                 say('Rebuilding the Docker image...' if s.get('runtime') == 'docker' else 'Dependencies changed: reinstalling them...')
+                rebuilt = True
                 step(a, 'build' if s.get('runtime') == 'docker' else 'deps', lambda: dependencies(a, s, recreate=reinstall))
             say('Restarting the service...')
             step(a, 'start', lambda: a._systemctl_and_verify('restart', name))
@@ -514,12 +524,40 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
                 try:
                     atomic(a._unit_path(name), previous_unit, 0o644)
                     a.run_root(['systemctl', 'daemon-reload'])
+                    if not before:
+                        a._systemctl('restart', name)
+                except Exception:
+                    pass
+            # New code that does not come up must not stay in place: put the commit that was running back (and its dependencies,
+            # if they were reinstalled for the new code), and start it again - the same thing a failed rollback does.
+            recovery = ''
+            try:
+                head = user(a, ['git', 'rev-parse', 'HEAD'], directory)
+            except Exception:
+                head = None
+            if before and head and head != before:
+                say('The update failed: putting the previous code back...', 'warn')
+                try:
+                    user(a, ['git', 'reset', '--quiet', '--hard', before], directory)
+                    if rebuilt:
+                        dependencies(a, s)
+                    a._systemctl_and_verify('restart', name)
+                    recovery = f'; the previous code ({before[:7]}) was put back and restarted'
+                except Exception as restore_error:
+                    recovery = (f'; putting the previous code ({before[:7]}) back failed too '
+                                f'({a.redact_repo_url(str(restore_error))[:200]}): check the service')
+                say('Previous code restored' if 'restarted' in recovery else 'Could not restore the previous code', 'warn')
+            elif previous_unit is not None and before:
+                try:
                     a._systemctl('restart', name)
                 except Exception:
                     pass
-            ops.finish(a,record,'failed',ops.commit(a,s),error)
-            sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds,error_message) VALUES (?,?,?,?)', (name,'failed',time.time()-started,a.redact_repo_url(str(error))))
-            a.audit_log('UPDATE_FAILED', name, {'error': a.redact_repo_url(str(error))})
+            message = a.redact_repo_url(str(error)) + recovery
+            ops.finish(a,record,'failed',ops.commit(a,s),message)
+            sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds,error_message) VALUES (?,?,?,?)', (name,'failed',time.time()-started,message))
+            a.audit_log('UPDATE_FAILED', name, {'error': message})
+            if recovery:
+                raise a.ServiceOpError(message) from error
             raise
 
 
@@ -539,24 +577,39 @@ def configure(a, args):
             a.cloudflare.ensure_hostname_free(new['domain'])     # never repoint another app's hostname
         restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env'))
         columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update')
+        try:
+            with open(a._unit_path(name)) as stream:
+                before_unit = stream.read()
+        except OSError:
+            before_unit = None
+        old_unit, new_unit = unit(a, old), unit(a, new)
+        hand_edited = before_unit is not None and not ats_written(a, old, before_unit)
+        if hand_edited and old_unit != new_unit:
+            # Rewriting it would replace the user, environment and permissions the service was given by hand - that is how the
+            # ATS Monitor was taken down on 2026-12-11. Say what to change instead; nothing has been touched yet.
+            fields = [k for k in sorted(set(args) - {'name'}) if args[k] != old.get(k) and unit(a, dict(old, **{k: new[k]})) != old_unit]
+            raise a.ServiceOpError(
+                f"The systemd unit of {name} was changed by hand, so ATS will not rewrite it. "
+                f"{', '.join(fields) or 'This change'} {'is' if len(fields) == 1 else 'are'} set in that unit: change "
+                f"{'it' if len(fields) == 1 else 'them'} in {a._unit_path(name)} yourself (then systemctl daemon-reload and restart {name}), "
+                "or change the other settings on their own. Nothing was changed.", 'conflict')
         active = a.check_systemd_active(name)
+        # Restarting the service this very process runs in would end it before the change is saved (and could not be checked):
+        # save everything first and let systemd restart it afterwards.
+        deferred = restart and active and inside_unit(name)
         created_dns = False
         try:
             if new['repo_url'] != old['repo_url']: user(a,['git','remote','set-url','origin',new['repo_url']],directory)
             if 'env' in args: write_env(a, new, args['env'])
-            try:
-                with open(a._unit_path(name)) as stream:
-                    before_unit = stream.read()
-            except OSError:
-                before_unit = None
-            if before_unit is not None and before_unit != unit(a, new):
-                backup_unit(a, name, before_unit)          # a hand-edited unit can always be put back from ATS_HOME/unit-backups
-            atomic(a._unit_path(name), unit(a,new), 0o644)
+            if not hand_edited and before_unit != new_unit:
+                if before_unit is not None:
+                    backup_unit(a, name, before_unit)
+                atomic(a._unit_path(name), new_unit, 0o644)
             if new['domain'] != old['domain']: a.cloudflare.remove_route(old['domain'], dns=False)      # old DNS record stays until success
             if new['domain'] != old['domain'] or new['port'] != old['port']:
                 created_dns = a.cloudflare.add_route(new['domain'],new['port'], dns=new['domain'] != old['domain']) == 'created'    # a port change never depends on DNS
             a.run_root(['systemctl','daemon-reload'])
-            if restart and active: a._systemctl_and_verify('restart',name)
+            if restart and active and not deferred: a._systemctl_and_verify('restart',name)
             sql(a, 'UPDATE services SET '+','.join(k+'=?' for k in columns)+',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(new[k] for k in columns)+(name,))
             a.audit_log('CONFIG_UPDATE', name, {'fields': sorted(set(args)-{'name'})})
             if new['domain'] != old['domain']:
@@ -584,6 +637,9 @@ def configure(a, args):
         import ats_api
         detail = ats_api.run(a,'services.get',{'name':name})
         detail['restarted'] = restart and active
+        detail['restart_deferred'] = deferred
+        if deferred:
+            a.run_root(['systemctl', '--no-block', 'restart', name])      # queued: systemd restarts it after this process has finished
         return detail
 
 

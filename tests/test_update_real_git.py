@@ -122,6 +122,71 @@ class RealGitUpdateTests(base.AppTestCase):
                 pass
         self.assertEqual(self.unit(), before)
 
+    def test_new_code_that_fails_its_health_check_is_replaced_by_the_previous_code(self):
+        # A bad push used to stay in place: only the unit was put back, so the service kept running (or failing on) the new code.
+        before = git(self.dir, 'rev-parse', 'HEAD')
+        self.commit('2\n')
+        with unittest.mock.patch.object(self.app, 'health_check_deployment', return_value=False):
+            shown = self.option4()
+        self.assertEqual(git(self.dir, 'rev-parse', 'HEAD'), before)
+        self.assertEqual((self.dir / 'app.py').read_text(), '1\n')
+        self.assertEqual(self.restarts(), 2)                                       # the new code, then the previous code again
+        self.assertIn('previous code', shown)
+        failed = self.app.db.query("SELECT error_message FROM deployments WHERE service_name='svc' ORDER BY id DESC LIMIT 1", fetch_one=True)
+        self.assertIn('was put back and restarted', failed['error_message'])
+
+    def test_a_failed_update_that_never_moved_the_code_restores_nothing(self):
+        before = git(self.dir, 'rev-parse', 'HEAD')
+        git(self.dir, 'remote', 'set-url', 'origin', str(Path(self.tmp.name) / 'gone'))
+        self.option4()
+        self.assertEqual(git(self.dir, 'rev-parse', 'HEAD'), before)
+        self.assertEqual(self.restarts(), 0)
+
+    # ---- saving the configuration never rewrites a unit edited by hand ----
+    def configure(self, **changes):
+        import ats_manage_runtime
+        return ats_manage_runtime.configure(self.app, dict(changes, name='svc'))
+
+    def hand_edit(self):
+        user = f'User={self.app.SERVICE_USER}'
+        edited = self.unit().replace(user, user + '\nEnvironment="ATS_SECURITY_DB=/var/lib/monitor/security.sqlite3"')
+        self.assertNotEqual(edited, self.unit())
+        Path(self.systemd_dir, 'svc.service').write_text(edited)
+        return edited
+
+    def test_saving_the_environment_keeps_a_hand_edited_unit(self):
+        edited = self.hand_edit()
+        self.configure(env={'FEATURE': 'on'})
+        self.assertEqual(self.unit(), edited)
+        self.assertIn('FEATURE="on"', (self.dir / '.ats.env').read_text())
+        self.assertEqual(self.restarts(), 1)                                       # the new environment is picked up
+
+    def test_a_setting_that_lives_in_a_hand_edited_unit_is_refused_and_nothing_changes(self):
+        edited = self.hand_edit()
+        workers = self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers']
+        with self.assertRaises(self.app.ServiceOpError) as caught:
+            self.configure(workers=workers + 1)
+        self.assertIn('changed by hand', str(caught.exception))
+        self.assertIn('workers', str(caught.exception))
+        self.assertEqual(self.unit(), edited)
+        self.assertEqual(self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers'], workers)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_a_unit_written_by_ats_is_still_regenerated(self):
+        workers = self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers']
+        self.configure(workers=workers + 1)
+        self.assertIn(f'--workers {workers + 1}', self.unit())
+
+    def test_saving_from_inside_the_service_restarts_it_last(self):
+        # Restarting the service this process runs in (the Monitor saving its own settings) would end the save halfway.
+        import ats_manage_runtime
+        with unittest.mock.patch.object(ats_manage_runtime, 'inside_unit', return_value=True):
+            detail = self.configure(env={'FEATURE': 'on'})
+        calls = self.env.calls()
+        self.assertTrue(detail['restart_deferred'])
+        self.assertNotIn('systemctl restart svc', calls)
+        self.assertTrue(calls.rstrip().endswith('systemctl --no-block restart svc'), calls[-300:])
+
     def test_an_update_run_from_inside_the_service_itself_does_not_rewrite_its_unit(self):
         # Restarting would kill the update before it could check the new unit and put the old one back.
         before = self.unit()
