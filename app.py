@@ -3402,8 +3402,8 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                 raise RuntimeError(f"Refusing to replace a symlinked code directory: {service_path}")
             if os.path.lexists(service_path):
                 os.rename(service_path, saved)
+                swapped = True                      # from here on the old code must be put back if anything fails
             os.rename(staging, service_path)
-            swapped = True
             for env_name in (".ats.env", ".ats.docker.env"):          # the service's settings carry over to the new code
                 previous_env = os.path.join(saved, env_name)
                 if os.path.isfile(previous_env) and not os.path.islink(previous_env):
@@ -3516,6 +3516,8 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                         pass
                     if os.path.isdir(service_path) and not os.path.islink(service_path):
                         shutil.rmtree(service_path)
+                    elif os.path.lexists(service_path):
+                        os.unlink(service_path)
                     os.rename(saved, service_path)
                     if runtime == "docker":
                         import ats_manage_runtime

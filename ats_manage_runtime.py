@@ -403,17 +403,63 @@ def inside_unit(name, cgroup_file='/proc/self/cgroup'):
         return False
 
 
+def _comparable(text):
+    """Unit text without the lines that only describe it: the Documentation= URL carries the main domain (which Settings can
+    change) and Description= the ATS version, so neither says anything about whether someone edited the unit."""
+    return '\n'.join(line for line in (text or '').splitlines() if not line.startswith(('Description=', 'Documentation=')))
+
+
 def ats_written(a, s, current):
-    """True when the unit text `current` is exactly what this or an earlier ATS writes for service `s`; False when someone
-    edited it by hand (the ATS Monitor's own instructions ask for that: user, environment, permissions)."""
-    if current == unit(a, s):
-        return True
+    """True when the unit text `current` is what this or an earlier ATS writes for service `s` (ignoring its description
+    lines); False when someone edited it by hand (the ATS Monitor's own instructions ask for that: user, environment, permissions)."""
+    if current is None:
+        return False
     directory, database = paths(a, s)
     cfg = a.ServiceConfig(name=s['name'], port=s['port'], domain=s['domain'], storage_path=s['storage_path'], repo_url=s['repo_url'],
                           workers=s['workers'], max_memory_mb=s['max_memory_mb'], cpu_quota=s['cpu_quota'], runtime=s['runtime'])
-    earlier = {unit(a, s, own_config=False),                                                   # deployed by an earlier ATS
-               a.generate_systemd_service(cfg, directory, os.path.join(directory, 'logs'), database, own_config=False)}   # older CLI deploy
-    return current in earlier
+    candidates = {unit(a, s)}
+    if s['runtime'] != 'docker':
+        candidates |= {unit(a, s, own_config=False),                                                   # deployed by an earlier ATS
+                       a.generate_systemd_service(cfg, directory, os.path.join(directory, 'logs'), database, own_config=False)}   # older CLI deploy
+    return _comparable(current) in {_comparable(c) for c in candidates}
+
+
+# The lines of a unit each setting lives in. A unit that is not exactly ATS's own (edited by hand, written by an older ATS,
+# or after the main domain changed) is never regenerated: only these lines are changed, everything else is kept.
+def _unit_edits(old, new):
+    port, cport = new['port'], new.get('container_port') or 8000
+    mem, cpu = new['max_memory_mb'], new['cpu_quota']
+    if new['runtime'] == 'docker':
+        return {
+            'port': [(r'--publish 127\.0\.0\.1:\d+:', f'--publish 127.0.0.1:{port}:')],
+            'container_port': [(r'(--publish 127\.0\.0\.1:\d+:)\d+', rf'\g<1>{cport}')],
+            'max_memory_mb': [(r'--memory \d+[mMgG]?\b', f'--memory {mem}m')],
+            'cpu_quota': [(r'--cpus [0-9.]+', f'--cpus {cpu / 100:g}')],
+        }
+    edits = {
+        'max_memory_mb': [(r'(?m)^MemoryMax=.*$', f'MemoryMax={mem}M'), (r'(?m)^MemoryHigh=.*$', f'MemoryHigh={int(mem * 0.9)}M')],
+        'cpu_quota': [(r'(?m)^CPUQuota=.*$', f'CPUQuota={cpu}%')],
+        'workers': [(r'--workers \d+', f'--workers {new["workers"]}')],
+    }
+    edits['port'] = ([(r'(?m)^Environment="PORT=\d+"$', f'Environment="PORT={port}"')] if new['runtime'] == 'node'
+                     else [(r'--bind 127\.0\.0\.1:\d+', f'--bind 127.0.0.1:{port}')])
+    return edits
+
+
+def edit_unit(a, old, new, text, fields):
+    """Apply the settings in `fields` that live in the unit to `text` by changing only their own lines. Returns the new text,
+    or the list of settings whose line is not there (then nothing may be changed)."""
+    template = unit(a, old)
+    edits, missing = _unit_edits(old, new), []
+    for field in fields:
+        if unit(a, dict(old, **{field: new[field]})) == template:
+            continue                                     # ATS does not keep this setting in the unit (e.g. workers with gunicorn.conf.py)
+        for pattern, replacement in edits.get(field, [(None, None)]):
+            if pattern is None or not re.search(pattern, text):
+                missing.append(field)
+                break
+            text = re.sub(pattern, replacement, text)
+    return missing or text
 
 
 def refresh_unit(a, name, s, say=None):
@@ -538,7 +584,13 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             if before and head and head != before:
                 say('The update failed: putting the previous code back...', 'warn')
                 try:
-                    user(a, ['git', 'reset', '--quiet', '--hard', before], directory)
+                    if current_branch == (s.get('branch') or 'main'):
+                        user(a, ['git', 'reset', '--quiet', '--hard', before], directory)
+                    else:
+                        # The update had switched branches: moving the new branch back to a commit it may not contain would make
+                        # every later update fail ("cannot be fast-forwarded"). A detached checkout of the old commit is what a
+                        # rollback leaves too; the next update fetches the branch and checks it out cleanly.
+                        user(a, ['git', 'checkout', '--quiet', '--force', '--detach', before], directory)
                     if rebuilt:
                         dependencies(a, s)
                     a._systemctl_and_verify('restart', name)
@@ -582,17 +634,18 @@ def configure(a, args):
                 before_unit = stream.read()
         except OSError:
             before_unit = None
-        old_unit, new_unit = unit(a, old), unit(a, new)
-        hand_edited = before_unit is not None and not ats_written(a, old, before_unit)
-        if hand_edited and old_unit != new_unit:
-            # Rewriting it would replace the user, environment and permissions the service was given by hand - that is how the
-            # ATS Monitor was taken down on 2026-12-11. Say what to change instead; nothing has been touched yet.
-            fields = [k for k in sorted(set(args) - {'name'}) if args[k] != old.get(k) and unit(a, dict(old, **{k: new[k]})) != old_unit]
-            raise a.ServiceOpError(
-                f"The systemd unit of {name} was changed by hand, so ATS will not rewrite it. "
-                f"{', '.join(fields) or 'This change'} {'is' if len(fields) == 1 else 'are'} set in that unit: change "
-                f"{'it' if len(fields) == 1 else 'them'} in {a._unit_path(name)} yourself (then systemctl daemon-reload and restart {name}), "
-                "or change the other settings on their own. Nothing was changed.", 'conflict')
+        new_unit = unit(a, new)
+        changed = [k for k in sorted(set(args) - {'name'}) if args[k] != old.get(k)]
+        if before_unit is None or ats_written(a, old, before_unit):
+            wanted_unit = new_unit                       # ATS's own unit (or none yet): write the current template
+        else:
+            wanted_unit = edit_unit(a, old, new, before_unit, changed)
+            if isinstance(wanted_unit, list):
+                fields = wanted_unit
+                raise a.ServiceOpError(
+                    f"The systemd unit of {name} was changed by hand and has no line ATS can change for {', '.join(fields)}. "
+                    f"Change {'it' if len(fields) == 1 else 'them'} in {a._unit_path(name)} yourself (then systemctl daemon-reload "
+                    f"and restart {name}), or change the other settings on their own. Nothing was changed.", 'conflict')
         active = a.check_systemd_active(name)
         # Restarting the service this very process runs in would end it before the change is saved (and could not be checked):
         # save everything first and let systemd restart it afterwards.
@@ -601,10 +654,10 @@ def configure(a, args):
         try:
             if new['repo_url'] != old['repo_url']: user(a,['git','remote','set-url','origin',new['repo_url']],directory)
             if 'env' in args: write_env(a, new, args['env'])
-            if not hand_edited and before_unit != new_unit:
+            if before_unit != wanted_unit:
                 if before_unit is not None:
                     backup_unit(a, name, before_unit)
-                atomic(a._unit_path(name), new_unit, 0o644)
+                atomic(a._unit_path(name), wanted_unit, 0o644)
             if new['domain'] != old['domain']: a.cloudflare.remove_route(old['domain'], dns=False)      # old DNS record stays until success
             if new['domain'] != old['domain'] or new['port'] != old['port']:
                 created_dns = a.cloudflare.add_route(new['domain'],new['port'], dns=new['domain'] != old['domain']) == 'created'    # a port change never depends on DNS

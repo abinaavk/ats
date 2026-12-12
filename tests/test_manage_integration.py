@@ -72,6 +72,17 @@ exit 0
     def events(self,op,args=None):
         r=subprocess.run(self.cli+['--api',op],input=json.dumps(args or {}),text=True,capture_output=True,timeout=30)
         return [json.loads(l) for l in r.stdout.splitlines()]
+    def test_a_hand_edited_docker_unit_keeps_its_edits_when_settings_change(self):
+        self.deploy('box', runtime='docker')
+        unit = self.systemd / 'box.service'
+        edited = unit.read_text().replace('NoNewPrivileges=true', 'NoNewPrivileges=true\nEnvironment="HAND=1"')
+        unit.write_text(edited)
+        port = self.api('ports.suggest')['port']
+        self.api('services.config.set', {'name': 'box', 'max_memory_mb': 768, 'cpu_quota': 75, 'port': port, 'container_port': 9000})
+        text = unit.read_text()
+        self.assertIn('Environment="HAND=1"', text)
+        for expected in (f'--publish 127.0.0.1:{port}:9000', '--memory 768m', '--cpus 0.75'):
+            self.assertIn(expected, text)
     def test_job_logs_show_progress_and_live_command_output_without_credentials(self):
         records=self.events('services.deploy',dict(name='demo',domain='demo.example.com',repo_url='https://token@github.com/o/r.git',runtime='node'))
         self.assertTrue(records[-1]['ok'],records[-1])
