@@ -112,6 +112,14 @@ class RealGitUpdateTests(base.AppTestCase):
         self.assertEqual(kept[-1].read_text(), before)
         self.assertEqual(oct(kept[-1].stat().st_mode & 0o777), '0o600')
 
+    def test_backup_names_sort_in_the_order_the_backups_were_made(self):
+        import ats_manage_runtime
+        made = [ats_manage_runtime.backup_unit(self.app, 'order', f'version {i}\n') for i in range(5)]   # all within one second
+        self.assertTrue(all(made))
+        folder = Path(self.app.ATS_HOME, 'unit-backups')
+        newest_by_name = sorted(folder.glob('order.*.service'))
+        self.assertEqual([p.read_text() for p in newest_by_name], [f'version {i}\n' for i in range(5)])
+
     def test_a_refreshed_unit_that_does_not_come_up_healthy_is_put_back(self):
         before = self.unit()
         (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
