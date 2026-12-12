@@ -100,6 +100,43 @@ class RealGitUpdateTests(base.AppTestCase):
                 pass
         self.assertEqual(self.unit(), before)
 
+    def test_a_refresh_keeps_the_operators_user_and_sandbox_and_changes_only_the_start_command(self):
+        # ATS Monitor ran as root without sandboxing; replacing its whole unit made it User=gaia + ProtectHome=read-only,
+        # and it could no longer open its own root-owned instance/ and logs/.
+        custom = (self.unit().replace(f'User={self.app.SERVICE_USER}\n', 'User=root\n')
+                  .replace('NoNewPrivileges=true\n', '').replace('ProtectHome=read-only\n', '')
+                  + 'ReadWritePaths=/home/someone/ats\n')
+        Path(self.systemd_dir, 'svc.service').write_text(custom)
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
+        self.option4()
+        refreshed = self.unit()
+        self.assertIn(f'--config {self.dir}/gunicorn.conf.py', refreshed)
+        self.assertNotIn('--worker-class sync', refreshed)
+        self.assertIn('User=root\n', refreshed)
+        self.assertNotIn('NoNewPrivileges', refreshed)
+        self.assertNotIn('ProtectHome=read-only', refreshed)
+        self.assertIn('ReadWritePaths=/home/someone/ats\n', refreshed)
+        self.assertEqual(self.restarts(), 1)
+
+    def test_an_update_run_from_inside_the_service_itself_does_not_rewrite_its_unit(self):
+        # Restarting would kill the update before it could check the new unit and put the old one back.
+        before = self.unit()
+        (self.dir / 'gunicorn.conf.py').write_text("workers = 1\n")
+        import ats_manage_runtime
+        with unittest.mock.patch.object(ats_manage_runtime, 'inside_unit', return_value=True):
+            shown = self.option4()
+        self.assertEqual(self.unit(), before)
+        self.assertNotIn('brought up to date', shown)
+
+    def test_inside_unit_reads_the_cgroup(self):
+        import ats_manage_runtime
+        cgroup = Path(self.tmp.name) / 'cgroup'
+        cgroup.write_text('0::/system.slice/svc.service\n')
+        self.assertTrue(ats_manage_runtime.inside_unit('svc', str(cgroup)))
+        self.assertFalse(ats_manage_runtime.inside_unit('sv', str(cgroup)))
+        cgroup.write_text('0::/system.slice/ats.service\n')
+        self.assertFalse(ats_manage_runtime.inside_unit('svc', str(cgroup)))
+
     def test_nothing_new_changes_nothing_and_says_so(self):
         shown = self.option4()
         self.assertEqual(self.restarts(), 0)

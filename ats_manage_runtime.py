@@ -371,17 +371,56 @@ def deploy(a, args):
             raise
 
 
+def _start_command(text):
+    """(first, end) line indexes of a unit's ExecStart= stanza, continuation lines included, or None."""
+    lines = text.splitlines(keepends=True)
+    for first, line in enumerate(lines):
+        if line.startswith('ExecStart='):
+            end = first
+            while lines[end].rstrip('\r\n').endswith('\\') and end + 1 < len(lines):
+                end += 1
+            return first, end + 1
+    return None
+
+
+def inside_unit(name, cgroup_file='/proc/self/cgroup'):
+    """True when this process runs inside <name>.service (e.g. started from ATS Monitor's own Manage tab)."""
+    try:
+        with open(cgroup_file) as stream:
+            return re.search(rf'/{re.escape(name)}\.service(/|$)', stream.read(), re.M) is not None
+    except OSError:
+        return False
+
+
+def refreshed_unit(current, wanted):
+    """The unit on disk with only its start command replaced by the one this ATS would write, or None if it already matches.
+    Everything else (User=/Group=, sandboxing, extra ReadWritePaths, limits) belongs to the operator and is kept: replacing
+    the whole unit once turned a root-run ATS Monitor into a sandboxed service account that could not open its own files."""
+    have, want = _start_command(current), _start_command(wanted)
+    if not have or not want:
+        return None
+    lines, new = current.splitlines(keepends=True), wanted.splitlines(keepends=True)
+    start = ''.join(new[want[0]:want[1]])
+    if ''.join(lines[have[0]:have[1]]) == start:
+        return None
+    return ''.join(lines[:have[0]]) + start + ''.join(lines[have[1]:])
+
+
 def refresh_unit(a, name, s):
-    """Rewrite a service's systemd unit when the one on disk is not what this ATS would write now (ATS changed how services
-    start, or the app gained its own gunicorn.conf.py). Returns the previous unit to restore if the restart fails, else None."""
+    """Bring a service's start command up to date when ATS now starts it differently (ATS changed how services start, or
+    the app gained its own gunicorn.conf.py). Returns the previous unit to restore if the restart fails, else None."""
     path = a._unit_path(name)
     try:
         with open(path) as stream:
             current = stream.read()
     except OSError:
         return None
-    wanted = unit(a, s)
-    if current == wanted:
+    wanted = refreshed_unit(current, unit(a, s))
+    if wanted is None:
+        return None
+    if inside_unit(name):
+        # Restarting the service would end this very process (it lives in that unit's cgroup) before it could check the new
+        # start command and put the old one back. Leave it for the next update run from outside (webhook, CLI).
         return None
     atomic(path, wanted, 0o644)
     a.run_root(['systemctl', 'daemon-reload'])
