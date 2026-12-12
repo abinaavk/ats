@@ -221,6 +221,31 @@ class UpdateTests(Repos):
             ats_update.update('companion', dirs=dirs)
         self.assertNotIn('companion', ats_update.update('both', dirs=dirs, restarter=lambda: None))
 
+    def test_a_syntax_error_in_app_py_fails_the_check(self):
+        # The daemon re-executes app.py ("app.py server serve") and the Monitor runs "app.py --api": the module imports
+        # alone never touched it, so a broken app.py passed the check and the restart took the Global down.
+        copy = self.root / 'ats-copy'
+        source = Path(ats_update.__file__).parent
+        copy.mkdir()
+        for f in source.glob('*.py'):
+            (copy / f.name).write_bytes(f.read_bytes())
+        ats_update.check_code('ats', copy)
+        (copy / 'app.py').write_text((copy / 'app.py').read_text() + '\ndef broken(:\n')
+        with self.assertRaisesRegex(ats_update.UpdateError, 'failed its check'):
+            ats_update.check_code('ats', copy)
+
+    def test_when_the_companion_fails_after_ats_moved_ats_still_restarts_into_its_new_code(self):
+        restarts = []
+        self.commit(self.origin, 'second')
+        dirs = {'ats': self.clone, 'companion': self.root / 'not-a-checkout'}
+        (self.root / 'not-a-checkout').mkdir()
+        with mock.patch.object(ats_update, 'check_code', lambda *a: None):
+            with self.assertRaisesRegex(ats_update.UpdateError, 'not a git checkout.*ATS itself was updated and is restarting'):
+                ats_update.update('both', dirs=dirs, restarter=lambda: restarts.append(1))
+        self.assertEqual(restarts, [1])
+        self.assertEqual(git(self.clone, 'log', '-1', '--format=%s'), 'second')
+        self.assertFalse(ats_update.LOCK.locked())
+
     def test_two_updates_cannot_run_at_once(self):
         self.assertTrue(ats_update.LOCK.acquire(blocking=False))
         try:

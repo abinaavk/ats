@@ -51,15 +51,18 @@ def directories(adapter=None):
 
 
 def check_code(name, directory):
+    """The new code must at least compile - every top-level .py file, including app.py, which the daemon re-executes
+    (`app.py server serve`) and the Monitor runs for every operation (`app.py --api`) - and ATS's modules must import."""
+    directory = Path(directory)
+    files = sorted(str(p) for p in directory.glob('*.py') if p.is_file())
+    checks = [[sys.executable, '-I', '-m', 'py_compile', *files]] if files else []
     if name == 'ats':
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import ats_cluster, ats_remote, ats_terminal, ats_server_cli, ats_update, ats_status')
-        argv = [sys.executable, '-I', '-c', code, str(directory)]
-    else:
-        files = [str(p) for p in (Path(directory) / 'remote_host.py', Path(directory) / 'app.py', Path(directory) / 'manage_api.py') if p.is_file()]
-        argv = [sys.executable, '-I', '-m', 'py_compile', *files]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, cwd=str(directory))
-    if result.returncode:
-        raise UpdateError('the new code failed its check: ' + ((result.stderr or '').strip().splitlines() or ['no details'])[-1][:200])
+        checks.append([sys.executable, '-I', '-c', code, str(directory)])
+    for argv in checks:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=str(directory))
+        if result.returncode:
+            raise UpdateError('the new code failed its check: ' + ((result.stderr or '').strip().splitlines() or ['no details'])[-1][:200])
 
 
 def update_one(name, directory, branch=None):
@@ -117,10 +120,21 @@ def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
             if targets == 'companion':
                 raise UpdateError('The Monitor companion is not installed on this server')
             wanted.remove('companion')
-        result = {name: update_one(name, dirs[name]) for name in wanted}
+        result, failure = {}, None
+        for name in wanted:
+            try:
+                result[name] = update_one(name, dirs[name])
+            except UpdateError as exc:
+                # ATS may already be on its new commit: still restart into it below, so the files on disk and the running
+                # daemon never differ (modules imported later would otherwise mix two versions), then report the failure.
+                failure = exc
+                break
         result['restart'] = bool(restart and result.get('ats', {}).get('changed'))
         if result['restart']:
             restarter()
+        if failure:
+            done = ' ATS itself was updated and is restarting.' if result['restart'] else (' ATS itself was updated.' if result.get('ats', {}).get('changed') else '')
+            raise UpdateError(str(failure) + done)
         return result
     finally:
         LOCK.release()
