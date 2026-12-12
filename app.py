@@ -120,7 +120,24 @@ _ATS_ENV_MAP = {
     "cloudflare_config": "ATS_CLOUDFLARE_CONFIG",
     "ats_home": "ATS_HOME",
     "cloudflared_service": "ATS_CLOUDFLARED_SERVICE",
+    "service_group": "ATS_SERVICE_GROUP",
 }
+
+
+def _ats_primary_group(user: str) -> str:
+    """The name of `user`'s primary group, or `user` itself when it can't be looked up.
+
+    A user's primary group is not always named after the user (Debian's
+    `nobody` is in `nogroup`; many sites put service accounts in `users` or
+    `www-data`), so defaulting service_group to the user name made every
+    chown fail with "no such group" on those hosts.
+    """
+    try:
+        import grp
+        import pwd
+        return grp.getgrgid(pwd.getpwnam(user).pw_gid).gr_name
+    except (ImportError, KeyError, OverflowError, TypeError, ValueError):
+        return user
 
 # Bare ANSI codes (duplicated here, not imported from the VISUAL STYLING
 # block below) so the wizard can run before that block is defined.
@@ -340,7 +357,7 @@ def _ats_first_run_wizard(cfg: Dict) -> Dict:
 
     resolved = {
         "service_user": service_user,
-        "service_group": service_user,
+        "service_group": _ats_resolve_value("service_group", cfg) or _ats_primary_group(service_user),
         "main_domain": main_domain,
         "default_storage": default_storage,
         "cloudflare_config": cloudflare_config,
@@ -405,7 +422,8 @@ def load_ats_config() -> Dict:
             raise RuntimeError("not_configured: Run ATS interactively once to configure this instance")
         resolved = _ats_first_run_wizard(cfg)
     else:
-        resolved.setdefault("service_group", resolved["service_user"])
+        resolved["service_group"] = (_ats_resolve_value("service_group", cfg)
+                                     or _ats_primary_group(resolved["service_user"]))
         if not resolved.get("ats_home"):
             resolved["ats_home"] = f"/home/{resolved['service_user']}/ats"
         if not os.path.exists(CONFIG_FILE):
@@ -440,7 +458,7 @@ LOCK_FILE = os.path.join(ATS_HOME, f"{'daemon' if IS_DAEMON else 'cli'}.lock")
 
 
 SERVICE_USER = _ats_cfg["service_user"]
-SERVICE_GROUP = _ats_cfg.get("service_group", SERVICE_USER)
+SERVICE_GROUP = _ats_cfg.get("service_group") or _ats_primary_group(SERVICE_USER)
 MAIN_DOMAIN = _ats_cfg["main_domain"]
 CLOUDFLARE_CONFIG = _ats_cfg["cloudflare_config"]
 CLOUDFLARED_SERVICE = _ats_cfg.get("cloudflared_service", "cloudflared")
