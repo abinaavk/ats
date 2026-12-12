@@ -135,6 +135,29 @@ class RealGitUpdateTests(base.AppTestCase):
         failed = self.app.db.query("SELECT error_message FROM deployments WHERE service_name='svc' ORDER BY id DESC LIMIT 1", fetch_one=True)
         self.assertIn('was put back and restarted', failed['error_message'])
 
+    def test_a_failed_branch_switch_leaves_a_checkout_the_next_update_can_use(self):
+        # dev branched from an OLDER main commit than the one running: resetting dev to the running commit made every later
+        # update fail with "cannot be fast-forwarded".
+        base = git(self.origin, 'rev-parse', 'HEAD')
+        self.commit('main-2\n')
+        git(self.dir, 'pull', '-q', 'origin', 'main')
+        running = git(self.dir, 'rev-parse', 'HEAD')
+        git(self.origin, 'checkout', '-q', '-b', 'dev', base)
+        self.commit('dev-1\n')
+        self.app.db.query("UPDATE services SET branch='dev' WHERE name='svc'")
+        svc = dict(self.app.db.query("SELECT * FROM services WHERE name='svc'", fetch_one=True))
+        import ats_manage_runtime
+        with unittest.mock.patch.object(self.app, 'health_check_deployment', return_value=False):
+            with self.assertRaisesRegex(self.app.ServiceOpError, 'put back and restarted'):
+                ats_manage_runtime.update(self.app, 'svc', svc)
+        self.assertEqual(git(self.dir, 'rev-parse', 'HEAD'), running)
+        self.assertEqual((self.dir / 'app.py').read_text(), 'main-2\n')
+        self.commit('dev-2 fixed\n')                                               # the fix is pushed to dev
+        result = ats_manage_runtime.update(self.app, 'svc', svc)
+        self.assertTrue(result['updated'])
+        self.assertEqual((self.dir / 'app.py').read_text(), 'dev-2 fixed\n')
+        self.assertEqual(git(self.dir, 'branch', '--show-current'), 'dev')
+
     def test_a_failed_update_that_never_moved_the_code_restores_nothing(self):
         before = git(self.dir, 'rev-parse', 'HEAD')
         git(self.dir, 'remote', 'set-url', 'origin', str(Path(self.tmp.name) / 'gone'))
@@ -161,16 +184,53 @@ class RealGitUpdateTests(base.AppTestCase):
         self.assertIn('FEATURE="on"', (self.dir / '.ats.env').read_text())
         self.assertEqual(self.restarts(), 1)                                       # the new environment is picked up
 
-    def test_a_setting_that_lives_in_a_hand_edited_unit_is_refused_and_nothing_changes(self):
+    def test_a_setting_that_lives_in_a_hand_edited_unit_changes_only_its_own_line(self):
         edited = self.hand_edit()
-        workers = self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers']
+        row = self.app.db.query("SELECT workers, max_memory_mb, cpu_quota FROM services WHERE name='svc'", fetch_one=True)
+        self.configure(workers=row['workers'] + 1, max_memory_mb=row['max_memory_mb'] + 128, cpu_quota=row['cpu_quota'] + 10)
+        expected = (edited.replace(f"--workers {row['workers']}", f"--workers {row['workers'] + 1}")
+                    .replace(f"MemoryMax={row['max_memory_mb']}M", f"MemoryMax={row['max_memory_mb'] + 128}M")
+                    .replace(f"MemoryHigh={int(row['max_memory_mb'] * 0.9)}M", f"MemoryHigh={int((row['max_memory_mb'] + 128) * 0.9)}M")
+                    .replace(f"CPUQuota={row['cpu_quota']}%", f"CPUQuota={row['cpu_quota'] + 10}%"))
+        self.assertNotEqual(expected, edited)
+        self.assertEqual(self.unit(), expected)                                    # the hand-added Environment= line is still there
+        self.assertEqual(self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers'], row['workers'] + 1)
+
+    def test_a_setting_whose_line_was_removed_by_hand_is_refused_and_nothing_changes(self):
+        edited = '\n'.join(l for l in self.hand_edit().splitlines() if not l.startswith('CPUQuota=')) + '\n'
+        Path(self.systemd_dir, 'svc.service').write_text(edited)
+        cpu = self.app.db.query("SELECT cpu_quota FROM services WHERE name='svc'", fetch_one=True)['cpu_quota']
         with self.assertRaises(self.app.ServiceOpError) as caught:
-            self.configure(workers=workers + 1)
-        self.assertIn('changed by hand', str(caught.exception))
-        self.assertIn('workers', str(caught.exception))
+            self.configure(cpu_quota=cpu + 10, env={'FEATURE': 'on'})
+        self.assertIn('cpu_quota', str(caught.exception))
         self.assertEqual(self.unit(), edited)
-        self.assertEqual(self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers'], workers)
+        self.assertEqual(self.app.db.query("SELECT cpu_quota FROM services WHERE name='svc'", fetch_one=True)['cpu_quota'], cpu)
+        self.assertFalse((self.dir / '.ats.env').exists() and 'FEATURE' in (self.dir / '.ats.env').read_text())
         self.assertEqual(self.restarts(), 0)
+
+    def test_a_changed_main_domain_does_not_make_a_unit_look_hand_edited(self):
+        self.app.MAIN_DOMAIN = 'renamed.example.org'                               # Settings: main domain changed after the deploy
+        workers = self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers']
+        self.configure(workers=workers + 1)
+        self.assertIn(f'--workers {workers + 1}', self.unit())
+        self.assertIn('Documentation=https://renamed.example.org/docs/svc', self.unit())   # ATS's own unit: fully regenerated
+
+    def test_a_unit_from_before_the_group_default_changed_keeps_its_group(self):
+        unit = Path(self.systemd_dir, 'svc.service')
+        unit.write_text(unit.read_text().replace(f'Group={self.app.SERVICE_GROUP}', 'Group=oldgroupname'))
+        cpu = self.app.db.query("SELECT cpu_quota FROM services WHERE name='svc'", fetch_one=True)['cpu_quota']
+        self.configure(cpu_quota=cpu + 5)
+        self.assertIn('Group=oldgroupname', self.unit())
+        self.assertIn(f'CPUQuota={cpu + 5}%', self.unit())
+
+    def test_the_port_line_is_changed_in_a_hand_edited_unit(self):
+        self.hand_edit()
+        import socket
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0)); port = probe.getsockname()[1]
+        self.configure(port=port)
+        self.assertIn(f'--bind 127.0.0.1:{port}', self.unit())
+        self.assertIn('ATS_SECURITY_DB', self.unit())
 
     def test_a_unit_written_by_ats_is_still_regenerated(self):
         workers = self.app.db.query("SELECT workers FROM services WHERE name='svc'", fetch_one=True)['workers']

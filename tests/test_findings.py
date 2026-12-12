@@ -1501,6 +1501,23 @@ class SharedOperationTests(AppTestCase):
         last = [json.loads(l)["action"] for l in slurp(self.app.AUDIT_FILE).splitlines() if '"REDEPLOY_' in l][-2:]
         self.assertEqual(last, ["REDEPLOY_START", "REDEPLOY_FAILED"])                       # never reported as a success
 
+    def test_a_redeploy_that_fails_moving_the_new_code_in_puts_the_old_code_back(self):
+        svc = self.add_service()
+        code = os.path.join(self.env.storage, "api", "svc")
+        spit(os.path.join(code, "OLD"), "x")
+        real_rename = os.rename
+
+        def rename(src, dst):
+            if ".redeploy-" in str(src):                                   # the old code is already set aside at this point
+                raise OSError(13, "Permission denied")
+            return real_rename(src, dst)
+        msgs, log = self.collect()
+        with mock.patch("os.rename", side_effect=rename):
+            with self.assertRaisesRegex(self.app.ServiceOpError, "previous code was put back"):
+                self.app.service_redeploy("svc", svc, "https://github.com/o/new.git", "main", log)
+        self.assertTrue(os.path.exists(os.path.join(code, "OLD")))
+        self.assertEqual([d for d in os.listdir(os.path.join(self.env.storage, "api")) if d.startswith(".")], [])
+
     def test_a_redeploy_keeps_the_environment_file_and_logs(self):
         svc = self.add_service()
         code = os.path.join(self.env.storage, "api", "svc")
