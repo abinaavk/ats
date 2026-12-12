@@ -394,6 +394,15 @@ def backup_unit(a, name, content):
         return None
 
 
+def inside_unit(name, cgroup_file='/proc/self/cgroup'):
+    """True when this process runs inside <name>.service (e.g. started from ATS Monitor's own Manage tab)."""
+    try:
+        with open(cgroup_file) as stream:
+            return re.search(rf'/{re.escape(name)}\.service(/|$)', stream.read(), re.M) is not None
+    except OSError:
+        return False
+
+
 def refresh_unit(a, name, s, say=None):
     """Bring a service's unit up to date with how this ATS starts services (e.g. an app's own gunicorn.conf.py) - but only a
     unit that is exactly what an earlier ATS wrote. A unit someone edited by hand (the ATS Monitor's own instructions ask for
@@ -416,6 +425,13 @@ def refresh_unit(a, name, s, say=None):
     if current not in earlier:
         if say:
             say('This service\'s systemd unit was changed by hand, so ATS left it as it is.')
+        return None
+    if inside_unit(name):
+        # Restarting the service would end this very process (it lives in that unit's cgroup) before it could check the new
+        # unit and put the old one back: that is how ATS Monitor was left down on 2026-12-11. The next update run from outside
+        # (webhook, CLI) brings it up to date.
+        if say:
+            say('This update runs inside the service itself, so its systemd unit is left as it is for now.')
         return None
     if not backup_unit(a, name, current):
         return None                                   # never replace a unit that could not be kept first
