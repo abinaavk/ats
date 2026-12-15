@@ -38,7 +38,8 @@ def compact(data, now):
     units = ((data or {}).get('host') or {}).get('failed_units') or []
     return {'at': now, 'failed': units[:20], 'alerts': [{'name': a.get('name'), 'kind': a.get('kind'), 'message': a.get('message')} for a in ((data or {}).get('alerts') or [])[:10]],
             'cpu': metrics.get('cpu_percent'), 'memory': memory.get('used_percent'),
-            'disk': max((d['used_percent'] for d in disks), default=None), 'uptime': (data or {}).get('host', {}).get('uptime'),
+            'disk': max((d['used_percent'] for d in disks), default=None),
+            'missing': [m['path'] for m in metrics.get('mounts') or [] if not m.get('mounted')][:10], 'uptime': (data or {}).get('host', {}).get('uptime'),
             'ats': ((data or {}).get('ats') or {}).get('short'), 'companion': ((data or {}).get('companion') or {}).get('short'),
             'legacy': bool((data or {}).get('legacy'))}
 
@@ -56,6 +57,27 @@ def resources(entry, name, data, thresholds):
         elif value < limit - 5 and flags.get(key):
             flags[key] = False
             found.append(('recovered', f'{name}: {label} is back down to {value:.0f}%'))
+    return found
+
+
+def mounts(entry, name, data, watch):
+    """A disk /etc/fstab expects that is not mounted (unplugged, failed, not mounted yet), announced once; and when it is back.
+
+    A server whose ATS predates this check reports no mounts and so never raises it."""
+    listed = ((data or {}).get('metrics') or {}).get('mounts')
+    if not watch.get('mounts', True) or not isinstance(listed, list):
+        entry.pop('missing', None)
+        return []
+    found, before = [], entry.get('missing', [])
+    missing = {m['path']: m for m in listed if not m.get('mounted')}
+    for path, m in missing.items():
+        if path not in before:
+            found.append(('warn', f"{name}: disk {path}{' (' + m['source'] + ')' if m.get('source') else ''} is not mounted; /etc/fstab expects it"))
+    expected = {m['path'] for m in listed}
+    for path in before:
+        if path not in missing and path in expected:
+            found.append(('recovered', f'{name}: disk {path} is mounted again'))
+    entry['missing'] = sorted(missing)
     return found
 
 
@@ -126,7 +148,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         reply) costs that server its details for one cycle; it must never stop the whole cycle from being saved."""
         try:
             entry['metrics'] = compact(data, now)
-            return resources(entry, name, data, thresholds) + watches(entry, name, data, watch)
+            return resources(entry, name, data, thresholds) + mounts(entry, name, data, watch) + watches(entry, name, data, watch)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             log.warning('Fleet status from %s could not be read: %s', name, type(exc).__name__)
             return []

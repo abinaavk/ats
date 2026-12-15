@@ -16,7 +16,7 @@ MASK = '********'
 DEFAULT = {'ntfy': {'url': '', 'token': ''}, 'telegram': {'token': '', 'chat_id': ''}, 'webhook': {'url': ''},
            'enabled': {'ntfy': False, 'telegram': False, 'webhook': False},
            'thresholds': {'failures': 3, 'disk': 90, 'memory': 95},
-           'watch': {'kinds': ['deployment', 'service', 'health', 'backup'], 'failed_units': True, 'ignore_units': []}}
+           'watch': {'kinds': ['deployment', 'service', 'health', 'backup'], 'failed_units': True, 'mounts': True, 'ignore_units': []}}
 KINDS = ('deployment', 'service', 'health', 'backup', 'disk')    # what a server's collector can raise; disk is covered by the threshold
 SECRET_FIELDS = {'ntfy': ('token',), 'telegram': ('token',), 'webhook': ('url',)}
 LEVEL = {'down': ('high', 'rotating_light'), 'warn': ('high', 'warning'), 'recovered': ('default', 'white_check_mark'), 'info': ('default', 'information_source')}
@@ -96,6 +96,10 @@ def validate(config):
     if not isinstance(flag, bool):
         raise ValueError('failed_units must be true or false')
     result['watch']['failed_units'] = flag
+    flag = watch.get('mounts', True)
+    if not isinstance(flag, bool):
+        raise ValueError('mounts must be true or false')
+    result['watch']['mounts'] = flag
     ignore = watch.get('ignore_units', [])
     if isinstance(ignore, str):
         ignore = ignore.replace(',', ' ').split()

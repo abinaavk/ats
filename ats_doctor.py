@@ -226,6 +226,7 @@ def version_line(report, label, server, store=None):
         return
     import ats_notify
     failed_unit_line(report, label, (remote_info.get('host') or {}).get('failed_units') or [], ats_notify.load(store)['watch']['ignore_units'] if store else ())
+    mount_line(report, label, [m for m in ((remote_info.get('metrics') or {}).get('mounts') or []) if isinstance(m, dict) and 'path' in m])
     mine = ats_status.repo_info(Path(__file__).resolve().parent).get('commit')
     theirs = (remote_info.get('ats') or {})
     if not theirs.get('available'):
@@ -244,6 +245,17 @@ def failed_unit_line(report, label, units, ignore=()):
                    'look at one with: systemctl status NAME; journalctl -u NAME -n 50 (silence a known one under Alerts → Ignore these units)')
     else:
         report.add(OK, f'{label}: failed services', 'none')
+
+
+def mount_line(report, label, mounts):
+    """Every disk /etc/fstab expects should be mounted; a missing one means its data is unreachable, and anything that
+    writes to its folder meanwhile fills the root disk instead."""
+    missing = [m for m in mounts if not m.get('mounted')]
+    if missing:
+        report.add(FAIL, f'{label}: disks', 'not mounted: ' + ', '.join(m['path'] + (f" ({m['source']})" if m.get('source') else '') for m in missing),
+                   'check the disk is attached, then run: sudo mount -a (see journalctl -b for why it failed)')
+    elif mounts:
+        report.add(OK, f'{label}: disks', 'all mounted: ' + ', '.join(m['path'] for m in mounts))
 
 
 def github_line(report):
@@ -358,6 +370,7 @@ def run(store, *, port=None, cloudflare_config=None, **plan_options):
     import ats_notify
     import ats_status
     failed_unit_line(report, 'This server', ats_status.failed_units(), ats_notify.load(store)['watch']['ignore_units'])
+    mount_line(report, 'This server', ats_status.expected_mounts())
     if node['role'] == 'local':
         check_local(report, store, node)
     else:
