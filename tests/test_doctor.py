@@ -33,8 +33,8 @@ else:
 
 
 def isolate(case):
-    """Also: the real host's failed systemd units and unmounted disks must never leak into a test."""
-    for name in ('failed_units', 'expected_mounts'):
+    """Also: the real host's failed systemd units and unmounted disks and SMART readings must never leak into a test."""
+    for name in ('failed_units', 'expected_mounts', 'smart_health'):
         fake = patch(f'ats_status.{name}', return_value=[])
         fake.start()
         case.addCleanup(fake.stop)

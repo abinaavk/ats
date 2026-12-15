@@ -39,7 +39,9 @@ def compact(data, now):
     return {'at': now, 'failed': units[:20], 'alerts': [{'name': a.get('name'), 'kind': a.get('kind'), 'message': a.get('message')} for a in ((data or {}).get('alerts') or [])[:10]],
             'cpu': metrics.get('cpu_percent'), 'memory': memory.get('used_percent'),
             'disk': max((d['used_percent'] for d in disks), default=None),
-            'missing': [m['path'] for m in metrics.get('mounts') or [] if not m.get('mounted')][:10], 'uptime': (data or {}).get('host', {}).get('uptime'),
+            'missing': [m['path'] for m in metrics.get('mounts') or [] if not m.get('mounted')][:10],
+            'disk_health': [f"{d.get('device')}: {p.get('text')}" for d in metrics.get('smart') or [] if isinstance(d, dict)
+                            for p in d.get('problems') or [] if isinstance(p, dict)][:10], 'uptime': (data or {}).get('host', {}).get('uptime'),
             'ats': ((data or {}).get('ats') or {}).get('short'), 'companion': ((data or {}).get('companion') or {}).get('short'),
             'legacy': bool((data or {}).get('legacy'))}
 
@@ -78,6 +80,46 @@ def mounts(entry, name, data, watch):
         if path not in missing and path in expected:
             found.append(('recovered', f'{name}: disk {path} is mounted again'))
     entry['missing'] = sorted(missing)
+    return found
+
+
+CLEARED = {'failing': 'SMART no longer says it is failing', 'critical': 'the critical warning cleared', 'worn': 'wear is below 90%',
+           'selftest': 'its latest self-test passed', 'hot': 'its temperature is back to normal'}
+
+
+def health(entry, name, data, watch):
+    """SMART problems on a server's disks: each announced when it first appears, again whenever a failure counter rises
+    (more bad sectors: the disk is getting worse), and once when it clears. A disk that is asleep keeps what it last
+    reported, and a server without smartmontools (or with an older ATS) says nothing."""
+    listed = ((data or {}).get('metrics') or {}).get('smart')
+    if not watch.get('smart', True) or not isinstance(listed, list):
+        entry.pop('smart', None)
+        return []
+    found, before, after = [], entry.get('smart', {}), {}
+    for disk in listed:
+        if not isinstance(disk, dict):
+            continue
+        ident = str(disk.get('serial') or disk.get('device'))[:60]
+        if not disk.get('available', True):
+            if ident in before:
+                after[ident] = before[ident]
+            continue
+        label, old, now = f"{name}: disk {disk.get('model') or 'unknown'} ({disk.get('device')})", before.get(ident, {}), {}
+        for problem in disk.get('problems') or []:
+            if not isinstance(problem, dict) or not isinstance(problem.get('key'), str):
+                continue
+            key, value = problem['key'], problem.get('value')
+            now[key] = value
+            advice = ': back up what is on it and plan to replace it' if problem.get('level') == 'bad' else ''
+            if key not in old:
+                found.append(('warn', f"{label} {problem.get('text')}{advice}"))
+            elif key in ats_status.WEAR_TEXT and isinstance(value, int) and isinstance(old[key], int) and value > old[key]:
+                found.append(('warn', f"{label} is getting worse: {problem.get('text')} (was {old[key]}){advice}"))
+        for key in old:
+            if key not in now:
+                found.append(('recovered', f"{label}: {CLEARED.get(key, 'no longer reports ' + ats_status.WEAR_TEXT.get(key, key))}"))
+        after[ident] = now
+    entry['smart'] = after
     return found
 
 
@@ -148,7 +190,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         reply) costs that server its details for one cycle; it must never stop the whole cycle from being saved."""
         try:
             entry['metrics'] = compact(data, now)
-            return resources(entry, name, data, thresholds) + mounts(entry, name, data, watch) + watches(entry, name, data, watch)
+            return resources(entry, name, data, thresholds) + mounts(entry, name, data, watch) + health(entry, name, data, watch) + watches(entry, name, data, watch)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             log.warning('Fleet status from %s could not be read: %s', name, type(exc).__name__)
             return []

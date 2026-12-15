@@ -227,6 +227,8 @@ def version_line(report, label, server, store=None):
     import ats_notify
     failed_unit_line(report, label, (remote_info.get('host') or {}).get('failed_units') or [], ats_notify.load(store)['watch']['ignore_units'] if store else ())
     mount_line(report, label, [m for m in ((remote_info.get('metrics') or {}).get('mounts') or []) if isinstance(m, dict) and 'path' in m])
+    if 'smart' in (remote_info.get('metrics') or {}):          # an older ATS does not report it at all
+        smart_line(report, label, (remote_info.get('metrics') or {}).get('smart'))
     mine = ats_status.repo_info(Path(__file__).resolve().parent).get('commit')
     theirs = (remote_info.get('ats') or {})
     if not theirs.get('available'):
@@ -256,6 +258,29 @@ def mount_line(report, label, mounts):
                    'check the disk is attached, then run: sudo mount -a (see journalctl -b for why it failed)')
     elif mounts:
         report.add(OK, f'{label}: disks', 'all mounted: ' + ', '.join(m['path'] for m in mounts))
+
+
+def smart_line(report, label, disks):
+    """SMART health of each disk. None: smartmontools is missing, so a dying disk gives no warning before it is gone."""
+    if disks is None:
+        report.add(WARN, f'{label}: disk health', 'smartmontools is not installed, so a failing disk gives no warning',
+                   'run: sudo apt install smartmontools')
+        return
+    for disk in disks:
+        if not isinstance(disk, dict):
+            continue
+        name = f"{label}: disk {disk.get('device')}"
+        about = ' · '.join(x for x in (disk.get('model'), f"{disk['temperature']} °C" if disk.get('temperature') is not None else '',
+                                        f"{disk['power_on_hours']} h powered on" if disk.get('power_on_hours') is not None else '') if x)
+        problems = [p for p in disk.get('problems') or [] if isinstance(p, dict)]
+        if not disk.get('available', True):
+            report.add(OK, name, f"{about} ({disk.get('reason') or 'no SMART data'})" if about else disk.get('reason') or 'no SMART data')
+        elif problems:
+            bad = any(p.get('level') == 'bad' for p in problems)
+            report.add(FAIL if bad else WARN, name, about + ': ' + '; '.join(str(p.get('text')) for p in problems),
+                       'back up what is on it now and plan to replace it' if bad else 'improve its cooling')
+        else:
+            report.add(OK, name, (about + ': ' if about else '') + 'healthy')
 
 
 def github_line(report):
@@ -371,6 +396,7 @@ def run(store, *, port=None, cloudflare_config=None, **plan_options):
     import ats_status
     failed_unit_line(report, 'This server', ats_status.failed_units(), ats_notify.load(store)['watch']['ignore_units'])
     mount_line(report, 'This server', ats_status.expected_mounts())
+    smart_line(report, 'This server', ats_status.smart_health())
     if node['role'] == 'local':
         check_local(report, store, node)
     else:

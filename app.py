@@ -6075,6 +6075,21 @@ async def run_diagnostics():
         check_line(label, "pass" if pct < 75 else ("warn" if pct < 90 else "fail"),
                    f"mounted · {pct}% used · {usage.free / 1024**3:.1f} GB free")
 
+    # SMART health of every physical disk: the early warning before a disk dies
+    smart = ats_status.smart_health()
+    if smart is None:
+        check_line("Disk Health (SMART)", "warn", "smartmontools not installed — sudo apt install smartmontools")
+    for disk in smart or []:
+        label = f"SMART {disk['device']}"[:35]
+        about = f"{disk['model']} · {disk['temperature']} °C" if disk.get('temperature') is not None else disk['model']
+        if not disk['available']:
+            check_line(label, "pass", f"{about} ({disk.get('reason')})")
+            continue
+        bad = [p for p in disk['problems'] if p['level'] == 'bad']
+        checks.append((label, not bad))
+        check_line(label, "fail" if bad else ("warn" if disk['problems'] else "pass"),
+                   f"{about} · " + ("; ".join(p['text'] for p in disk['problems']) if disk['problems'] else "healthy"))
+
     # Cloudflare config
     cf_ok = os.path.exists(CLOUDFLARE_CONFIG)
     checks.append(("Cloudflare Config", cf_ok))
