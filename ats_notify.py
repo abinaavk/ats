@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 MASK = '********'
 DEFAULT = {'ntfy': {'url': '', 'token': ''}, 'telegram': {'token': '', 'chat_id': ''}, 'webhook': {'url': ''},
            'enabled': {'ntfy': False, 'telegram': False, 'webhook': False},
-           'thresholds': {'failures': 3, 'disk': 90, 'memory': 95},
+           'thresholds': {'failures': 3, 'disk': 90, 'memory': 95, 'cpu_temp': 85},
            'watch': {'kinds': ['deployment', 'service', 'health', 'backup'], 'failed_units': True, 'mounts': True, 'smart': True, 'ignore_units': []}}
 KINDS = ('deployment', 'service', 'health', 'backup', 'disk')    # what a server's collector can raise; disk is covered by the threshold
 SECRET_FIELDS = {'ntfy': ('token',), 'telegram': ('token',), 'webhook': ('url',)}
@@ -81,10 +81,10 @@ def validate(config):
             raise ValueError(f'enabled.{channel} must be true or false')
         result['enabled'][channel] = value
     limits = section('thresholds')
-    for key, low, high in (('failures', 1, 20), ('disk', 50, 99), ('memory', 50, 99)):
+    for key, low, high in (('failures', 1, 20), ('disk', 50, 99), ('memory', 50, 99), ('cpu_temp', 50, 105)):
         value = limits.get(key, DEFAULT['thresholds'][key])
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
-            raise ValueError(f'The {key} threshold must be between {low} and {high}')
+            raise ValueError(f"The {'CPU temperature' if key == 'cpu_temp' else key} threshold must be between {low} and {high}")
         result['thresholds'][key] = value
     watch = section('watch')
 

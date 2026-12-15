@@ -227,6 +227,7 @@ def version_line(report, label, server, store=None):
     import ats_notify
     failed_unit_line(report, label, (remote_info.get('host') or {}).get('failed_units') or [], ats_notify.load(store)['watch']['ignore_units'] if store else ())
     mount_line(report, label, [m for m in ((remote_info.get('metrics') or {}).get('mounts') or []) if isinstance(m, dict) and 'path' in m])
+    cpu_temp_line(report, label, (remote_info.get('metrics') or {}).get('cpu_temp'), ats_notify.load(store)['thresholds']['cpu_temp'] if store else 85)
     if 'smart' in (remote_info.get('metrics') or {}):          # an older ATS does not report it at all
         smart_line(report, label, (remote_info.get('metrics') or {}).get('smart'))
     mine = ats_status.repo_info(Path(__file__).resolve().parent).get('commit')
@@ -258,6 +259,21 @@ def mount_line(report, label, mounts):
                    'check the disk is attached, then run: sudo mount -a (see journalctl -b for why it failed)')
     elif mounts:
         report.add(OK, f'{label}: disks', 'all mounted: ' + ', '.join(m['path'] for m in mounts))
+
+
+def cpu_temp_line(report, label, reading, limit=85):
+    """The CPU temperature against the alert threshold (and the chip's own critical limit)."""
+    if not isinstance(reading, dict) or not isinstance(reading.get('celsius'), (int, float)):
+        return
+    value = reading['celsius']
+    cores = reading.get('cores') or []
+    detail = f"{value:.0f} °C ({reading.get('sensor')}" + (f", cores {', '.join(f'{c:.0f}' for c in cores[:8])} °C" if cores else '') + \
+             (f", critical at {reading['critical']:.0f} °C" if isinstance(reading.get('critical'), (int, float)) else '') + ')'
+    if value >= limit:
+        report.add(FAIL if isinstance(reading.get('critical'), (int, float)) and value >= reading['critical'] - 5 else WARN,
+                   f'{label}: CPU temperature', detail, 'check the CPU fan, clean the dust and keep the vents clear')
+    else:
+        report.add(OK, f'{label}: CPU temperature', detail)
 
 
 def smart_line(report, label, disks):
@@ -397,6 +413,7 @@ def run(store, *, port=None, cloudflare_config=None, **plan_options):
     failed_unit_line(report, 'This server', ats_status.failed_units(), ats_notify.load(store)['watch']['ignore_units'])
     mount_line(report, 'This server', ats_status.expected_mounts())
     smart_line(report, 'This server', ats_status.smart_health())
+    cpu_temp_line(report, 'This server', ats_status.cpu_temperature(), ats_notify.load(store)['thresholds']['cpu_temp'])
     if node['role'] == 'local':
         check_local(report, store, node)
     else:
