@@ -1,9 +1,10 @@
 """Light host status for fleet views: code versions and CPU, memory, disks (and whether every disk /etc/fstab expects is
-mounted), load, uptime.
+mounted), SMART disk health, load, uptime.
 
 Standard library only, read from /proc and git, cheap enough to ask every few seconds without starting
 the Monitor adapter. Nothing here is secret: no keys, paths of credentials, environment or service data.
 """
+import json
 import os
 from pathlib import Path
 import platform
@@ -146,6 +147,114 @@ def expected_mounts(fstab='/etc/fstab', mounts='/proc/self/mounts', limit=30):
     return result[:limit]
 
 
+# ── Disk health (SMART) ────────────────────────────────────────────────────────────────────────────────────────────────
+SMART_TTL = 600                     # a disk's SMART data changes slowly: read it at most every ten minutes
+# The ATA attributes that predict a dying disk: any of them above zero means sectors are already going bad.
+WEAR = {5: 'reallocated', 187: 'reported_uncorrect', 197: 'pending', 198: 'uncorrectable'}
+WEAR_TEXT = {'reallocated': 'reallocated sectors', 'pending': 'sectors waiting to be reallocated (unreadable)',
+             'uncorrectable': 'sectors that could not be read', 'reported_uncorrect': 'read errors it could not correct',
+             'media_errors': 'media errors'}
+HOT = {True: 55, False: 70}         # °C: spinning disks, then SSDs
+_SBIN = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+_smart_cache = None
+
+
+def smart_available():
+    """smartctl is installed (smartmontools); reading disks also needs root, which the ATS daemon and Monitor have."""
+    return shutil.which('smartctl', path=_SBIN) is not None
+
+
+def _smartctl(args, runner=subprocess.run, timeout=30):
+    try:
+        result = runner(['smartctl', '--json=c', *args], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                        env={'PATH': _SBIN, 'LC_ALL': 'C'})
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    try:
+        data = json.loads(result.stdout or '')
+    except ValueError:
+        data = None
+    return result.returncode, data if isinstance(data, dict) else None
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value):
+    return value if isinstance(value, list) else []
+
+
+def smart_disk(name, kind, runner=subprocess.run):
+    """One disk's health: identity, temperature, hours, the counters that predict failure, and `problems`, each
+    {key, level (bad|warn), value, text}. `available` is False when the disk is asleep (never woken for this) or has no
+    SMART (most USB sticks)."""
+    code, data = _smartctl(['-n', 'standby', '-i', '-H', '-A', '-l', 'selftest', '-d', kind, name], runner)
+    if data is None:
+        return None
+    rotation = _number(data.get('rotation_rate'))
+    info = {'device': name, 'model': str(data.get('model_name') or data.get('model_family') or '')[:60],
+            'serial': str(data.get('serial_number') or '')[:40], 'rotational': bool(rotation and rotation > 0),
+            'passed': _dict(data.get('smart_status')).get('passed'), 'temperature': _number(_dict(data.get('temperature')).get('current')),
+            'power_on_hours': _number(_dict(data.get('power_on_time')).get('hours')), 'counters': {}, 'problems': [], 'available': True}
+    if not isinstance(info['passed'], bool):
+        messages = ' '.join(str(m.get('string', '')) for m in _list(_dict(data.get('smartctl')).get('messages')) if isinstance(m, dict))
+        info.update(passed=None, available=False, reason='asleep' if 'STANDBY' in messages.upper() else 'no SMART data')
+        return info
+    problems = info['problems']
+    if info['passed'] is False:
+        problems.append({'key': 'failing', 'level': 'bad', 'value': None, 'text': 'SMART says the disk is FAILING'})
+    for row in _list(_dict(data.get('ata_smart_attributes')).get('table')):
+        key = WEAR.get(row.get('id')) if isinstance(row, dict) else None
+        raw = _number(_dict(row.get('raw')).get('value')) if key else None
+        if key and raw is not None:
+            info['counters'][key] = int(raw) & 0xFFFFFFFF       # some firmware packs extra data into the high bytes
+    nvme = _dict(data.get('nvme_smart_health_information_log'))
+    if nvme:
+        info['counters']['media_errors'] = int(_number(nvme.get('media_errors')) or 0)
+        info['wear_percent'] = _number(nvme.get('percentage_used'))
+        if nvme.get('critical_warning'):
+            problems.append({'key': 'critical', 'level': 'bad', 'value': None, 'text': 'the disk reports a critical warning'})
+        if (info['wear_percent'] or 0) >= 90:
+            problems.append({'key': 'worn', 'level': 'warn', 'value': info['wear_percent'], 'text': f"{info['wear_percent']}% of its rated life is used"})
+    for key, value in info['counters'].items():
+        if value > 0:
+            problems.append({'key': key, 'level': 'bad', 'value': value, 'text': f'{value} {WEAR_TEXT[key]}'})
+    tests = _list(_dict(_dict(data.get('ata_smart_self_test_log')).get('standard')).get('table'))
+    if tests and _dict(_dict(tests[0]).get('status')).get('passed') is False:
+        problems.append({'key': 'selftest', 'level': 'bad', 'value': None,
+                         'text': 'its last self-test failed: ' + str(_dict(tests[0].get('status')).get('string') or '')[:60]})
+    if info['temperature'] is not None and info['temperature'] >= HOT[info['rotational']]:
+        problems.append({'key': 'hot', 'level': 'warn', 'value': info['temperature'], 'text': f"is running hot ({info['temperature']} °C)"})
+    return info
+
+
+def smart_health(runner=subprocess.run, ttl=SMART_TTL):
+    """SMART health of every disk on this host, or None when smartmontools is not installed. Cached for ten minutes,
+    so a page refresh never runs smartctl, and a disk that has spun down is left asleep."""
+    global _smart_cache
+    if _smart_cache and time.monotonic() - _smart_cache[0] < ttl:
+        return _smart_cache[1]
+    if runner is subprocess.run and not smart_available():
+        return None
+    _, scan = _smartctl(['--scan-open'], runner)
+    disks = []
+    for device in _list(_dict(scan).get('devices')):
+        name, kind = (device.get('name'), device.get('type') or 'auto') if isinstance(device, dict) else (None, None)
+        if not isinstance(name, str) or not re.fullmatch(r'/dev/[A-Za-z0-9/_-]{1,40}', name) or not isinstance(kind, str) \
+                or not re.fullmatch(r'[A-Za-z0-9_,+-]{1,30}', kind):
+            continue
+        disk = smart_disk(name, kind, runner)
+        if disk:
+            disks.append(disk)
+    _smart_cache = (time.monotonic(), disks[:16])
+    return _smart_cache[1]
+
+
 def temperature():
     try:
         return round(int(Path('/sys/class/thermal/thermal_zone0/temp').read_text()) / 1000.0, 1)
@@ -207,4 +316,5 @@ def collect(adapter=None, storage=(), ops_db=None):
             'alerts': ops_alerts(ops_db),
             'ats': repo_info(checkout), 'companion': repo_info(companion) if companion else {'available': False},
             'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'temperature_c': temperature(),
-                        'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted']))), 'mounts': mounts}}
+                        'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted']))), 'mounts': mounts,
+                        'smart': smart_health()}}
