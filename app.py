@@ -6075,6 +6075,16 @@ async def run_diagnostics():
         check_line(label, "pass" if pct < 75 else ("warn" if pct < 90 else "fail"),
                    f"mounted · {pct}% used · {usage.free / 1024**3:.1f} GB free")
 
+    # CPU temperature, from the CPU's own sensor
+    cpu = ats_status.cpu_temperature()
+    if cpu:
+        limit = cpu['high'] or 85
+        checks.append(("CPU Temperature", cpu['celsius'] < limit))
+        check_line("CPU Temperature", "pass" if cpu['celsius'] < limit - 10 else ("warn" if cpu['celsius'] < limit else "fail"),
+                   f"{cpu['celsius']:.0f} °C ({cpu['sensor']}; high {limit:.0f} °C" + (f", critical {cpu['critical']:.0f} °C)" if cpu['critical'] else ")"))
+    else:
+        check_line("CPU Temperature", "warn", "no CPU temperature sensor found")
+
     # SMART health of every physical disk: the early warning before a disk dies
     smart = ats_status.smart_health()
     if smart is None:

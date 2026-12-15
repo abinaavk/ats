@@ -37,7 +37,8 @@ def compact(data, now):
     memory = metrics.get('memory') or {}
     units = ((data or {}).get('host') or {}).get('failed_units') or []
     return {'at': now, 'failed': units[:20], 'alerts': [{'name': a.get('name'), 'kind': a.get('kind'), 'message': a.get('message')} for a in ((data or {}).get('alerts') or [])[:10]],
-            'cpu': metrics.get('cpu_percent'), 'memory': memory.get('used_percent'),
+            'cpu': metrics.get('cpu_percent'), 'cpu_temp': (metrics.get('cpu_temp') or {}).get('celsius') if isinstance(metrics.get('cpu_temp'), dict) else None,
+            'memory': memory.get('used_percent'),
             'disk': max((d['used_percent'] for d in disks), default=None),
             'missing': [m['path'] for m in metrics.get('mounts') or [] if not m.get('mounted')][:10],
             'disk_health': [f"{d.get('device')}: {p.get('text')}" for d in metrics.get('smart') or [] if isinstance(d, dict)
@@ -60,6 +61,22 @@ def resources(entry, name, data, thresholds):
             flags[key] = False
             found.append(('recovered', f'{name}: {label} is back down to {value:.0f}%'))
     return found
+
+
+def cpu_heat(entry, name, data, thresholds):
+    """The CPU crossing its temperature threshold, announced once, and once when it is 5 °C back under it."""
+    reading = ((data or {}).get('metrics') or {}).get('cpu_temp')
+    value = reading.get('celsius') if isinstance(reading, dict) else None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return []
+    flags, limit = entry.setdefault('flags', {}), thresholds.get('cpu_temp', 85)
+    if value >= limit and not flags.get('cpu_temp'):
+        flags['cpu_temp'] = True
+        return [('warn', f'{name}: CPU is at {value:.0f} °C (alert threshold {limit} °C): check its fan, dust and airflow')]
+    if value < limit - 5 and flags.get('cpu_temp'):
+        flags['cpu_temp'] = False
+        return [('recovered', f'{name}: CPU is back down to {value:.0f} °C')]
+    return []
 
 
 def mounts(entry, name, data, watch):
@@ -190,7 +207,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         reply) costs that server its details for one cycle; it must never stop the whole cycle from being saved."""
         try:
             entry['metrics'] = compact(data, now)
-            return resources(entry, name, data, thresholds) + mounts(entry, name, data, watch) + health(entry, name, data, watch) + watches(entry, name, data, watch)
+            return resources(entry, name, data, thresholds) + cpu_heat(entry, name, data, thresholds) + mounts(entry, name, data, watch) + health(entry, name, data, watch) + watches(entry, name, data, watch)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             log.warning('Fleet status from %s could not be read: %s', name, type(exc).__name__)
             return []

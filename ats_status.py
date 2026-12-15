@@ -1,5 +1,5 @@
 """Light host status for fleet views: code versions and CPU, memory, disks (and whether every disk /etc/fstab expects is
-mounted), SMART disk health, load, uptime.
+mounted), SMART disk health, CPU temperature, load, uptime.
 
 Standard library only, read from /proc and git, cheap enough to ask every few seconds without starting
 the Monitor adapter. Nothing here is secret: no keys, paths of credentials, environment or service data.
@@ -255,11 +255,60 @@ def smart_health(runner=subprocess.run, ttl=SMART_TTL):
     return _smart_cache[1]
 
 
-def temperature():
+# CPU temperature sensors (hwmon driver names): Intel, AMD, and the CPU zones of ARM boards such as a Raspberry Pi.
+CPU_HWMON = ('coretemp', 'k10temp', 'zenpower', 'cpu_thermal', 'cpu-thermal', 'soc_thermal')
+CPU_ZONES = ('x86_pkg_temp', 'cpu-thermal', 'cpu_thermal', 'soc_thermal', 'cpu0-thermal')
+
+
+def _celsius(path):
+    """A sysfs reading in millidegrees, or None (missing, unreadable, or not a believable temperature)."""
     try:
-        return round(int(Path('/sys/class/thermal/thermal_zone0/temp').read_text()) / 1000.0, 1)
+        value = int(Path(path).read_text().strip()) / 1000.0
     except (OSError, ValueError):
         return None
+    return value if -40 <= value <= 150 else None
+
+
+def _text(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ''
+
+
+def cpu_temperature(root='/sys/class'):
+    """The CPU's own temperature: the whole package on Intel (coretemp "Package id 0"), Tctl/Tdie on AMD, the CPU zone on
+    ARM boards; plus each core and the limits the chip itself reports (high, critical) when it has them. A motherboard
+    (ACPI) sensor is not the CPU and is never reported as one. None when there is no CPU sensor (most virtual machines)."""
+    base = Path(root)
+    for hw in sorted(base.glob('hwmon/hwmon*')):
+        name = _text(hw / 'name')
+        if name not in CPU_HWMON:
+            continue
+        readings = []
+        for source in sorted(hw.glob('temp*_input')):
+            prefix = source.name[:-len('_input')]
+            value = _celsius(source)
+            if value is not None:
+                readings.append({'label': _text(hw / f'{prefix}_label') or prefix, 'celsius': value,
+                                 'high': _celsius(hw / f'{prefix}_max'), 'critical': _celsius(hw / f'{prefix}_crit')})
+        if not readings:
+            continue
+        main = next((r for r in readings if r['label'].startswith(('Package', 'Tctl', 'Tdie'))), None) or max(readings, key=lambda r: r['celsius'])
+        return {'celsius': round(main['celsius'], 1), 'high': main['high'], 'critical': main['critical'], 'sensor': name,
+                'cores': [round(r['celsius'], 1) for r in readings if r['label'].startswith('Core')][:64]}
+    for zone in sorted(base.glob('thermal/thermal_zone*')):
+        if _text(zone / 'type') in CPU_ZONES:
+            value = _celsius(zone / 'temp')
+            if value is not None:
+                return {'celsius': round(value, 1), 'high': None, 'critical': None, 'sensor': _text(zone / 'type'), 'cores': []}
+    return None
+
+
+def temperature():
+    """The CPU temperature in °C, or None (kept for callers of the older single figure)."""
+    reading = cpu_temperature()
+    return reading['celsius'] if reading else None
 
 
 def uptime():
@@ -311,10 +360,11 @@ def collect(adapter=None, storage=(), ops_db=None):
     except OSError:
         load = None
     mounts = expected_mounts()
+    cpu = cpu_temperature()
     return {'collected_at': int(time.time()), 'host': {'name': socket.gethostname(), 'kernel': platform.release(), 'python': sys.version.split()[0],
                                                        'cpus': os.cpu_count(), 'uptime': uptime(), 'failed_units': failed_units()},
             'alerts': ops_alerts(ops_db),
             'ats': repo_info(checkout), 'companion': repo_info(companion) if companion else {'available': False},
-            'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'temperature_c': temperature(),
+            'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'temperature_c': cpu['celsius'] if cpu else None, 'cpu_temp': cpu,
                         'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted']))), 'mounts': mounts,
                         'smart': smart_health()}}
