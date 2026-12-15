@@ -172,10 +172,10 @@ class NotifyTests(Base):
 
     def test_watch_settings_are_validated_and_survive_a_round_trip(self):
         shown = ats_notify.save(self.store, {'watch': {'kinds': ['service', 'deployment'], 'ignore_units': 'a.service, b.timer', 'failed_units': False}})
-        self.assertEqual(shown['watch'], {'kinds': ['deployment', 'service'], 'failed_units': False, 'ignore_units': ['a.service', 'b.timer']})
+        self.assertEqual(shown['watch'], {'kinds': ['deployment', 'service'], 'failed_units': False, 'mounts': True, 'ignore_units': ['a.service', 'b.timer']})
         self.assertEqual(ats_notify.save(self.store, shown)['watch'], shown['watch'])
         for bad in ({'kinds': ['nope']}, {'kinds': 'service'}, {'kinds': ['service', 'service']}, {'ignore_units': ['rm -rf /']}, {'ignore_units': ['x.service'] * 51},
-                    {'failed_units': 'yes'}, {'ignore_units': 5}):
+                    {'failed_units': 'yes'}, {'mounts': 1}, {'ignore_units': 5}):
             with self.assertRaises(ValueError, msg=bad):
                 ats_notify.validate({'watch': bad})
 

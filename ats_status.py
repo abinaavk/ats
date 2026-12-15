@@ -1,4 +1,5 @@
-"""Light host status for fleet views: code versions and CPU, memory, disk, load, uptime.
+"""Light host status for fleet views: code versions and CPU, memory, disks (and whether every disk /etc/fstab expects is
+mounted), load, uptime.
 
 Standard library only, read from /proc and git, cheap enough to ask every few seconds without starting
 the Monitor adapter. Nothing here is secret: no keys, paths of credentials, environment or service data.
@@ -6,6 +7,7 @@ the Monitor adapter. Nothing here is secret: no keys, paths of credentials, envi
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -107,6 +109,43 @@ def disks(extra=()):
     return result
 
 
+# Filesystems in /etc/fstab that are not disks someone plugged in: never reported as missing.
+NOT_DISKS = {'swap', 'none', 'ignore', 'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'cgroup', 'cgroup2', 'efivarfs', 'securityfs',
+             'debugfs', 'tracefs', 'pstore', 'bpf', 'configfs', 'fusectl', 'hugetlbfs', 'mqueue', 'ramfs', 'squashfs', 'overlay', 'autofs'}
+_SOURCE = re.compile(r'(UUID|LABEL|PARTUUID|PARTLABEL)=[A-Za-z0-9._ -]{1,64}|/dev/[A-Za-z0-9/._-]{1,80}')
+
+
+def _unescape(field):
+    """fstab and /proc/mounts write a space in a path as \\040 (and tab, newline, backslash the same way)."""
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), field)
+
+
+def expected_mounts(fstab='/etc/fstab', mounts='/proc/self/mounts', limit=30):
+    """Every disk /etc/fstab mounts at boot, and whether it is mounted now: a disk that was unplugged, died or failed to
+    mount shows as mounted=False. Swap, kernel filesystems, bind mounts and noauto entries are not expected to be there.
+    The source is shown only as a UUID, LABEL or /dev name (never a network share, which can carry a user name)."""
+    try:
+        table = Path(fstab).read_text(errors='replace')
+        live = {os.path.normpath(_unescape(f[1])) for f in (line.split() for line in Path(mounts).read_text(errors='replace').splitlines()) if len(f) > 1}
+    except OSError:
+        return []                                       # cannot tell, so claim nothing
+    result, seen = [], set()
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or fields[0].startswith('#'):
+            continue
+        target, fstype = os.path.normpath(_unescape(fields[1])), fields[2]
+        options = fields[3].split(',') if len(fields) > 3 else []
+        if (fstype in NOT_DISKS or {'noauto', 'bind', 'rbind'} & set(options) or not target.startswith('/') or target == '/'
+                or target in seen):
+            continue
+        seen.add(target)
+        source = _unescape(fields[0])
+        result.append({'path': target[:200], 'source': source if _SOURCE.fullmatch(source) else '', 'fstype': fstype[:20],
+                       'mounted': target in live})
+    return result[:limit]
+
+
 def temperature():
     try:
         return round(int(Path('/sys/class/thermal/thermal_zone0/temp').read_text()) / 1000.0, 1)
@@ -162,8 +201,10 @@ def collect(adapter=None, storage=(), ops_db=None):
         load = [round(x, 2) for x in os.getloadavg()]
     except OSError:
         load = None
+    mounts = expected_mounts()
     return {'collected_at': int(time.time()), 'host': {'name': socket.gethostname(), 'kernel': platform.release(), 'python': sys.version.split()[0],
                                                        'cpus': os.cpu_count(), 'uptime': uptime(), 'failed_units': failed_units()},
             'alerts': ops_alerts(ops_db),
             'ats': repo_info(checkout), 'companion': repo_info(companion) if companion else {'available': False},
-            'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'disks': disks(storage), 'temperature_c': temperature()}}
+            'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'temperature_c': temperature(),
+                        'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted']))), 'mounts': mounts}}

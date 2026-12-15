@@ -6061,6 +6061,20 @@ async def run_diagnostics():
     checks.append(("Default Storage", storage_ok))
     check_line("Default Storage", "pass" if storage_ok else "fail", DEFAULT_STORAGE)
 
+    # Every disk /etc/fstab expects: present (mounted) and how full
+    import ats_status
+    for mount in ats_status.expected_mounts():
+        label = f"Disk {mount['path']}"[:35]
+        if not mount['mounted']:
+            checks.append((label, False))
+            check_line(label, "fail", f"NOT MOUNTED ({mount['source'] or mount['fstype']}) — attach it, then: sudo mount -a")
+            continue
+        usage = shutil.disk_usage(mount['path'])
+        pct = round(100.0 * usage.used / max(usage.used + usage.free, 1), 1)
+        checks.append((label, pct < 90))
+        check_line(label, "pass" if pct < 75 else ("warn" if pct < 90 else "fail"),
+                   f"mounted · {pct}% used · {usage.free / 1024**3:.1f} GB free")
+
     # Cloudflare config
     cf_ok = os.path.exists(CLOUDFLARE_CONFIG)
     checks.append(("Cloudflare Config", cf_ok))
