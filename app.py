@@ -2903,6 +2903,14 @@ def _systemctl(action: str, name: str) -> None:
     """Run `systemctl <action> <name>`; raise ServiceOpError on failure."""
     if action in ("start", "restart"):
         _own_service_logs(name)
+        # A deliberate start (deploy, webhook update, rollback, the Restart button) must not be refused because earlier
+        # deliberate restarts used up systemd's start limit: merging four pull requests in a minute restarted the Monitor
+        # four times and left it "start-limit-hit" and down, its rollback refused too. reset-failed clears that counter;
+        # systemd still stops a unit that crash-loops on its own (Restart=on-failure), since that never passes through here.
+        try:
+            subprocess.run(["systemctl", "reset-failed", name], capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
     try:
         result = subprocess.run(["systemctl", action, name], capture_output=True, text=True,
                                 timeout=SYSTEMCTL_TIMEOUT)
