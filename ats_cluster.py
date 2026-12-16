@@ -65,6 +65,21 @@ def github_repository(url):
     return match.group(1)
 
 
+def canonical_repository(value):
+    """owner/repository exactly as GitHub names it in a delivery (repository.full_name), lower-cased for the registry.
+
+    People paste what they have: "owner/repo.git", "owner/repo/", or the whole clone URL. GitHub never sends the ".git", so a
+    mapping saved with it could never match a delivery (every push answered 400).
+    """
+    text = (value or '').strip() if isinstance(value, str) else ''
+    if GITHUB_URL.fullmatch(text):
+        text = github_repository(text)
+    text = re.sub(r'(?:\.git)?/*$', '', text, flags=re.I)
+    if not REPO.fullmatch(text):
+        raise ValueError('Explicit owner/repository required')
+    return text.lower()
+
+
 def domain(value):
     if not isinstance(value, str) or value != value.strip():
         raise ValueError('HTTPS API origin required')
@@ -118,6 +133,10 @@ class Store:
             for column in ('revision', 'revocation_pending'):
                 if column not in columns:
                     db.execute('ALTER TABLE servers ADD COLUMN '+column+' INTEGER NOT NULL DEFAULT 0')
+            # Mappings saved as "owner/repo.git" never matched a delivery (GitHub sends "owner/repo"): store them as GitHub names
+            # them. OR IGNORE keeps a row as it is when the corrected name is already mapped, rather than failing start-up.
+            db.execute("UPDATE OR IGNORE routes SET repository=substr(repository,1,length(repository)-4) "
+                       "WHERE lower(repository) LIKE '%_/_%.git'")
 
     @contextlib.contextmanager
     def db(self):
@@ -324,8 +343,7 @@ class Store:
             db.execute('UPDATE servers SET name=?,domain=?,revision=revision+1 WHERE id=?', (label, origin, sid))
 
     def mapping(self, repository, sid, service, branch, secret, replace=False):
-        if not isinstance(repository, str) or not REPO.fullmatch(repository):
-            raise ValueError('Explicit owner/repository required')
+        repository = canonical_repository(repository)
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', service or ''):
             raise ValueError('Invalid service')
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}', branch or '') or '..' in branch:
@@ -467,10 +485,9 @@ class Store:
             return db.execute('UPDATE routes SET secret=? WHERE server_id=? AND service=?', (secret, server_id, service)).rowcount
 
     def unmap(self, repository):
-        if not isinstance(repository, str) or not REPO.fullmatch(repository):
-            raise ValueError('Explicit owner/repository required')
+        repository = canonical_repository(repository)
         with self.db() as db:
-            if db.execute('DELETE FROM routes WHERE repository=?', (repository.lower(),)).rowcount != 1:
+            if db.execute('DELETE FROM routes WHERE repository IN (?,?)', (repository, repository + '.git')).rowcount != 1:
                 raise ValueError('No such mapping')
 
 

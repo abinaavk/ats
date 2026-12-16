@@ -157,8 +157,7 @@ def _main():
     elif args.action == 'unmap':
         if not args.repository:
             parser.error('--repository is required')
-        with store.db() as db:
-            db.execute('DELETE FROM routes WHERE repository=?', (args.repository.lower(),))
+        store.unmap(args.repository)
         print('Mapping removed; future deliveries are rejected')
     else:
         store.connection(args.server_id, args.action)
@@ -298,6 +297,8 @@ def map_repository(store, args):
             with open(args.secret_file) as f:
                 secret = f.read().strip()
     target = store.server(server_id)
+    from ats_cluster import canonical_repository
+    repository = canonical_repository(repository)          # GitHub's own name for it: never "owner/repo.git"
     store.mapping(repository, server_id, service, branch, secret, replace=args.replace_mapping)
     print(f"Explicit webhook mapping saved: {repository} -> {service} on {target['name']} (branch {branch})")
     print('In GitHub: Settings -> Webhooks -> Add webhook')

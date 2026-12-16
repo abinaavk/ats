@@ -36,6 +36,15 @@ def decode_payload(headers, body):
     return json.loads(body)
 
 
+def _sender_repository(body, headers):
+    """The repository a (possibly unauthenticated) delivery claims to come from, made safe for one log line."""
+    try:
+        name = decode_payload(headers, body)['repository']['full_name']
+    except Exception:
+        return 'an unreadable payload'
+    return name if isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}', name) else 'an invalid repository name'
+
+
 def clean_path(target):
     """The request path without a query string, fragment or trailing slash ('/webhook/' is how many people type it into GitHub)."""
     return urllib.parse.urlsplit(target).path.rstrip('/') or '/'
@@ -52,7 +61,9 @@ def route(store, target, headers, body):
     if not isinstance(repository, str):
         raise ValueError('Full repository identity required')
     with store.db() as db:
-        row = db.execute('SELECT * FROM routes WHERE repository=? COLLATE NOCASE', (repository,)).fetchone()
+        # A legacy "owner/repo.git" row (renamed at start-up when possible) still matches.
+        row = db.execute('SELECT * FROM routes WHERE repository IN (?,?) COLLATE NOCASE ORDER BY length(repository)',
+                         (repository, repository + '.git')).fetchone()
     if not row:
         raise ValueError('No explicit mapping')
     row = dict(row)
@@ -115,13 +126,20 @@ async def receive(a, target, headers, body):
     try:
         mapping, payload, delivery = route(store, target, headers, body)
     except PermissionError:
+        a.logger.warning("Webhook delivery rejected (401) for %s: its signature does not match the mapping's secret "
+                         "(the GitHub webhook secret and the central mapping secret differ)", _sender_repository(body, headers))
         return 401, 'Unauthorized'
     except Ignored as ignored:
         a.logger.info('Webhook delivery ignored: %s', ignored.reason)
         return 200, 'Ignored: ' + ignored.reason
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        # The reply stays generic (the sender is not authenticated yet), but the operator must be able to see WHY GitHub got a
+        # 400: an unmapped repository, a payload URL whose path does not match the mapping, a malformed payload.
+        a.logger.warning('Webhook delivery rejected (400) for %s at %s: %s', _sender_repository(body, headers),
+                         clean_path(target)[:80], str(exc)[:160] or type(exc).__name__)
         return 400, 'Invalid or unmapped delivery'
     except ConnectionError:
+        a.logger.warning('Webhook delivery for %s refused (503): the mapped server is disconnected', _sender_repository(body, headers))
         return 503, 'Mapped server disconnected'
     if delivery is None:
         return 200, 'OK'
