@@ -23,7 +23,8 @@ class UpdateError(ValueError):
 
 def git(directory, *args, timeout=60, check=True):
     try:
-        result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(directory), *args], capture_output=True, text=True,
+        # safe.directory: root updating a checkout its operator owns (see ats_status._git); without it git refuses the repository.
+        result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'safe.directory=' + str(directory), '-C', str(directory), *args], capture_output=True, text=True,
                                 timeout=timeout, stdin=subprocess.DEVNULL, env=dict(ENV, HOME=os.environ.get('HOME', '/root')))
     except subprocess.TimeoutExpired:
         raise UpdateError(f'git {args[0]} timed out') from None
@@ -37,7 +38,7 @@ def git(directory, *args, timeout=60, check=True):
 
 def git_ok(directory, *args):
     """True when the git command exits 0 (used for yes/no questions such as merge-base --is-ancestor)."""
-    return subprocess.run(['git', '-C', str(directory), *args], capture_output=True, env=dict(ENV, HOME=os.environ.get('HOME', '/root')),
+    return subprocess.run(['git', '-c', 'safe.directory=' + str(directory), '-C', str(directory), *args], capture_output=True, env=dict(ENV, HOME=os.environ.get('HOME', '/root')),
                           stdin=subprocess.DEVNULL, timeout=30).returncode == 0
 
 

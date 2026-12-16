@@ -21,7 +21,9 @@ _cpu_last = None
 
 def _git(directory, *args, timeout=5):
     try:
-        result = subprocess.run(['git', '-C', str(directory), *args], capture_output=True, text=True, timeout=timeout,
+        # safe.directory: the daemon runs as root over a checkout its operator owns; git >= 2.35.2 refuses that ("dubious
+        # ownership") and every version then read as unknown. This is ATS's own code, which root runs anyway.
+        result = subprocess.run(['git', '-c', 'safe.directory=' + str(directory), '-C', str(directory), *args], capture_output=True, text=True, timeout=timeout,
                                 stdin=subprocess.DEVNULL, env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'GIT_TERMINAL_PROMPT': '0',
                                                               'HOME': os.environ.get('HOME', '/root'), 'LC_ALL': 'C'})
     except (OSError, subprocess.TimeoutExpired):
