@@ -280,7 +280,7 @@ def smart_line(report, label, disks):
     """SMART health of each disk. None: smartmontools is missing, so a dying disk gives no warning before it is gone."""
     if disks is None:
         report.add(WARN, f'{label}: disk health', 'smartmontools is not installed, so a failing disk gives no warning',
-                   'run: sudo apt install smartmontools')
+                   f'run: sudo bash {Path(__file__).resolve().parent / "tools" / "smart-setup.sh"}  (installs it and schedules self-tests)')
         return
     for disk in disks:
         if not isinstance(disk, dict):
