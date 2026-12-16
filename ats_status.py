@@ -235,14 +235,39 @@ def smart_disk(name, kind, runner=subprocess.run):
     return info
 
 
-def smart_health(runner=subprocess.run, ttl=SMART_TTL):
-    """SMART health of every disk on this host, or None when smartmontools is not installed. Cached for ten minutes,
-    so a page refresh never runs smartctl, and a disk that has spun down is left asleep."""
+# Block devices that never have SMART data: loop, RAM and swap devices, optical and floppy drives, device-mapper and RAID
+# layers, network block devices, SD / eMMC cards and flash chips, and virtual (virtio / Xen) disks.
+_NO_SMART_DEVICE = re.compile(r'(loop|ram|zram|sr|fd|dm-|md|nbd|mmcblk|mtdblock|vd|xvd)')
+
+
+def smart_disks(sys_block='/sys/block'):
+    """Disks on this host that SMART can watch: internal SATA, SAS and NVMe disks. A USB stick, an SD card or a virtual
+    disk is not one, so a Raspberry Pi running from a pendrive or an SD card has none."""
+    try:
+        entries = sorted(os.listdir(sys_block))
+    except OSError:
+        return []
+    found = []
+    for entry in entries:
+        if _NO_SMART_DEVICE.match(entry):
+            continue
+        path = os.path.realpath(os.path.join(sys_block, entry))
+        if '/usb' in path or '/virtual/' in path:          # USB-attached storage, or a kernel-made device
+            continue
+        found.append(entry)
+    return found
+
+
+def smart_health(runner=subprocess.run, ttl=SMART_TTL, sys_block='/sys/block'):
+    """SMART health of every disk on this host. None when smartmontools is not installed although a disk here could be
+    watched; [] when there is nothing to watch (only USB sticks, SD cards or virtual disks), so such a server is not told
+    to install a tool that would find nothing. Cached for ten minutes, so a page refresh never runs smartctl, and a disk
+    that has spun down is left asleep."""
     global _smart_cache
     if _smart_cache and time.monotonic() - _smart_cache[0] < ttl:
         return _smart_cache[1]
     if runner is subprocess.run and not smart_available():
-        return None
+        return None if smart_disks(sys_block) else []
     _, scan = _smartctl(['--scan-open'], runner)
     disks = []
     for device in _list(_dict(scan).get('devices')):

@@ -3,6 +3,7 @@
 #
 #   sudo bash tools/smart-setup.sh            # install, configure smartd, start a first short self-test
 #   sudo bash tools/smart-setup.sh --check    # only show each disk's health; changes nothing
+# On a server with only USB sticks, SD cards or virtual disks (a Raspberry Pi on a pendrive) it stops: nothing to watch.
 #
 # 1. Installs smartmontools (on Debian/Ubuntu without the mail server it would pull in: ATS sends the alerts).
 # 2. Configures smartd to watch every disk without waking a sleeping one. It runs a short self-test every night at 04:00 and
@@ -23,6 +24,24 @@ esac
 say()  { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 ok()   { printf '   \033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '   \033[33m!\033[0m %s\n' "$*"; }
+
+# Disks SMART can watch (the same rule as ATS's ats_status.smart_disks): not USB sticks, SD/eMMC cards, virtual disks,
+# loop, RAM, optical, device-mapper or RAID devices. A Raspberry Pi running from a pendrive or an SD card has none.
+watchable=()
+for dev in /sys/block/*; do
+    name=${dev##*/}
+    [[ $name =~ ^(loop|ram|zram|sr|fd|dm-|md|nbd|mmcblk|mtdblock|vd|xvd) ]] && continue
+    real=$(readlink -f "$dev")
+    [[ $real == */usb* || $real == */virtual/* ]] && continue
+    watchable+=("$name")
+done
+if [ "${#watchable[@]}" = 0 ] && [ "$CHECK" = 0 ] && [ "${FORCE:-0}" != 1 ]; then
+    say "Nothing to watch here"
+    echo "   This server's storage is only USB sticks, SD cards or virtual disks, and those have no SMART data."
+    echo "   ATS knows this and does not ask for smartmontools here. Nothing was installed or changed."
+    echo "   (A USB hard disk in an enclosure that passes SMART through can still be watched: run with FORCE=1.)"
+    exit 0
+fi
 
 if [ "$CHECK" = 0 ]; then
     say "Installing smartmontools"

@@ -282,6 +282,9 @@ def smart_line(report, label, disks):
         report.add(WARN, f'{label}: disk health', 'smartmontools is not installed, so a failing disk gives no warning',
                    f'run: sudo bash {Path(__file__).resolve().parent / "tools" / "smart-setup.sh"}  (installs it and schedules self-tests)')
         return
+    if not disks:
+        report.add(OK, f'{label}: disk health', 'no disk here has SMART data (only USB, SD card or virtual storage): nothing to watch')
+        return
     for disk in disks:
         if not isinstance(disk, dict):
             continue
