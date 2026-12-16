@@ -41,7 +41,7 @@ Alerts also cover what each server's own collector finds: a **failed systemd uni
 
 **Disk presence.** Every disk `/etc/fstab` mounts at boot is expected to be there: each server reports those mount points and whether each is mounted (swap, kernel filesystems, bind mounts and `noauto` entries are skipped; a network share is listed without its source). A disk that is unplugged, fails or does not mount is announced once (*disk /mnt/data (UUID=…) is not mounted*) and again when it is back; Monitor shows it as a problem and `server doctor` and *System Diagnostics* fail it. Mounted ones count towards the disk threshold. Turn it off with *A disk listed in /etc/fstab is not mounted* (`watch.mounts`). Adding a disk needs no ATS setting: add it to `/etc/fstab` (with `nofail`, so a missing disk cannot stop boot) and it is watched.
 
-**Disk health (SMART).** With smartmontools installed (`sudo apt install smartmontools`), each server reads every disk's SMART data at most every ten minutes, never waking a disk that has spun down. The figures that predict a dying disk are problems:
+**Disk health (SMART).** With smartmontools installed, each server reads every disk's SMART data at most every ten minutes, never waking a disk that has spun down. The figures that predict a dying disk are problems:
 - SMART status *failing*
 - reallocated, pending or uncorrectable sectors, or uncorrectable read errors (above zero)
 - NVMe media errors, a critical warning, or 90% of rated life used
@@ -49,6 +49,8 @@ Alerts also cover what each server's own collector finds: a **failed systemd uni
 - heat: 55 °C or more for a spinning disk, 70 °C or more for an SSD
 
 Each problem is announced once, again whenever a bad-sector count rises (the disk is getting worse), and once when it clears. A sleeping disk keeps its last reading, and a USB stick without SMART is skipped. `server doctor`, *System Diagnostics* and Monitor show each disk's health, and warn when smartmontools is missing. Turn the alerts off with *A disk reports SMART problems* (`watch.smart`).
+
+To set it up on a server, Local or Global, run `sudo bash tools/smart-setup.sh` from its ATS checkout. It installs smartmontools (without a mail server on Debian/Ubuntu), configures smartd to watch every disk without waking a sleeping one (short self-test daily at 04:00, long one Sundays at 05:00), and starts a first short self-test. ATS needs no restart. `--check` only lists each disk's health and changes nothing. A virtual machine's disks usually have no SMART data; the script says so.
 
 Alerts go to any of: **ntfy**, **Telegram**, or a generic **webhook** (https only, redirects never followed; tokens are stored in the registry and never shown again). A Global is *down* after N failed checks (default 3), announced once, announced again as *recovered*, and mentioned again only every 6 hours while it stays down. Disk and memory thresholds (default 90 % / 95 %) alert once and clear with 5 % hysteresis. The **CPU temperature** threshold (default 85 °C) works the same way, clearing 5 °C under it. The temperature comes from the CPU's own sensor (Intel `coretemp` package, AMD `k10temp` Tctl, or the CPU zone on ARM boards), never a motherboard ACPI sensor. Each server reports it with its cores and the chip's own high and critical limits, and `server doctor` and *System Diagnostics* show it. Failed deliveries are recorded and shown in `server doctor`.
 
