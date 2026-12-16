@@ -10,6 +10,7 @@ import os
 import time
 
 import ats_cluster as cluster
+import ats_mutes
 import ats_notify
 import ats_registry_backup
 import ats_status
@@ -47,19 +48,31 @@ def compact(data, now):
             'legacy': bool((data or {}).get('legacy'))}
 
 
+class Finding(tuple):
+    """(kind, message), as every finder returned before, plus the issue key(s) a mute is matched against and the severity:
+    "bad" unless said otherwise, since the watcher only alerts at the alert thresholds. A mute made at "warn" leaves it on."""
+    def __new__(cls, kind, message, keys=None, tone='bad'):
+        found = super().__new__(cls, (kind, message))
+        found.keys, found.tone = keys, tone
+        return found
+
+
 def resources(entry, name, data, thresholds):
     """Alerts for crossing the disk or memory threshold (once), and for dropping back under it."""
     metrics = (data or {}).get('metrics') or {}
     found, flags = [], entry.setdefault('flags', {})
     disk = max((d['used_percent'] for d in metrics.get('disks') or []), default=0)
     memory = (metrics.get('memory') or {}).get('used_percent') or 0
-    for key, value, limit, label in (('disk', disk, thresholds['disk'], 'disk'), ('memory', memory, thresholds['memory'], 'memory')):
+    paths = [d.get('path') for d in metrics.get('disks') or [] if isinstance(d, dict) and d.get('path')]
+    full = ['disk:' + d['path'] for d in metrics.get('disks') or [] if isinstance(d, dict) and d.get('path') and d['used_percent'] >= thresholds['disk']]
+    for key, value, limit, label, keys in (('disk', disk, thresholds['disk'], 'disk', full or ['disk:' + p for p in paths]),
+                                           ('memory', memory, thresholds['memory'], 'memory', ['memory'])):
         if value >= limit and not flags.get(key):
             flags[key] = True
-            found.append(('warn', f'{name}: {label} is {value:.0f}% full (alert threshold {limit}%)'))
+            found.append(Finding('warn', f'{name}: {label} is {value:.0f}% full (alert threshold {limit}%)', keys))
         elif value < limit - 5 and flags.get(key):
             flags[key] = False
-            found.append(('recovered', f'{name}: {label} is back down to {value:.0f}%'))
+            found.append(Finding('recovered', f'{name}: {label} is back down to {value:.0f}%', ['disk:' + p for p in paths] if key == 'disk' else keys))
     return found
 
 
@@ -72,10 +85,10 @@ def cpu_heat(entry, name, data, thresholds):
     flags, limit = entry.setdefault('flags', {}), thresholds.get('cpu_temp', 85)
     if value >= limit and not flags.get('cpu_temp'):
         flags['cpu_temp'] = True
-        return [('warn', f'{name}: CPU is at {value:.0f} °C (alert threshold {limit} °C): check its fan, dust and airflow')]
+        return [Finding('warn', f'{name}: CPU is at {value:.0f} °C (alert threshold {limit} °C): check its fan, dust and airflow', 'temp')]
     if value < limit - 5 and flags.get('cpu_temp'):
         flags['cpu_temp'] = False
-        return [('recovered', f'{name}: CPU is back down to {value:.0f} °C')]
+        return [Finding('recovered', f'{name}: CPU is back down to {value:.0f} °C', 'temp')]
     return []
 
 
@@ -91,11 +104,11 @@ def mounts(entry, name, data, watch):
     missing = {m['path']: m for m in listed if not m.get('mounted')}
     for path, m in missing.items():
         if path not in before:
-            found.append(('warn', f"{name}: disk {path}{' (' + m['source'] + ')' if m.get('source') else ''} is not mounted; /etc/fstab expects it"))
+            found.append(Finding('warn', f"{name}: disk {path}{' (' + m['source'] + ')' if m.get('source') else ''} is not mounted; /etc/fstab expects it", 'mount:' + path))
     expected = {m['path'] for m in listed}
     for path in before:
         if path not in missing and path in expected:
-            found.append(('recovered', f'{name}: disk {path} is mounted again'))
+            found.append(Finding('recovered', f'{name}: disk {path} is mounted again', 'mount:' + path))
     entry['missing'] = sorted(missing)
     return found
 
@@ -129,12 +142,12 @@ def health(entry, name, data, watch):
             now[key] = value
             advice = ': back up what is on it and plan to replace it' if problem.get('level') == 'bad' else ''
             if key not in old:
-                found.append(('warn', f"{label} {problem.get('text')}{advice}"))
+                found.append(Finding('warn', f"{label} {problem.get('text')}{advice}", 'smart:' + str(disk.get('device')), 'bad' if problem.get('level') == 'bad' else 'warn'))
             elif key in ats_status.WEAR_TEXT and isinstance(value, int) and isinstance(old[key], int) and value > old[key]:
-                found.append(('warn', f"{label} is getting worse: {problem.get('text')} (was {old[key]}){advice}"))
+                found.append(Finding('warn', f"{label} is getting worse: {problem.get('text')} (was {old[key]}){advice}", 'smart:' + str(disk.get('device'))))
         for key in old:
             if key not in now:
-                found.append(('recovered', f"{label}: {CLEARED.get(key, 'no longer reports ' + ats_status.WEAR_TEXT.get(key, key))}"))
+                found.append(Finding('recovered', f"{label}: {CLEARED.get(key, 'no longer reports ' + ats_status.WEAR_TEXT.get(key, key))}", 'smart:' + str(disk.get('device'))))
         after[ident] = now
     entry['smart'] = after
     return found
@@ -159,7 +172,7 @@ def probe_all(store, summaries, probe, workers=4):
         return dict(zip(ids, pool.map(lambda sid: safely(probe, servers[sid]), ids)))
 
 
-def watches(entry, name, data, watch):
+def watches(entry, name, data, watch, quiet=lambda key: False):
     """Things a server's own collector found: newly failed systemd units and newly raised alerts, and when they clear.
 
     Each is announced once. Units the operator chose to ignore are never announced. A server that has never been
@@ -170,8 +183,8 @@ def watches(entry, name, data, watch):
     found, seen = [], entry.setdefault('seen', {'units': [], 'alerts': {}})
     ignore = set(watch['ignore_units'])
     units = [u for u in (data.get('host') or {}).get('failed_units') or [] if u not in ignore] if watch['failed_units'] else []
-    new = [u for u in units if u not in seen['units']]
-    gone = [u for u in seen['units'] if u not in units and u not in ignore]
+    new = [u for u in units if u not in seen['units'] and not quiet('unit:' + u)]       # a muted unit is not announced
+    gone = [u for u in seen['units'] if u not in units and u not in ignore and not quiet('unit:' + u)]
     if new:
         found.append(('warn', f"{name}: {len(new)} failed service{'s' if len(new) != 1 else ''}: " + ', '.join(new[:5]) + (f' and {len(new) - 5} more' if len(new) > 5 else '')))
     if gone:
@@ -180,12 +193,28 @@ def watches(entry, name, data, watch):
     alerts = {a['key']: a for a in data.get('alerts') or [] if a.get('kind') in watch['kinds']}
     for key, alert in alerts.items():
         if key not in seen['alerts']:
-            found.append(('warn', f"{name}: {alert['kind']} problem with {alert['name']}: {alert['message']}"))
+            found.append(Finding('warn', f"{name}: {alert['kind']} problem with {alert['name']}: {alert['message']}", f"alert:{alert['kind']}:{alert['name']}"))
     for key, old in seen['alerts'].items():
         if key not in alerts:
-            found.append(('recovered', f"{name}: {old['kind']} problem with {old['name']} cleared"))
+            found.append(Finding('recovered', f"{name}: {old['kind']} problem with {old['name']} cleared", f"alert:{old['kind']}:{old['name']}"))
     seen['alerts'] = {key: {'name': a['name'], 'kind': a['kind']} for key, a in alerts.items()}
     return found
+
+
+def announcement(item):
+    """A finder's (kind, message) and its issue keys, as keyword arguments for record()."""
+    kind, message = item
+    return {'kind': kind, 'message': message, 'keys': getattr(item, 'keys', None), 'tone': getattr(item, 'tone', 'bad')}
+
+
+def present_keys(data):
+    """The issue keys, of the kinds this watcher can see, that a server's status shows right now."""
+    metrics, keys = (data or {}).get('metrics') or {}, set()
+    keys.update('unit:' + u for u in ((data or {}).get('host') or {}).get('failed_units') or [] if isinstance(u, str))
+    keys.update(f"alert:{a.get('kind')}:{a.get('name')}" for a in (data or {}).get('alerts') or [] if isinstance(a, dict))
+    keys.update('mount:' + m['path'] for m in metrics.get('mounts') or [] if isinstance(m, dict) and m.get('path') and not m.get('mounted'))
+    keys.update('smart:' + str(d.get('device')) for d in metrics.get('smart') or [] if isinstance(d, dict) and (d.get('problems') or not d.get('available', True)))
+    return keys
 
 
 def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db=None):
@@ -198,16 +227,33 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
     events = store.kv_get('fleet_events', [])
     announcements = []
 
-    def record(kind, server_id, name, message):
-        events.append({'at': now, 'server_id': server_id, 'name': name, 'kind': kind, 'message': message})
-        announcements.append((kind, name, message))
+    mutes = ats_mutes.load(store, now)
 
-    def observe(entry, name, data):
+    def record(kind, server_id, name, message, keys=None, tone='bad'):
+        # A muted issue is still written to the history (marked muted), but it is not sent to the alert channels.
+        quiet = ats_mutes.muted(mutes, server_id, keys, tone)
+        events.append(dict({'at': now, 'server_id': server_id, 'name': name, 'kind': kind, 'message': message}, **({'muted': True} if quiet else {})))
+        if not quiet:
+            announcements.append((kind, name, message))
+
+    def forget_fixed(server_id, data, down=False):
+        """End the "until fixed" mutes of issues this watcher can see and that are gone."""
+        try:
+            if down:
+                return ats_mutes.observe(store, server_id, ['reachable'], ['reachable'], now)
+            if not data or data.get('legacy'):
+                return ats_mutes.observe(store, server_id, [], ['reachable'], now)
+            ats_mutes.observe(store, server_id, present_keys(data), ats_mutes.WATCHED, now)
+        except Exception as exc:                # never let this cost the cycle its saved state
+            log.warning('Muted issues could not be updated: %s', type(exc).__name__)
+
+    def observe(entry, name, data, sid=None):
         """What a server's status says, and its compact metrics. A malformed answer (another ATS version, a partial
         reply) costs that server its details for one cycle; it must never stop the whole cycle from being saved."""
         try:
             entry['metrics'] = compact(data, now)
-            return resources(entry, name, data, thresholds) + cpu_heat(entry, name, data, thresholds) + mounts(entry, name, data, watch) + health(entry, name, data, watch) + watches(entry, name, data, watch)
+            return resources(entry, name, data, thresholds) + cpu_heat(entry, name, data, thresholds) + mounts(entry, name, data, watch) + health(entry, name, data, watch) \
+                + watches(entry, name, data, watch, quiet=lambda key: ats_mutes.muted(mutes, sid, key, 'warn'))
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             log.warning('Fleet status from %s could not be read: %s', name, type(exc).__name__)
             return []
@@ -226,8 +272,9 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
             except Exception:
                 continue
             entry.update(status='up', fails=0, last_ok=now, error=None)
-            for kind, message in observe(entry, name, data):
-                record(kind, sid, name, message)
+            for item in observe(entry, name, data, sid):
+                record(server_id=sid, name=name, **announcement(item))
+            forget_fixed(sid, data)
             continue
         if not summary['paired'] or not summary['connected'] or summary['revocation_pending']:
             entry.update(status='disabled', fails=0, error=None)
@@ -239,18 +286,21 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
             if was != 'up':
                 entry.update(status='up', since=now)
             if was == 'down':
-                record('recovered', sid, name, f'{name} is reachable again')
-            for kind, message in observe(entry, name, data):
-                record(kind, sid, name, message)
+                record('recovered', sid, name, f'{name} is reachable again', 'reachable')
+            for item in observe(entry, name, data, sid):
+                record(server_id=sid, name=name, **announcement(item))
+            forget_fixed(sid, data)
         else:
             entry['fails'] += 1
             entry['error'] = error
             if entry['fails'] >= thresholds['failures'] and entry['status'] != 'down':
                 entry.update(status='down', since=now, last_alert=now)
-                record('down', sid, name, f"{name} is unreachable after {entry['fails']} failed checks: {error}")
+                record('down', sid, name, f"{name} is unreachable after {entry['fails']} failed checks: {error}", 'reachable')
             elif entry['status'] == 'down' and now - entry.get('last_alert', 0) >= REPEAT_DOWN:
                 entry['last_alert'] = now
-                record('still_down', sid, name, f"{name} has been down since {time.strftime('%Y-%m-%d %H:%M', time.localtime(entry['since']))}: {error}")
+                record('still_down', sid, name, f"{name} has been down since {time.strftime('%Y-%m-%d %H:%M', time.localtime(entry['since']))}: {error}", 'reachable')
+            if entry['status'] == 'down':
+                forget_fixed(sid, None, down=True)
     for gone in set(state) - seen:
         del state[gone]
     store.kv_set('fleet_state', state)
