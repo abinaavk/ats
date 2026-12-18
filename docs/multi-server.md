@@ -295,6 +295,31 @@ apply to each call.
   Servers page show whether a Global's terminal is available and why not.
 * A Global must run this ATS version; an older one answers with a hint to update.
 
+## AI sessions (Claude Code and Codex)
+
+Every server's ATS reports its own Claude Code and Codex sessions to the Monitor's AI Sessions tab
+(`ats_ai_sessions.py`, signed kinds `ai.sessions` and `ai.session`; the Local Monitor imports the module directly).
+Each server reads its own session files, including token use, and only summaries and text messages cross the
+network: tool calls, tool output and thinking are never returned, and anything that looks like a key or password is
+masked.
+
+Sessions can also be started from the Monitor (`ats_ai_launch.py`, signed kinds `ai.start` and `ai.stop`, or
+`app.py --api ai.start|ai.stop` on the Local):
+
+* Each one runs in a detached tmux session on a tmux server private to ATS (`~/.ats-ai/tmux.sock` of the AI user,
+  folder mode 0700), as `ATS_AI_USER` (else `ATS_TERMINAL_USER`, else the ATS service user). Root is refused unless
+  `ATS_AI_ALLOW_ROOT=1`. The program uses that account's own Claude Code or Codex sign-in.
+* With systemd the tmux server is started in a transient scope (`ats-ai-<name>`), outside the ATS and Monitor units,
+  so restarting either, or closing the browser, does not end it. It ends when it is closed from the Monitor or the
+  program exits.
+* Opening one in the Monitor attaches an ATS terminal (`term.open` with target `ai`) running `tmux attach`; closing
+  it only detaches. The tmux configuration shows nothing of its own (no status line, no prefix key).
+* Needs `tmux` on the server. The programs are looked up in the AI user's usual install folders (`~/.local/bin`,
+  `~/.claude/local`, nvm, npm, bun, `/usr/local/bin`, ...) or set with `ATS_AI_CLAUDE_BIN` / `ATS_AI_CODEX_BIN`.
+* At most 8 at once per server (`ATS_AI_MAX`); `ATS_AI_LAUNCH=off` turns starting and attaching off.
+* Only the tool, an existing folder the AI user can open and an optional session id to resume are accepted; the
+  command line is built by ATS from those checked values.
+
 ## Disconnect, reconnect and revoke
 
 Use Settings → Servers, or `server disconnect|reconnect|revoke --server-id ID` on

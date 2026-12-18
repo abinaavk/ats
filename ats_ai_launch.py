@@ -1,0 +1,355 @@
+"""Claude Code and Codex sessions started from the Monitor and kept alive by ATS on this server.
+
+A session started here runs inside a detached tmux session of its own, on a tmux server private to ATS (a socket under
+the AI user's home, ~/.ats-ai/tmux.sock), as the AI user (ATS_AI_USER, else the terminal user, never root unless
+ATS_AI_ALLOW_ROOT=1). When systemd is present the tmux server is started in a transient scope of its own, outside the
+ATS and Monitor units' control groups, so restarting or stopping ATS or the Monitor, or closing the browser, does not end
+it. It ends only when it is closed from the Monitor (ai.stop kills its tmux session) or the program itself exits.
+
+The Monitor attaches to one by opening an ordinary ATS terminal whose program is `tmux attach` (ats_terminal target
+"ai"); closing that terminal only detaches. The tmux configuration hides everything tmux would add (no status line, no
+prefix key), so what the browser shows is the program's own screen.
+
+Requests come only from the signed channel (ats_remote kinds ai.start / ai.stop) or the root-only ATS CLI
+(`app.py --api ai.start`), which the Local Monitor runs behind its sign-in. Nothing a caller sends reaches a shell: the
+tool is one of two names, the folder is checked as a directory the AI user can enter, a resume id must look like a
+session id, and the command line is built here from those checked values.
+"""
+import glob
+import os
+import pwd
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import time
+
+TOOLS = ('claude', 'codex')
+NAME = re.compile(r'ai-(claude|codex)-[0-9a-f]{8}\Z')
+RESUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{3,79}\Z')
+PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+STATE_DIR = '.ats-ai'
+TIMEOUT = 15
+
+CONFIG = '''# Written by ATS for sessions started from the Monitor. tmux adds nothing to the screen: no status line, no prefix key.
+set -g status off
+set -g prefix None
+set -g prefix2 None
+unbind-key -a -T prefix
+set -g mouse on
+set -s escape-time 0
+set -g history-limit 50000
+set -g default-terminal "{term}"
+set -as terminal-overrides ",xterm-256color:Tc"
+set -as terminal-features ",xterm-256color:RGB:clipboard:focus:sync:usstyle"
+set -s extended-keys on
+set -g focus-events on
+set -g set-clipboard on
+set -g allow-passthrough on
+set -g window-size latest
+set -g aggressive-resize on
+set -g remain-on-exit off
+set -g destroy-unattached off
+set -g set-titles off
+set -g bell-action none
+set -g visual-bell off
+set -g exit-empty on
+'''
+
+
+class LaunchError(ValueError):
+    """A failure whose message is written here and safe to show an operator."""
+
+
+def _off(value):
+    return (value or '').lower() in ('off', '0', 'false', 'no')
+
+
+def _settings():
+    try:
+        import ats_terminal
+        return ats_terminal.settings()
+    except Exception:
+        return {}
+
+
+def max_sessions():
+    try:
+        return max(1, min(int(os.environ.get('ATS_AI_MAX', '8')), 50))
+    except ValueError:
+        return 8
+
+
+def ai_user():
+    """The account sessions run as: ATS_AI_USER, else ATS_TERMINAL_USER, else the ATS service user."""
+    name = os.environ.get('ATS_AI_USER') or os.environ.get('ATS_TERMINAL_USER') or _settings().get('service_user')
+    if not name:
+        raise LaunchError('No account is set for AI sessions; set ATS_AI_USER to the login that uses Claude Code or Codex')
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        raise LaunchError(f'The AI sessions account "{name[:40]}" does not exist on this server') from None
+    if entry.pw_uid == 0 and os.environ.get('ATS_AI_ALLOW_ROOT') != '1':
+        raise LaunchError('AI sessions would run as root. Set ATS_AI_USER to a normal login '
+                          '(or ATS_AI_ALLOW_ROOT=1 to allow root deliberately)')
+    if os.geteuid() not in (0, entry.pw_uid):
+        raise LaunchError(f'ATS is not running as root here, so it cannot start sessions as {entry.pw_name}')
+    return entry
+
+
+def tmux_bin():
+    return shutil.which('tmux', path=PATH)
+
+
+def _candidates(tool, entry):
+    home = entry.pw_dir
+    dirs = [os.path.join(home, '.local', 'bin'), os.path.join(home, '.claude', 'local'), os.path.join(home, '.npm-global', 'bin'),
+            os.path.join(home, '.bun', 'bin'), os.path.join(home, '.volta', 'bin'), os.path.join(home, '.cargo', 'bin'),
+            os.path.join(home, 'bin')]
+    nvm = sorted(glob.glob(os.path.join(home, '.nvm', 'versions', 'node', '*', 'bin')), reverse=True)
+    return dirs + nvm + PATH.split(':') + ['/opt/homebrew/bin', '/snap/bin']
+
+
+def find_tool(tool, entry):
+    """Absolute path of the program for `tool` as the AI user would find it, or None."""
+    override = os.environ.get(f'ATS_AI_{tool.upper()}_BIN')
+    if override:
+        return override if os.path.isabs(override) and os.access(override, os.X_OK) else None
+    for folder in _candidates(tool, entry):
+        path = os.path.join(folder, tool)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _scope_tool():
+    if os.geteuid() != 0 or _off(os.environ.get('ATS_AI_SCOPE')):
+        return None
+    tool = shutil.which('systemd-run', path=PATH)
+    return tool if tool and os.path.isdir('/run/systemd/system') else None
+
+
+def _drop_tool():
+    """A program that becomes the AI user with its groups (for use inside a systemd scope started as root)."""
+    setpriv = shutil.which('setpriv', path=PATH)
+    if setpriv:
+        return lambda e: [setpriv, f'--reuid={e.pw_uid}', f'--regid={e.pw_gid}', '--init-groups', '--']
+    runuser = shutil.which('runuser', path=PATH)
+    if runuser:
+        return lambda e: [runuser, '-u', e.pw_name, '--']
+    return None
+
+
+def persistent():
+    return bool(_scope_tool() and _drop_tool())
+
+
+def _env(entry, extra_path=()):
+    path = ':'.join(list(dict.fromkeys(list(extra_path) + [os.path.join(entry.pw_dir, '.local', 'bin')] + PATH.split(':'))))
+    return {'HOME': entry.pw_dir, 'USER': entry.pw_name, 'LOGNAME': entry.pw_name, 'PATH': path, 'SHELL': '/bin/bash',
+            'LANG': os.environ.get('LANG') or 'C.UTF-8', 'TERM': 'xterm-256color', 'COLORTERM': 'truecolor'}
+
+
+def _as_user(entry):
+    if os.geteuid() == 0 and entry.pw_uid != 0:
+        return {'user': entry.pw_uid, 'group': entry.pw_gid, 'extra_groups': os.getgrouplist(entry.pw_name, entry.pw_gid)}
+    return {}
+
+
+def _run(entry, argv, timeout=TIMEOUT):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=_env(entry), stdin=subprocess.DEVNULL,
+                              cwd='/', **_as_user(entry))
+    except subprocess.TimeoutExpired:
+        raise LaunchError('tmux did not answer in time') from None
+    except OSError as exc:
+        raise LaunchError(f'tmux could not be run: {exc.strerror or exc}') from None
+
+
+def state_dir(entry):
+    return os.path.join(entry.pw_dir, STATE_DIR)
+
+
+def socket_path(entry):
+    return os.path.join(state_dir(entry), 'tmux.sock')
+
+
+def _terminfo():
+    for base in ('/usr/share/terminfo', '/lib/terminfo', '/etc/terminfo'):
+        if os.path.exists(os.path.join(base, 't', 'tmux-256color')):
+            return 'tmux-256color'
+    return 'screen-256color'
+
+
+def _prepare(entry):
+    """~/.ats-ai (0700, the AI user's) with the tmux configuration; returns the configuration's path."""
+    folder = state_dir(entry)
+    try:
+        if os.path.islink(folder):
+            raise LaunchError(f'{folder} is a link; remove it so ATS can keep its tmux socket there')
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        if os.geteuid() == 0:
+            os.chown(folder, entry.pw_uid, entry.pw_gid)
+        os.chmod(folder, 0o700)
+        conf = os.path.join(folder, 'tmux.conf')
+        tmp = conf + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(CONFIG.format(term=_terminfo()))
+        if os.geteuid() == 0:
+            os.chown(tmp, entry.pw_uid, entry.pw_gid)
+        os.replace(tmp, conf)
+    except LaunchError:
+        raise
+    except OSError as exc:
+        raise LaunchError(f'Could not prepare {folder}: {exc.strerror or exc}') from None
+    return conf
+
+
+def _tmux(entry, *args, conf=None):
+    tmux = tmux_bin()
+    if not tmux:
+        raise LaunchError('tmux is not installed on this server; install it (sudo apt install tmux) to start sessions here')
+    return [tmux, '-S', socket_path(entry)] + (['-f', conf] if conf else []) + list(args)
+
+
+def launch_info():
+    """What the Monitor needs to offer "New session" for this server. Never raises."""
+    info = {'available': False, 'reason': '', 'user': None, 'tools': {t: False for t in TOOLS}, 'persistent': False,
+            'home': None, 'max': max_sessions()}
+    if _off(os.environ.get('ATS_AI_LAUNCH')):
+        info['reason'] = 'Starting sessions is turned off on this server (ATS_AI_LAUNCH=off)'
+        return info
+    try:
+        entry = ai_user()
+    except LaunchError as exc:
+        info['reason'] = str(exc)
+        return info
+    info.update(user=entry.pw_name, home=entry.pw_dir, persistent=persistent(),
+                tools={t: bool(find_tool(t, entry)) for t in TOOLS})
+    if not tmux_bin():
+        info['reason'] = 'tmux is not installed on this server; install it (sudo apt install tmux) to start sessions here'
+    elif not any(info['tools'].values()):
+        info['reason'] = f'Neither claude nor codex was found for {entry.pw_name}; install one, or set ATS_AI_CLAUDE_BIN / ATS_AI_CODEX_BIN'
+    else:
+        info['available'] = True
+    return info
+
+
+FORMAT = '\t'.join(['#{session_name}', '#{pane_pid}', '#{session_created}', '#{session_attached}', '#{@ats_tool}',
+                    '#{@ats_cwd}', '#{@ats_resume}', '#{pane_current_path}', '#{pane_dead}'])
+
+
+def list_managed(entry=None):
+    """Sessions this server's ATS started that are still running: [{name, tool, pid, started, attached, cwd, resume}]."""
+    try:
+        entry = entry or ai_user()
+    except LaunchError:
+        return []
+    if not tmux_bin() or not os.path.exists(socket_path(entry)):
+        return []
+    result = _run(entry, _tmux(entry, 'list-panes', '-a', '-F', FORMAT))
+    if result.returncode:
+        return []
+    found = []
+    for line in result.stdout.splitlines():
+        parts = line.split('\t')
+        if len(parts) != 9 or not NAME.match(parts[0]) or parts[8] == '1':
+            continue
+        name, pid, created, attached, tool, cwd, resume, current, _ = parts
+        found.append({'name': name, 'tool': tool if tool in TOOLS else name.split('-')[1],
+                      'pid': int(pid) if pid.isdigit() else None,
+                      'started_ts': int(created) if created.isdigit() else None,
+                      'attached': int(attached) if attached.isdigit() else 0,
+                      'cwd': cwd or current, 'resume': resume or None, 'user': entry.pw_name})
+    return found
+
+
+def _check_folder(entry, cwd):
+    if cwd in (None, ''):
+        return entry.pw_dir
+    if not isinstance(cwd, str) or '\0' in cwd or len(cwd) > 1024 or not os.path.isabs(cwd):
+        raise LaunchError('The folder must be an absolute path, like /home/you/project')
+    cwd = os.path.normpath(cwd)
+    test = shutil.which('test', path=PATH)
+    if not test:
+        raise LaunchError('This server has no test program to check the folder with')
+    result = _run(entry, [test, '-d', cwd, '-a', '-x', cwd])
+    if result.returncode:
+        raise LaunchError(f'{cwd} is not a folder {entry.pw_name} can open on this server')
+    return cwd
+
+
+def start(tool, cwd=None, resume=None, rows=40, cols=120):
+    """Start `tool` in `cwd` (or resume a session) in a new detached tmux session; returns what was started."""
+    if _off(os.environ.get('ATS_AI_LAUNCH')):
+        raise LaunchError('Starting sessions is turned off on this server (ATS_AI_LAUNCH=off)')
+    if tool not in TOOLS:
+        raise LaunchError('Choose Claude Code or Codex')
+    if resume is not None and (not isinstance(resume, str) or not RESUME.match(resume)):
+        raise LaunchError('That is not a session id that can be resumed')
+    rows = rows if isinstance(rows, int) and not isinstance(rows, bool) and 5 <= rows <= 500 else 40
+    cols = cols if isinstance(cols, int) and not isinstance(cols, bool) and 20 <= cols <= 1000 else 120
+    entry = ai_user()
+    program = find_tool(tool, entry)
+    if not program:
+        raise LaunchError(f'{tool} is not installed for {entry.pw_name} on this server (or set ATS_AI_{tool.upper()}_BIN)')
+    cwd = _check_folder(entry, cwd)
+    running = list_managed(entry)
+    if len(running) >= max_sessions():
+        raise LaunchError(f'{len(running)} sessions started from the Monitor are already running here (limit {max_sessions()}); close one first')
+    conf = _prepare(entry)
+    name = f'ai-{tool}-{secrets.token_hex(4)}'
+    argv = [program] + ((['--resume', resume] if tool == 'claude' else ['resume', resume]) if resume else [])
+    env = _env(entry, [os.path.dirname(program)])
+    inner = 'exec ' + shlex.join(['env'] + [f'{k}={v}' for k, v in env.items() if k != 'TERM'] + argv)
+    command = _tmux(entry, 'new-session', '-d', '-s', name, '-x', str(cols), '-y', str(rows), '-c', cwd, inner, conf=conf)
+    command += [';', 'set-option', '-t', name, '@ats_tool', tool, ';', 'set-option', '-t', name, '@ats_cwd', cwd]
+    if resume:
+        command += [';', 'set-option', '-t', name, '@ats_resume', resume]
+    scope, drop = _scope_tool(), _drop_tool()
+    if scope and drop and entry.pw_uid != 0:
+        argv_run = [scope, '--scope', '--quiet', '--collect', f'--unit=ats-ai-{name}',
+                    f'--description=ATS AI session {name}', '--'] + drop(entry) + command
+        kwargs = {}
+    else:
+        argv_run, kwargs = command, _as_user(entry)
+    try:
+        result = subprocess.run(argv_run, capture_output=True, text=True, timeout=TIMEOUT, env=env, stdin=subprocess.DEVNULL,
+                                cwd='/', **kwargs)
+    except subprocess.TimeoutExpired:
+        raise LaunchError('tmux did not answer in time') from None
+    except OSError as exc:
+        raise LaunchError(f'The session could not be started: {exc.strerror or exc}') from None
+    if result.returncode:
+        detail = (result.stderr or result.stdout or '').strip().splitlines()
+        raise LaunchError('The session could not be started' + (': ' + detail[-1][:200] if detail else ''))
+    _run(entry, _tmux(entry, 'source-file', conf))          # an older tmux server picks up the current settings
+    return {'name': name, 'tool': tool, 'cwd': cwd, 'user': entry.pw_name, 'resume': resume,
+            'persistent': bool(scope and drop), 'started_ts': int(time.time())}
+
+
+def _known(entry, name):
+    if not isinstance(name, str) or not NAME.match(name):
+        raise LaunchError('Unknown session')
+    if not any(s['name'] == name for s in list_managed(entry)):
+        raise LaunchError('That session is no longer running')
+
+
+def stop(name):
+    entry = ai_user()
+    _known(entry, name)
+    result = _run(entry, _tmux(entry, 'kill-session', '-t', '=' + name))
+    if result.returncode:
+        raise LaunchError('The session could not be closed')
+    return {'stopped': True, 'name': name}
+
+
+def attach(name):
+    """(account, argv) for a terminal that shows session `name`; closing that terminal only detaches."""
+    if _off(os.environ.get('ATS_AI_LAUNCH')):
+        raise LaunchError('AI sessions are turned off on this server (ATS_AI_LAUNCH=off)')
+    entry = ai_user()
+    _known(entry, name)
+    return entry, _tmux(entry, 'attach-session', '-t', '=' + name), _env(entry)

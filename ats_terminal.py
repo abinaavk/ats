@@ -256,11 +256,21 @@ def _session(sid):
 
 def open_session(data):
     global _reaper
+    kind = data.get('target', 'shell')
+    if kind == 'ai':
+        # A Claude Code or Codex session that ATS keeps in tmux (ats_ai_launch): this terminal only attaches to it, as
+        # the AI sessions account, and closing the terminal detaches without ending the session.
+        import ats_ai_launch
+        try:
+            entry, argv, env = ats_ai_launch.attach(data.get('name'))
+        except ats_ai_launch.LaunchError as exc:
+            raise TerminalError(str(exc)) from None
+        label = 'ai ' + data['name']
+        return _spawn(entry, argv, env, label, data)
     enabled, reason = available()
     if not enabled:
         raise TerminalError(reason)
     entry = terminal_user()
-    kind = data.get('target', 'shell')
     env = {'HOME': entry.pw_dir, 'USER': entry.pw_name, 'LOGNAME': entry.pw_name, 'TERM': 'xterm-256color',
            'COLORTERM': 'truecolor', 'LANG': os.environ.get('LANG') or 'C.UTF-8', 'PATH': PATH}
     if kind == 'shell':
@@ -279,6 +289,11 @@ def open_session(data):
         label = 'docker ' + container[:40]
     else:
         raise TerminalError('Unsupported terminal target')
+    return _spawn(entry, argv, env, label, data)
+
+
+def _spawn(entry, argv, env, label, data):
+    global _reaper
     with _lock:
         live = [s for s in _sessions.values() if not s.exited and not s.closing]
         if len(live) >= MAX_SESSIONS:
