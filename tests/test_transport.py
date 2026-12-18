@@ -107,6 +107,15 @@ class TransportTests(unittest.TestCase):
         self.assertNotIn('\x1b', str(self.fail(502, {'ok': False, 'error': '\x1b[31m' + 'x' * 50})))
         self.assertNotIn('x' * 301, str(self.fail(502, {'ok': False, 'error': 'x' * 301})))
 
+    def test_failure_reported_with_422_keeps_its_message(self):
+        # Globals answer failures with 422 because Cloudflare replaces a 502 body with its own page.
+        error = self.fail(422, {'ok': False, 'error': 'companion: the checkout has local changes; commit or discard them first'})
+        self.assertEqual(error.code, 'failed')
+        self.assertIn('local changes', str(error))
+        self.assertNotIn('tunnel', str(error))
+        self.assertEqual(self.fail(422, {'ok': False, 'error': 'Monitor adapter failed; run "server doctor"'}).code, 'adapter')
+        self.assertEqual(self.fail(422).code, 'protocol')
+
     def test_identity_mismatch_and_garbage_are_protocol_errors(self):
         self.server.script = (200, {}, {'ok': True, 'server_id': 'c' * 32, 'data': {}})
         with self.assertRaises(c.TransportError) as caught:
@@ -175,7 +184,7 @@ class GlobalListenerTests(unittest.TestCase):
         body = json.dumps({'kind': 'http', 'method': 'GET', 'path': '/api/manage/services'}).encode()
         with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER': str(adapter)}):
             status, data = self.post(c.signed_headers(self.node['secret'], self.node['id'], body), body)
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 422)
         self.assertIn("'secret_missing_module_xyz'", data['error'])
         self.assertNotIn('Traceback', data['error'])
         self.assertNotIn(self.node['secret'], json.dumps(data))
@@ -186,7 +195,7 @@ class GlobalListenerTests(unittest.TestCase):
         body = json.dumps({'kind': 'http', 'method': 'GET', 'path': '/api/manage/services'}).encode()
         with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER': str(adapter)}):
             status, data = self.post(c.signed_headers(self.node['secret'], self.node['id'], body), body)
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 422)
         self.assertNotIn('hunter2', json.dumps(data))
         with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER': str(self.root / 'absent.py')}):
             status, data = self.post(c.signed_headers(self.node['secret'], self.node['id'], body), body)

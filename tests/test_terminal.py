@@ -265,11 +265,11 @@ class SignedChannelTests(TerminalBase):
         self.assertIn(b'wire-42', seen)
         self.assertEqual(self.call({'kind': 'term.close', 'sid': sid})[1]['data'], {'closed': True})
         status, data = self.call({'kind': 'term.read', 'sid': sid, 'since': 0, 'wait': 0})
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 422)
         self.assertIn('no longer exists', data['error'])
         with patch.dict(os.environ, {'ATS_TERMINAL': 'off'}):
             status, data = self.call({'kind': 'term.open'})
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 422)
         self.assertIn('Disabled', data['error'])
 
 

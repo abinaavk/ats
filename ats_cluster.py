@@ -43,7 +43,7 @@ class TransportError(ValueError):
     It never contains credentials, signatures or remote response bodies. It is a
     ValueError so every existing handler keeps working; ``code`` names the failure
     class (tls, dns, refused, timeout, network, auth, clock, blocked, route,
-    unavailable, adapter, protocol) for UI and doctor output.
+    unavailable, adapter, failed, protocol) for UI and doctor output.
     """
 
     def __init__(self, message, code='transport'):
@@ -561,6 +561,9 @@ def _http_failure(host, status, headers, data):
         return TransportError(
             f'{host} has no /v1/request route. On that Global run "server setup --apply" so the Cloudflare '
             'tunnel forwards /v1/request to the ATS API.', 'route')
+    if status == 422 and detail:
+        # The Global ran the request and reports why it failed (Globals before this change used 502, handled below).
+        return TransportError(f'{host}: {detail}', 'adapter' if 'adapter' in detail.lower() else 'failed')
     if status in (502, 503, 504) or 520 <= status <= 530:
         if detail:
             return TransportError(f'{host}: {detail}', 'adapter' if 'adapter' in detail.lower() else 'unavailable')

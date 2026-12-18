@@ -292,10 +292,10 @@ class SignedChannelTests(Repos):
 
     def test_update_errors_reach_the_caller_as_plain_messages(self):
         status, data = self.call({'kind': 'update', 'targets': 'everything'})
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 422)
         self.assertIn('Choose ats, companion or both', data['error'])
         status, data = self.call({'kind': 'update', 'restart': 'yes'})
-        self.assertEqual((status, data['error']), (502, 'restart must be true or false'))
+        self.assertEqual((status, data['error']), (422, 'restart must be true or false'))
         with mock.patch.object(ats_update, 'update', side_effect=ats_update.UpdateError('ats: the checkout has local changes; commit or discard them first')):
             status, data = self.call({'kind': 'update'})
         self.assertIn('local changes', data['error'])

@@ -129,6 +129,9 @@ def dispatch(store, data, authenticated=None):
     raise ValueError('Unsupported request kind')
 
 
+FAILED = 422  # a signed request that reached this Global and failed here; the body carries the reason
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -211,10 +214,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {'ok': False})
             result = dispatch(self.server.store, json.loads(body), authenticated)
             return self.reply(200, {'ok': True, 'server_id': self.server.store.node()['id'], 'data': result})
+        # 422, not 502: Cloudflare swaps an origin's 502 body for its own error page, so the caller would lose this message
+        # and could only say "unreachable through its tunnel". Every other status passes through the tunnel unchanged.
         except PublicError as exc:
-            self.reply(502, {'ok': False, 'error': str(exc)})
+            self.reply(FAILED, {'ok': False, 'error': str(exc)})
         except (ValueError, OSError, subprocess.SubprocessError):
-            self.reply(502, {'ok': False, 'error': 'Global operation failed'})
+            self.reply(FAILED, {'ok': False, 'error': 'Global operation failed'})
         finally:
             if acquired:
                 SLOTS.release()
