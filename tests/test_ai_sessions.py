@@ -1,4 +1,4 @@
-"""ats_ai_sessions: Claude Code and Codex session files, token use, /proc processes, and the signed ai.* requests."""
+"""ats_ai_sessions: Claude Code, Codex and Antigravity (agy) session files, token use, /proc processes, and the signed ai.* requests."""
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ import ats_remote
 CLAUDE_ID = '1b6c7a52-3f0e-4c1e-9a55-0d2f6c1b9e01'
 CODEX_ID = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b'
 OLD_CODEX_ID = '5973b6c0-94b8-487b-a530-2aeb6098ae0e'
+AGY_ID = '7c1e2d3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
 TODAY = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(time.time() - 120)) + 'Z'
 
 
@@ -88,6 +89,20 @@ def old_codex_records():
     ]
 
 
+def agy_records(at=TODAY):
+    return [
+        {'step_index': 0, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'created_at': at, 'content': 'system setup text'},
+        {'step_index': 1, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': at,
+         'content': '<USER_REQUEST>\nAdd a dark theme to the drive app\n</USER_REQUEST>\n<ADDITIONAL_METADATA>open file: x</ADDITIONAL_METADATA>'},
+        {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': at, 'content': '',
+         'thinking': 'private reasoning', 'tool_calls': [{'name': 'view_file', 'args': {'path': '/srv/gaia-drive/app.py'}}],
+         'input_tokens': 1240, 'cache_read_tokens': 1024, 'output_tokens': 64},
+        {'step_index': 3, 'source': 'SYSTEM', 'type': 'GENERIC', 'created_at': at, 'content': 'SECRET TOOL OUTPUT'},
+        {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': at,
+         'content': 'The drive app now has a dark theme.', 'input_tokens': 2000, 'cache_read_tokens': 1500, 'output_tokens': 100},
+    ]
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -99,17 +114,23 @@ class Fixture(unittest.TestCase):
         self.codex_file = jsonl(day / f'rollout-2026-12-18T10-00-00-{CODEX_ID}.jsonl', codex_records())
         old = self.home / '.codex' / 'sessions' / '2025' / '05' / '01'
         self.old_file = jsonl(old / f'rollout-2025-05-01T08-00-00-{OLD_CODEX_ID}.jsonl', old_codex_records())
+        agy = self.home / '.gemini' / 'antigravity-cli'
+        self.agy_file = jsonl(agy / 'brain' / AGY_ID / '.system_generated' / 'logs' / 'transcript.jsonl', agy_records())
+        jsonl(agy / 'history.jsonl', [{'display': 'Add a dark theme', 'timestamp': 1, 'workspace': '/srv/gaia-drive',
+                                       'conversationId': AGY_ID}])
         stale = time.time() - 30 * 86400
         os.utime(self.old_file, (stale, stale))
         recent = time.time() - 600
         os.utime(self.claude_file, (recent, recent))
         os.utime(self.codex_file, (recent - 60, recent - 60))
+        os.utime(self.agy_file, (recent - 120, recent - 120))
         self.env = mock.patch.dict(os.environ, {'AI_SESSIONS_HOMES': str(self.home)})
         self.env.start()
         for name in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
             os.environ.pop(name, None)
         ai._cache.clear()
         ai._token_cache.clear()
+        ai._agy_index_cache.clear()
         self.no_procs = mock.patch.object(ai, 'processes', return_value=[])
 
     def tearDown(self):
@@ -124,8 +145,8 @@ class ListTests(Fixture):
     def test_both_tools_and_both_codex_formats_are_listed_with_their_details(self):
         with self.no_procs:
             data = ai.collect()
-        self.assertEqual(data['counts']['total'], 3)                   # the agent-*.jsonl file is not counted
-        self.assertEqual((data['counts']['claude'], data['counts']['codex']), (1, 2))
+        self.assertEqual(data['counts']['total'], 4)                   # the agent-*.jsonl file is not counted
+        self.assertEqual((data['counts']['claude'], data['counts']['codex'], data['counts']['agy']), (1, 2, 1))
         s = self.by_tool(data)
         claude = s['claude']
         self.assertEqual((claude['id'], claude['cwd'], claude['project'], claude['branch']), (CLAUDE_ID, '/srv/gaia-songs', 'gaia-songs', 'main'))
@@ -160,10 +181,11 @@ class ListTests(Fixture):
         self.assertEqual(s['codex']['models'], {'codex-test-model': 3300})
         self.assertEqual(s['codex:old']['tokens']['total'], 0)
         today = time.strftime('%Y-%m-%d', time.localtime(time.time() - 120))
-        self.assertEqual(data['tokens']['today'] if today == time.strftime('%Y-%m-%d') else 5865, 5865)
+        all_tokens = 5865 + 3404                                        # with the agy session
+        self.assertEqual(data['tokens']['today'] if today == time.strftime('%Y-%m-%d') else all_tokens, all_tokens)
         self.assertEqual(len(data['tokens']['days']), ai.DAYS)
-        self.assertEqual(sum(d['total'] for d in data['tokens']['days']), 5865)
-        self.assertEqual(data['tokens']['listed']['total'], 5865)
+        self.assertEqual(sum(d['total'] for d in data['tokens']['days']), all_tokens)
+        self.assertEqual(data['tokens']['listed']['total'], all_tokens)
 
     def test_a_growing_file_is_read_from_where_it_stopped(self):
         with self.no_procs:
@@ -208,12 +230,39 @@ class ListTests(Fixture):
         self.assertEqual(data['sessions'][0]['tool'], 'claude')        # running first
         self.assertEqual((data['counts']['running'], data['counts']['idle']), (1, 2))
 
+    def test_an_antigravity_session_is_listed_with_its_folder_tokens_and_running_process(self):
+        procs = [{'pid': 7171, 'kind': 'agy', 'user': 'gaia', 'cwd': '/', 'started_ts': time.time() - 3600,
+                  'started': None, 'cpu': 0.0, 'rss': 1, 'tty': 'pts/2', 'args': 'agy', 'headless': False, 'resume_id': None,
+                  'open_files': [str(self.agy_file)], 'config_dir': None, 'home': None}]
+        with mock.patch.object(ai, 'processes', return_value=procs):
+            data = ai.collect()
+        agy = self.by_tool(data)['agy']
+        self.assertEqual((agy['id'], agy['cwd'], agy['project']), (AGY_ID, '/srv/gaia-drive', 'gaia-drive'))   # from history.jsonl
+        self.assertEqual(agy['title'], 'Add a dark theme to the drive app')                  # without the request wrapper
+        self.assertEqual(agy['last']['text'], 'The drive app now has a dark theme.')
+        self.assertEqual(agy['process']['pid'], 7171)
+        # input_tokens includes the cached part: only the rest counts as input
+        self.assertEqual(agy['tokens'], {'input': 716, 'output': 164, 'cache_read': 2524, 'cache_write': 0,
+                                         'reasoning': 0, 'total': 3404})
+        self.assertEqual(agy['context'], 2000)
+        body = json.dumps(data)
+        for hidden in ('private reasoning', 'SECRET TOOL OUTPUT', 'system setup text', 'ADDITIONAL_METADATA'):
+            self.assertNotIn(hidden, body)
+
+    def test_an_antigravity_transcript_without_token_fields_still_lists(self):
+        plain = [{k: v for k, v in r.items() if not k.endswith('_tokens')} for r in agy_records()]
+        self.agy_file.write_text(''.join(json.dumps(r) + '\n' for r in plain))
+        with self.no_procs:
+            agy = self.by_tool(ai.collect())['agy']
+        self.assertEqual(agy['tokens']['total'], 0)
+        self.assertEqual(agy['last']['text'], 'The drive app now has a dark theme.')
+
     def test_the_limit_is_honoured_and_reports_more(self):
         with self.no_procs:
             data = ai.collect(limit=1)
         self.assertEqual(len(data['sessions']), 1)
         self.assertTrue(data['more'])
-        self.assertEqual(data['tokens']['today'] if data['tokens']['today'] else 5865, 5865)   # charts still count the rest
+        self.assertEqual(data['tokens']['today'] if data['tokens']['today'] else 9269, 9269)   # charts still count the rest
 
     def test_an_empty_or_broken_file_does_not_break_the_list(self):
         broken = self.home / '.claude' / 'projects' / '-tmp' / 'deadbeef-0000-0000-0000-000000000000.jsonl'
@@ -222,7 +271,7 @@ class ListTests(Fixture):
         (broken.parent / 'feedface-0000-0000-0000-000000000000.jsonl').write_text('')
         with self.no_procs:
             data = ai.collect()
-        self.assertEqual(data['counts']['total'], 5)
+        self.assertEqual(data['counts']['total'], 6)
         self.assertIn('Untitled session', [s['title'] for s in data['sessions']])
 
 
@@ -245,6 +294,11 @@ class SessionTests(Fixture):
         self.assertEqual([m['text'] for m in codex['messages']],
                          ['Make the leaf page work on phones', 'The layout now stacks on phones.'])   # each message once
         self.assertEqual(codex['resume'], f'cd /srv/gaia-leaf && codex resume {CODEX_ID}')
+        agy = ai.session('agy', AGY_ID)
+        self.assertEqual([m['text'] for m in agy['messages']],
+                         ['Add a dark theme to the drive app', 'The drive app now has a dark theme.'])
+        self.assertEqual(agy['resume'], f'cd /srv/gaia-drive && agy --conversation {AGY_ID}')
+        self.assertNotIn('view_file', json.dumps(agy))
 
     def test_unknown_tools_and_ids_are_refused_and_a_gone_file_is_none(self):
         for tool, sid in (('bash', CLAUDE_ID), ('claude', '..'), ('claude', 'a'), ('claude', '../../etc/passwd'), ('claude', None)):
@@ -261,7 +315,7 @@ class RequestTests(Fixture):
             listed = ats_remote.dispatch(None, {'kind': 'ai.sessions', 'limit': 5})
             opened = ats_remote.dispatch(None, {'kind': 'ai.session', 'tool': 'codex', 'id': CODEX_ID})
             gone = ats_remote.dispatch(None, {'kind': 'ai.session', 'tool': 'codex', 'id': '0000aaaa-gone'})
-        self.assertEqual(listed['counts']['total'], 3)
+        self.assertEqual(listed['counts']['total'], 4)
         self.assertEqual(opened['id'], CODEX_ID)
         self.assertEqual(gone, {'missing': True})
         json.dumps(listed); json.dumps(opened)                          # JSON-safe (no sets left from the token reader)
@@ -300,15 +354,21 @@ class ProcessTests(unittest.TestCase):
             self.make(root, 101, ['/home/gaia/.local/share/claude/versions/2.1.0'], 'claude', ppid=100)
             self.make(root, 200, ['codex', 'exec', 'resume', CODEX_ID], 'codex', fds=['/data/codex/sessions/x/rollout-a.jsonl', '/dev/null'])
             self.make(root, 300, ['vim', 'claude.md'], 'vim')
+            self.make(root, 400, ['/home/gaia/.local/bin/agy', '--conversation', AGY_ID], 'agy',
+                      fds=[f'/h/.gemini/antigravity-cli/presence/{AGY_ID}.lock', '/h/.gemini/antigravity-cli/other.lock'])
             with mock.patch.object(ai, 'PROC', str(root)):
                 found = {p['pid']: p for p in ai.processes()}
-        self.assertEqual(set(found), {100, 200})                         # the claude child folds into its node wrapper
+        self.assertEqual(set(found), {100, 200, 400})                         # the claude child folds into its node wrapper
         claude, codex = found[100], found[200]
         self.assertEqual((claude['kind'], claude['resume_id'], claude['cwd']), ('claude', CLAUDE_ID, '/srv/app'))
         self.assertEqual(claude['rss'], 2 * 25 * os.sysconf('SC_PAGE_SIZE'))
         self.assertEqual((codex['kind'], codex['resume_id'], codex['headless']), ('codex', CODEX_ID, True))
         self.assertEqual(codex['open_files'], ['/data/codex/sessions/x/rollout-a.jsonl'])
         self.assertEqual(codex['config_dir'], '/data/codex')
+        self.assertEqual(found[400]['kind'], 'agy')
+        self.assertEqual(found[400]['resume_id'], AGY_ID)
+        logs = f'/h/.gemini/antigravity-cli/brain/{AGY_ID}/.system_generated/logs'
+        self.assertEqual(found[400]['open_files'], [f'{logs}/transcript.jsonl', f'{logs}/transcript_full.jsonl'])
         self.assertGreaterEqual(claude['cpu'], 0)
 
     def test_processes_are_told_apart_by_their_command_line(self):
@@ -317,6 +377,8 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(c('2.1.0', ['/home/gaia/.local/share/claude/versions/2.1.0'], '/home/gaia/.local/share/claude/versions/2.1.0'), 'claude')
         self.assertEqual(c('node', ['node', '/usr/lib/node_modules/@openai/codex/bin/codex.js'], ''), 'codex')
         self.assertEqual(c('codex-x86_64-unknown-linux-musl', ['/x/codex-x86_64-unknown-linux-musl'], ''), 'codex')
+        self.assertEqual(c('agy', ['agy', '-r', AGY_ID], '/home/gaia/.local/bin/agy'), 'agy')
+        self.assertIsNone(c('vim', ['vim', 'agy.txt'], ''))
         for name, argv in (('vim', ['vim', 'claude.md']), ('node', ['node', 'server.js']), ('python3', ['python3', 'codex.py']),
                            ('grep', ['grep', 'claude']), ('bash', ['bash', '-c', 'claude'])):
             self.assertIsNone(c(name, argv, ''), argv)

@@ -1,4 +1,4 @@
-"""Claude Code and Codex sessions started from the Monitor and kept alive by ATS on this server.
+"""Claude Code, Codex and Antigravity (agy) sessions started from the Monitor and kept alive by ATS on this server.
 
 A session started here runs inside a detached tmux session of its own, on a tmux server private to ATS (a socket under
 the AI user's home, ~/.ats-ai/tmux.sock), as the AI user (ATS_AI_USER, else the terminal user, never root unless
@@ -25,8 +25,9 @@ import shutil
 import subprocess
 import time
 
-TOOLS = ('claude', 'codex')
-NAME = re.compile(r'ai-(claude|codex)-[0-9a-f]{8}\Z')
+TOOLS = ('claude', 'codex', 'agy')             # agy: Google's Antigravity CLI
+NAME = re.compile(r'ai-(claude|codex|agy)-[0-9a-f]{8}\Z')
+LABELS = {'claude': 'Claude Code', 'codex': 'Codex', 'agy': 'Antigravity (agy)'}
 RESUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{3,79}\Z')
 PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 STATE_DIR = '.ats-ai'
@@ -56,6 +57,9 @@ set -g bell-action none
 set -g visual-bell off
 set -g exit-empty on
 '''
+
+
+RESUME_ARGS = {'claude': ['--resume'], 'codex': ['resume'], 'agy': ['--conversation']}
 
 
 class LaunchError(ValueError):
@@ -106,7 +110,7 @@ def _candidates(tool, entry):
     home = entry.pw_dir
     dirs = [os.path.join(home, '.local', 'bin'), os.path.join(home, '.claude', 'local'), os.path.join(home, '.npm-global', 'bin'),
             os.path.join(home, '.bun', 'bin'), os.path.join(home, '.volta', 'bin'), os.path.join(home, '.cargo', 'bin'),
-            os.path.join(home, 'bin')]
+            os.path.join(home, 'bin'), os.path.join(home, '.antigravity', 'bin'), os.path.join(home, '.gemini', 'antigravity-cli', 'bin')]
     nvm = sorted(glob.glob(os.path.join(home, '.nvm', 'versions', 'node', '*', 'bin')), reverse=True)
     return dirs + nvm + PATH.split(':') + ['/opt/homebrew/bin', '/snap/bin']
 
@@ -231,7 +235,8 @@ def launch_info():
     if not tmux_bin():
         info['reason'] = 'tmux is not installed on this server; install it (sudo apt install tmux) to start sessions here'
     elif not any(info['tools'].values()):
-        info['reason'] = f'Neither claude nor codex was found for {entry.pw_name}; install one, or set ATS_AI_CLAUDE_BIN / ATS_AI_CODEX_BIN'
+        info['reason'] = (f'None of claude, codex or agy was found for {entry.pw_name}; install one, or set '
+                          'ATS_AI_CLAUDE_BIN / ATS_AI_CODEX_BIN / ATS_AI_AGY_BIN')
     else:
         info['available'] = True
     return info
@@ -286,7 +291,7 @@ def start(tool, cwd=None, resume=None, rows=40, cols=120):
     if _off(os.environ.get('ATS_AI_LAUNCH')):
         raise LaunchError('Starting sessions is turned off on this server (ATS_AI_LAUNCH=off)')
     if tool not in TOOLS:
-        raise LaunchError('Choose Claude Code or Codex')
+        raise LaunchError('Choose Claude Code, Codex or Antigravity')
     if resume is not None and (not isinstance(resume, str) or not RESUME.match(resume)):
         raise LaunchError('That is not a session id that can be resumed')
     rows = rows if isinstance(rows, int) and not isinstance(rows, bool) and 5 <= rows <= 500 else 40
@@ -301,7 +306,7 @@ def start(tool, cwd=None, resume=None, rows=40, cols=120):
         raise LaunchError(f'{len(running)} sessions started from the Monitor are already running here (limit {max_sessions()}); close one first')
     conf = _prepare(entry)
     name = f'ai-{tool}-{secrets.token_hex(4)}'
-    argv = [program] + ((['--resume', resume] if tool == 'claude' else ['resume', resume]) if resume else [])
+    argv = [program] + (RESUME_ARGS[tool] + [resume] if resume else [])
     env = _env(entry, [os.path.dirname(program)])
     inner = 'exec ' + shlex.join(['env'] + [f'{k}={v}' for k, v in env.items() if k != 'TERM'] + argv)
     command = _tmux(entry, 'new-session', '-d', '-s', name, '-x', str(cols), '-y', str(rows), '-c', cwd, inner, conf=conf)

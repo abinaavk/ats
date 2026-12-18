@@ -1,19 +1,25 @@
-"""Claude Code and Codex sessions on this host, for the Monitor's AI Sessions tab.
+"""Claude Code, Codex and Antigravity (agy) sessions on this host, for the Monitor's AI Sessions tab.
 
 Read-only, standard library only, Linux /proc for processes. The Monitor imports this module for the server it runs on
 and asks every Global for the same data with the signed `ai.sessions` / `ai.session` requests (ats_remote.py), so each
 server reads its own files and only summaries cross the network.
 
-Both tools keep every session as a JSON Lines file:
+Every tool keeps each session as a JSON Lines file:
 
 * Claude Code: <config>/projects/<folder with every non-alphanumeric character turned into "-">/<session id>.jsonl,
   where <config> is ~/.claude or $CLAUDE_CONFIG_DIR. Sub-agent transcripts (agent-*.jsonl) are left out.
 * Codex: <home>/sessions/YYYY/MM/DD/rollout-<time>-<session id>.jsonl (and archived_sessions/), where <home> is ~/.codex
   or $CODEX_HOME. Both the current format (session_meta / response_item / event_msg records) and the older one (a bare
   meta object followed by bare items) are read.
+* Antigravity CLI (agy, Google): ~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/logs/transcript.jsonl
+  (transcript_full.jsonl when that is the only one), step records with source / type / content. The working folder is
+  not in the transcript: it comes from the prompt index ~/.gemini/antigravity-cli/history.jsonl ({workspace,
+  conversationId}). A running agy holds presence/<conversation id>.lock open, which ties the process to its file.
+  agy's own conversation store (conversations/*.db) is left alone.
 
 Token use: Claude Code writes `usage` on assistant records (one API reply can span several records with the same message
-id; each reply is counted once). Codex writes cumulative `token_count` events. Both are read incrementally, so a growing
+id; each reply is counted once). Codex writes cumulative `token_count` events. agy writes input_tokens / cache_read_tokens / output_tokens on its
+replies when it records them at all. All are read incrementally, so a growing
 session costs only its new bytes. Daily totals use this host's local date.
 
 Only summaries are listed. A session's messages are read when it is opened, text only: tool calls show their name, tool
@@ -31,7 +37,9 @@ import socket
 import threading
 import time
 
-TOOLS = ('claude', 'codex')
+TOOLS = ('claude', 'codex', 'agy')
+AGY_DIR = os.path.join('.gemini', 'antigravity-cli')
+AGY_FILES = ('transcript.jsonl', 'transcript_full.jsonl')
 HEAD_BYTES = 256 * 1024          # enough for the first prompt and the session's metadata
 TAIL_BYTES = 512 * 1024          # enough for the last message of almost every session
 DETAIL_BYTES = 3 * 1024 * 1024   # read for an opened session
@@ -143,6 +151,7 @@ def roots(extra=()):
     for home, user in _homes().items():
         add('claude', os.path.join(home, '.claude'), user)
         add('codex', os.path.join(home, '.codex'), user)
+        add('agy', os.path.join(home, AGY_DIR), user)
     if os.environ.get('CLAUDE_CONFIG_DIR'):
         add('claude', os.environ['CLAUDE_CONFIG_DIR'], None)
     if os.environ.get('CODEX_HOME'):
@@ -160,6 +169,12 @@ def session_files(found_roots):
         if tool == 'claude':
             paths = [(p, False) for p in glob.glob(os.path.join(base, 'projects', '*', '*.jsonl'))
                      if not os.path.basename(p).startswith('agent-')]
+        elif tool == 'agy':
+            paths = []
+            for logs in glob.glob(os.path.join(base, 'brain', '*', '.system_generated', 'logs')):
+                found = next((os.path.join(logs, n) for n in AGY_FILES if os.path.isfile(os.path.join(logs, n))), None)
+                if found:
+                    paths.append((found, False))
         else:
             paths = [(p, False) for p in glob.glob(os.path.join(base, 'sessions', '**', 'rollout-*.jsonl'), recursive=True)]
             paths += [(p, True) for p in glob.glob(os.path.join(base, 'archived_sessions', '**', 'rollout-*.jsonl'), recursive=True)]
@@ -178,6 +193,8 @@ def file_id(tool, path):
     name = os.path.basename(path)
     if tool == 'claude':
         return name[:-6]
+    if tool == 'agy':                       # brain/<id>/.system_generated/logs/transcript.jsonl
+        return os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
     found = _CODEX_FILE_ID.search(name)
     return found.group(1) if found else name[:-6]
 
@@ -297,9 +314,77 @@ def codex_uses_events(records):
                and r['payload'].get('type') in ('user_message', 'agent_message') for r in records)
 
 
+_AGY_REQUEST = re.compile(r'<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>|$)', re.S)
+
+
+def _agy_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return '\n'.join(t for t in (_agy_text(v) for v in value) if t)
+    if isinstance(value, dict):
+        return _agy_text(value.get('text') or value.get('content') or '')
+    return ''
+
+
+def agy_message(record):
+    kind, source = record.get('type'), record.get('source')
+    if kind == 'USER_INPUT' and source in ('USER_EXPLICIT', None):
+        text = _agy_text(record.get('content')).strip()
+        wrapped = _AGY_REQUEST.search(text)
+        if wrapped:
+            text = wrapped.group(1)
+        text = re.split(r'<ADDITIONAL_METADATA>', text)[0].strip()
+        return {'role': 'user', 'text': text, 'tools': [], 'at': record.get('created_at')} if text else None
+    if kind == 'PLANNER_RESPONSE' and source in ('MODEL', None):
+        text = _agy_text(record.get('content')).strip()
+        tools = [str(c.get('name') or 'tool')[:60] for c in record.get('tool_calls') or [] if isinstance(c, dict)]
+        if not text and not tools:
+            return None
+        return {'role': 'assistant', 'text': text, 'tools': tools, 'at': record.get('created_at'), 'model': record.get('model')}
+    return None
+
+
+_agy_index_cache, _agy_index_lock = {}, threading.Lock()
+AGY_INDEX_BYTES = 4 * 1024 * 1024
+
+
+def agy_index(root):
+    """conversation id -> {'cwd', 'prompt'} from agy's prompt history (root/history.jsonl), newest entry kept."""
+    path = os.path.join(root, 'history.jsonl')
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    stamp = (st.st_mtime, st.st_size)
+    with _agy_index_lock:
+        hit = _agy_index_cache.get(path)
+        if hit and hit[0] == stamp:
+            return hit[1]
+    index = {}
+    try:
+        records, _ = read_tail(path, st.st_size, AGY_INDEX_BYTES)
+    except OSError:
+        records = []
+    for r in records:
+        cid = r.get('conversationId')
+        if not isinstance(cid, str) or not cid:
+            continue
+        item = index.setdefault(cid, {'cwd': None, 'prompt': None})
+        if isinstance(r.get('workspace'), str) and r['workspace']:
+            item['cwd'] = r['workspace']
+        if isinstance(r.get('display'), str) and r['display'].strip() and not item['prompt']:
+            item['prompt'] = r['display']
+    with _agy_index_lock:
+        _agy_index_cache[path] = (stamp, index)
+    return index
+
+
 def messages(tool, records):
     if tool == 'claude':
         found = [claude_message(r) for r in records]
+    elif tool == 'agy':
+        found = [agy_message(r) for r in records]
     else:
         use_events = codex_uses_events(records)
         found = [codex_message(r, use_events) for r in records]
@@ -323,6 +408,11 @@ def _meta(tool, records, meta):
             message = r.get('message')
             if r.get('type') == 'assistant' and isinstance(message, dict) and message.get('model') and message['model'] != '<synthetic>':
                 meta['model'] = message['model']                  # the newest model wins
+        elif tool == 'agy':
+            if r.get('created_at') and not meta.get('started'):
+                meta['started'] = r['created_at']
+            if isinstance(r.get('model'), str) and r['model']:
+                meta['model'] = r['model']
         else:
             payload = r.get('payload') if isinstance(r.get('payload'), dict) else None
             if r.get('type') == 'session_meta' and payload:
@@ -420,8 +510,23 @@ def _codex_usage(state, record):
         state['window'] = info['model_context_window']
 
 
+def _agy_usage(state, record):
+    if record.get('type') != 'PLANNER_RESPONSE':
+        return
+    sent, cached = _num(record.get('input_tokens')), _num(record.get('cache_read_tokens'))
+    counts = {'input': max(0, sent - cached), 'cache_read': cached, 'output': _num(record.get('output_tokens')),
+              'cache_write': _num(record.get('cache_write_tokens'))}
+    if not any(counts.values()):
+        return
+    state['replies'] += 1
+    model = record.get('model') if isinstance(record.get('model'), str) else None
+    _add(state, parse_time(record.get('created_at')), model, counts)
+    state['context'] = max(sent, cached) + counts['cache_write']
+
+
 _token_cache, _token_lock = {}, threading.Lock()
-_USAGE_MARK = {'claude': b'"usage"', 'codex': b'token_count'}
+_USAGE_MARK = {'claude': b'"usage"', 'codex': b'token_count', 'agy': b'output_tokens'}
+_USAGE = {'claude': _claude_usage, 'codex': _codex_usage, 'agy': _agy_usage}
 _MODEL_MARK = b'turn_context'
 
 
@@ -454,7 +559,7 @@ def tokens(entry):
                         except ValueError:
                             continue
                         if isinstance(record, dict):
-                            (_claude_usage if tool == 'claude' else _codex_usage)(state, record)
+                            _USAGE[tool](state, record)
                     state['offset'] += end + 1
                     handle.seek(state['offset'])
         out = {'tokens': dict(state['tokens']), 'days': dict(state['days']), 'models': dict(state['models']),
@@ -488,6 +593,10 @@ def summarize(entry):
     first_prompt = next((m['text'] for m in first_messages if m['role'] == 'user' and m['text']), '')
     last = next((m for m in reversed(last_messages) if m['text'] or m['tools']), None)
     last_text = next((m for m in reversed(last_messages) if m['text']), None)
+    if tool == 'agy':
+        known = agy_index(entry['root']).get(file_id(tool, path)) or {}
+        meta['cwd'] = meta.get('cwd') or known.get('cwd')
+        first_prompt = first_prompt or known.get('prompt') or ''
     cwd = meta.get('cwd') or ''
     title = meta.get('custom_title') or meta.get('summary') or first_prompt
     used = tokens(entry)
@@ -528,6 +637,8 @@ def classify(name, cmdline, exe):
     if first == 'codex' or name == 'codex' or re.match(r'codex-(x86_64|aarch64)', name) or (runtime and (
             second == 'codex' or '@openai/codex' in script)):
         return 'codex'
+    if first == 'agy' or name == 'agy' or os.path.basename(exe) == 'agy':
+        return 'agy'
     return None
 
 
@@ -544,6 +655,8 @@ def _flag_value(argv, names):
 def _resume_id(kind, argv):
     if kind == 'claude':
         return _flag_value(argv, ('--resume', '-r', '--session-id'))
+    if kind == 'agy':
+        return _flag_value(argv, ('--conversation', '-r'))
     for i, arg in enumerate(argv):                 # codex resume <id> / codex exec resume <id>
         if arg == 'resume' and i + 1 < len(argv) and _ID.match(argv[i + 1]):
             return argv[i + 1]
@@ -551,6 +664,8 @@ def _resume_id(kind, argv):
 
 
 PROC = '/proc'
+CONFIG_ENV = {'claude': 'CLAUDE_CONFIG_DIR', 'codex': 'CODEX_HOME'}
+HOME_DIR = {'claude': '.claude', 'codex': '.codex', 'agy': AGY_DIR}
 _cpu_seen = {}        # (pid, start ticks) -> (cpu ticks, monotonic time) for CPU use since the previous scan
 
 
@@ -616,7 +731,9 @@ def _environ_value(pid, key):
     return None
 
 
-def _open_jsonl(pid):
+def _open_jsonl(pid, kind='codex'):
+    """Session files a process has open: Codex keeps its rollout open; agy holds presence/<id>.lock, which names its
+    transcript."""
     folder = os.path.join(PROC, str(pid), 'fd')
     try:
         names = os.listdir(folder)
@@ -625,8 +742,13 @@ def _open_jsonl(pid):
     found = []
     for fd in names:
         target = _link(os.path.join(folder, fd))
-        if target.endswith('.jsonl'):
+        if kind == 'codex' and target.endswith('.jsonl'):
             found.append(target)
+        elif kind == 'agy' and target.endswith('.lock') and os.path.basename(os.path.dirname(target)) == 'presence':
+            root, cid = os.path.dirname(os.path.dirname(target)), os.path.basename(target)[:-5]
+            if _ID.match(cid):
+                logs = os.path.join(root, 'brain', cid, '.system_generated', 'logs')
+                found += [os.path.realpath(os.path.join(logs, n)) for n in AGY_FILES]
     return found
 
 
@@ -673,8 +795,8 @@ def processes():
                 cpu += 100.0 * member['ticks'] / hz / age if age > 0 else 0.0
             _cpu_seen[key] = (member['ticks'], now)
             rss += member['rss']
-            if info['kind'] == 'codex':
-                open_files += _open_jsonl(member['pid'])
+            if info['kind'] in ('codex', 'agy'):
+                open_files += _open_jsonl(member['pid'], info['kind'])
         argv = info['argv']
         started = boot + info['start'] / hz if boot else 0
         out.append({
@@ -685,7 +807,7 @@ def processes():
             'args': one_line(' '.join([os.path.basename(argv[0])] + argv[1:]) if argv else '', 200),
             'headless': any(a in ('-p', '--print') for a in argv) or (len(argv) > 1 and argv[1] == 'exec'),
             'resume_id': _resume_id(info['kind'], argv), 'open_files': open_files,
-            'config_dir': _environ_value(pid, 'CLAUDE_CONFIG_DIR' if info['kind'] == 'claude' else 'CODEX_HOME'),
+            'config_dir': _environ_value(pid, CONFIG_ENV[info['kind']]) if CONFIG_ENV.get(info['kind']) else None,
             'home': _home_of(info['user']),
         })
     for key in list(_cpu_seen):
@@ -736,7 +858,7 @@ def _process_roots(procs):
         if p['config_dir']:
             extra.append((p['kind'], p['config_dir'], p['user']))
         elif p['home']:
-            extra.append((p['kind'], os.path.join(p['home'], '.claude' if p['kind'] == 'claude' else '.codex'), p['user']))
+            extra.append((p['kind'], os.path.join(p['home'], HOME_DIR[p['kind']]), p['user']))
     return extra
 
 
@@ -804,7 +926,8 @@ def collect(limit=DEFAULT_LIMIT):
     chart = [day_of(now - i * 86400) for i in range(DAYS - 1, -1, -1)]
     counts = {'running': sum(s['status'] == 'running' for s in sessions), 'idle': sum(s['status'] == 'idle' for s in sessions),
               'today': sum(f['mtime'] >= midnight for f in files), 'total': len(files),
-              'claude': sum(f['tool'] == 'claude' for f in files), 'codex': sum(f['tool'] == 'codex' for f in files)}
+              'claude': sum(f['tool'] == 'claude' for f in files), 'codex': sum(f['tool'] == 'codex' for f in files),
+              'agy': sum(f['tool'] == 'agy' for f in files)}
     notes = []
     if procs is None:
         notes.append('This server has no /proc, so running sessions are guessed from recent writes.')
@@ -878,7 +1001,8 @@ def find_file(tool, session_id):
 
 
 def resume_command(tool, session_id, cwd):
-    run = f'claude --resume {session_id}' if tool == 'claude' else f'codex resume {session_id}'
+    run = {'claude': f'claude --resume {session_id}', 'codex': f'codex resume {session_id}',
+           'agy': f'agy --conversation {session_id}'}[tool]
     return f'cd {shlex.quote(cwd)} && {run}' if cwd else run
 
 

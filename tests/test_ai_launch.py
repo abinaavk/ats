@@ -93,6 +93,10 @@ class TmuxTests(Base):
         self.assertEqual(launch.list_managed()[0]['resume'], sid)
         claude = launch.start('claude', None, resume=sid)['name']
         self.assertIn(f'started in {self.home} args:--resume {sid}', self.capture(claude))
+        agy = launch.start('agy', str(self.project), resume=sid)['name']
+        self.assertRegex(agy, r'^ai-agy-[0-9a-f]{8}$')
+        self.assertIn(f'fake agy started in {self.project} args:--conversation {sid}', self.capture(agy))
+        self.assertIn(('agy', sid), [(m['tool'], m['resume']) for m in launch.list_managed()])
 
     def test_the_limit_and_bad_input_are_refused_before_anything_runs(self):
         with mock.patch.dict(os.environ, {'ATS_AI_MAX': '1'}):
@@ -206,9 +210,9 @@ class ScopeTests(Base):
             info = launch.launch_info()
             self.assertFalse(info['available'])
             self.assertIn('tmux', info['reason'])
-        with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': '/nope', 'ATS_AI_CODEX_BIN': '/nope'}), \
+        with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': '/nope', 'ATS_AI_CODEX_BIN': '/nope', 'ATS_AI_AGY_BIN': '/nope'}), \
              mock.patch.object(launch, 'tmux_bin', return_value='/usr/bin/tmux'):
-            self.assertIn('Neither claude nor codex', launch.launch_info()['reason'])
+            self.assertIn('None of claude, codex or agy', launch.launch_info()['reason'])
 
     def test_tools_are_found_where_installers_put_them(self):
         with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': ''}):

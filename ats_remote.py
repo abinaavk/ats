@@ -118,7 +118,7 @@ def dispatch(store, data, authenticated=None):
         except ats_ai_launch.LaunchError as exc:
             raise PublicError(str(exc)[:300]) from None
     if kind in ('ai.sessions', 'ai.session'):
-        # Claude Code and Codex sessions on this server, for the Monitor's AI Sessions tab: summaries, or one session's
+        # Claude Code, Codex and Antigravity (agy) sessions on this server, for the Monitor's AI Sessions tab: summaries, or one session's
         # latest messages as masked, clipped text. Read-only; ATS's own reader, so no Monitor companion is needed.
         import ats_ai_sessions
         try:
