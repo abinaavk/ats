@@ -286,3 +286,41 @@ class ScopeTests(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Fixes from the code review: the useful end of a quit message survives, ai_scope works from the settings file, and
+    a dead pane that _settle never cleaned up does not linger."""
+
+    entry = type('E', (), {'pw_name': 'abi', 'pw_uid': 1000, 'pw_gid': 1000, 'pw_dir': '/home/abi'})()
+
+    def test_a_long_quit_message_keeps_its_last_line_within_the_relay_limit(self):
+        said = 'x' * 400 + ' / Invalid API key. Please run /login'
+        shown = subprocess.CompletedProcess([], 0, said + '\n', '')
+        with mock.patch.object(launch, '_dead', return_value='1'), mock.patch.object(launch, '_run', return_value=shown), \
+                mock.patch.object(launch, 'SETTLE', 0.01):
+            with self.assertRaises(launch.LaunchError) as caught:
+                launch._settle(self.entry, 'ai-claude-12345678', 'claude')
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), launch.MESSAGE_LIMIT)
+        self.assertTrue(message.startswith('Claude Code quit right after starting (exit code 1): …'))
+        self.assertTrue(message.endswith('Please run /login'))
+
+    def test_ai_scope_can_be_turned_off_in_the_settings_file(self):
+        os.environ.pop('ATS_AI_SCOPE', None)
+        with mock.patch.object(launch.os, 'geteuid', return_value=0), mock.patch.object(launch, '_settings', return_value={'ai_scope': False}):
+            self.assertIsNone(launch._scope_tool())
+
+    def test_an_old_dead_pane_is_closed_when_listing(self):
+        old = int(time.time()) - 3600
+        panes = f'ai-claude-12345678\t1\t{old}\t0\tclaude\t/p\t\t/p\t1\nai-codex-87654321\t2\t{old}\t0\tcodex\t/p\t\t/p\t0\n'
+        calls = []
+
+        def run(entry, argv):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, panes if 'list-panes' in argv else '', '')
+        with mock.patch.object(launch, 'tmux_bin', return_value='/usr/bin/tmux'), mock.patch.object(launch.os.path, 'exists', return_value=True), \
+                mock.patch.object(launch, '_run', side_effect=run):
+            found = launch.list_managed(self.entry)
+        self.assertEqual([f['name'] for f in found], ['ai-codex-87654321'])
+        self.assertTrue(any('kill-session' in c and '=ai-claude-12345678' in c for c in calls))

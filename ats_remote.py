@@ -1,5 +1,6 @@
 """Global management listener. Bind loopback behind an operator-managed TLS proxy."""
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ats_cluster as cluster
+
+log = logging.getLogger("ats.remote")
 
 SLOTS = threading.BoundedSemaphore(8)
 MISSING_MODULE = re.compile(r"No module named '([A-Za-z0-9_.]+)'")
@@ -242,6 +245,11 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(FAILED, {'ok': False, 'error': str(exc)})
         except (ValueError, OSError, subprocess.SubprocessError):
             self.reply(FAILED, {'ok': False, 'error': 'Global operation failed'})
+        except Exception:
+            # Anything else (a KeyError in a collector, say) must still get an answer: without one the connection is dropped
+            # and the Local can only report "unreachable through its tunnel" and count a failed probe.
+            log.exception('Signed request failed')
+            self.reply(FAILED, {'ok': False, 'error': 'Global operation failed unexpectedly; see the ATS journal on this server'})
         finally:
             if acquired:
                 SLOTS.release()

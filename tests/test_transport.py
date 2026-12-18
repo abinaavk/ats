@@ -189,6 +189,15 @@ class GlobalListenerTests(unittest.TestCase):
         self.assertNotIn('Traceback', data['error'])
         self.assertNotIn(self.node['secret'], json.dumps(data))
 
+    def test_an_unexpected_error_still_gets_an_answer(self):
+        import ats_remote
+        body = json.dumps({'kind': 'status'}).encode()
+        with patch.object(ats_remote, 'dispatch', side_effect=KeyError('cpu')), self.assertLogs('ats.remote', 'ERROR'):
+            status, data = self.post(c.signed_headers(self.node['secret'], self.node['id'], body), body)
+        self.assertEqual(status, 422)
+        self.assertIn('failed unexpectedly', data['error'])
+        self.assertNotIn('cpu', data['error'])          # no internals in the reply
+
     def test_unknown_adapter_failure_is_generic_and_adapter_absence_is_actionable(self):
         adapter = self.root / 'remote_host.py'
         adapter.write_text('import sys\nsys.stderr.write("password=hunter2\\n")\nsys.exit(3)\n')

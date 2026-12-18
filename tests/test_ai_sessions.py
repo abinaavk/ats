@@ -415,3 +415,33 @@ class ProcessTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TokenMemoryTests(unittest.TestCase):
+    """The daemon keeps token state per session file; it must not grow without bound."""
+
+    def test_repeated_reply_ids_are_still_counted_once_with_a_bounded_memory(self):
+        state = ai._blank_tokens()
+        record = lambda i: {'type': 'assistant', 'timestamp': '2026-12-18T10:00:00Z',
+                            'message': {'id': f'msg_{i}', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}
+        for i in range(ai.RECENT_IDS * 3):
+            ai._claude_usage(state, record(i))
+            ai._claude_usage(state, record(i))           # the same reply written again (one per content block)
+        self.assertEqual(state['replies'], ai.RECENT_IDS * 3)
+        self.assertLessEqual(len(state['ids']), ai.RECENT_IDS)
+
+    def test_files_that_left_the_history_window_are_forgotten(self):
+        import tempfile, time as _time
+        folder = tempfile.mkdtemp()
+        now = _time.time()
+        files = []
+        for n in range(3):
+            path = os.path.join(folder, f's{n}.jsonl')
+            with open(path, 'w') as handle:
+                handle.write('{"type":"assistant","timestamp":"2026-12-18T10:00:00Z","message":{"id":"m%d","usage":{"input_tokens":5}}}\n' % n)
+            files.append({'path': path, 'tool': 'claude', 'size': os.path.getsize(path), 'mtime': now})
+        with ai._token_lock:
+            ai._token_cache['/gone/old.jsonl'] = ai._blank_tokens()
+        ai._history(files, now)
+        self.assertNotIn('/gone/old.jsonl', ai._token_cache)
+        self.assertTrue(all(f['path'] in ai._token_cache for f in files))

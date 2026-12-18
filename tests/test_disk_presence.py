@@ -117,3 +117,15 @@ class DoctorTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class NetworkShareTests(unittest.TestCase):
+    def test_a_mounted_network_share_is_listed_but_never_measured(self):
+        from unittest import mock
+        mounts = [{'path': '/mnt/nas', 'source': '', 'fstype': 'nfs4', 'mounted': True},
+                  {'path': '/mnt/data', 'source': 'UUID=ab', 'fstype': 'ext4', 'mounted': True}]
+        with mock.patch.object(ats_status, 'expected_mounts', return_value=mounts), \
+                mock.patch.object(ats_status, 'disks', return_value=[]) as disks:
+            data = ats_status.collect()
+        self.assertEqual(disks.call_args.args[0], ('/mnt/data',))            # a dead NFS server cannot hang statvfs here
+        self.assertEqual([m['path'] for m in data['metrics']['mounts']], ['/mnt/nas', '/mnt/data'])

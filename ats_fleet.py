@@ -189,7 +189,8 @@ def watches(entry, name, data, watch, quiet=lambda key: False):
         found.append(('warn', f"{name}: {len(new)} failed service{'s' if len(new) != 1 else ''}: " + ', '.join(new[:5]) + (f' and {len(new) - 5} more' if len(new) > 5 else '')))
     if gone:
         found.append(('recovered', f"{name}: no longer failed: " + ', '.join(gone[:5])))
-    seen['units'] = units
+    # A muted unit is not remembered as announced, so it is announced if it is still failed when its mute ends.
+    seen['units'] = [u for u in units if u in seen['units'] or not quiet('unit:' + u)]
     alerts = {a['key']: a for a in data.get('alerts') or [] if a.get('kind') in watch['kinds']}
     for key, alert in alerts.items():
         if key not in seen['alerts']:
@@ -235,6 +236,22 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         events.append(dict({'at': now, 'server_id': server_id, 'name': name, 'kind': kind, 'message': message}, **({'muted': True} if quiet else {})))
         if not quiet:
             announcements.append((kind, name, message))
+        # The finders remember what they announced, so a warning muted for 1h would otherwise never be sent at all.
+        # Hold it until its mute ends (then send it, below) or the issue clears.
+        listed = [keys] if isinstance(keys, str) else list(keys or [])
+        entry = state.get(server_id)
+        if entry is not None and listed:
+            held = [h for h in entry.get('held', []) if not set(h['keys']) & set(listed)]
+            if quiet and kind == 'warn':
+                held.append({'keys': listed, 'tone': tone, 'name': name, 'message': message})
+            entry['held'] = held[-50:]
+
+    def release_held():
+        for server_id, entry in state.items():
+            due = [h for h in entry.get('held', []) if not ats_mutes.muted(mutes, server_id, h['keys'], h['tone'])]
+            entry['held'] = [h for h in entry.get('held', []) if h not in due]
+            for h in due:
+                record('warn', server_id, h['name'], 'Still unresolved now that its mute has ended: ' + h['message'], h['keys'], h['tone'])
 
     def forget_fixed(server_id, data, down=False):
         """End the "until fixed" mutes of issues this watcher can see and that are gone."""
@@ -303,6 +320,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
                 forget_fixed(sid, None, down=True)
     for gone in set(state) - seen:
         del state[gone]
+    release_held()
     store.kv_set('fleet_state', state)
     store.kv_set('fleet_events', events[-MAX_EVENTS:])
     if announcements and any(config['enabled'].values()):

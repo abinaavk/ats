@@ -271,6 +271,11 @@ class SignedChannelTests(TerminalBase):
             status, data = self.call({'kind': 'term.open'})
         self.assertEqual(status, 422)
         self.assertIn('Disabled', data['error'])
+        # "off" covers attaching to an AI session as well: that is an interactive terminal too.
+        with patch.dict(os.environ, {'ATS_TERMINAL': 'off'}), patch('ats_ai_launch.attach') as attach:
+            status, data = self.call({'kind': 'term.open', 'target': 'ai', 'name': 'ats-claude-1'})
+        self.assertEqual((status, 'Disabled' in data['error']), (422, True))
+        attach.assert_not_called()
 
 
 if __name__ == '__main__':

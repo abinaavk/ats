@@ -113,6 +113,8 @@ def disks(extra=()):
 
 
 # Filesystems in /etc/fstab that are not disks someone plugged in: never reported as missing.
+# Network filesystems: a dead server can block stat/statvfs forever, so their space is never measured (mounted-or-not still is).
+NETWORK_FS = {'nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', 'sshfs', 'fuse.sshfs', 'glusterfs', 'fuse.glusterfs', 'ceph', 'fuse.ceph', '9p', 'davfs', 'fuse.rclone', 'afs'}
 NOT_DISKS = {'swap', 'none', 'ignore', 'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'cgroup', 'cgroup2', 'efivarfs', 'securityfs',
              'debugfs', 'tracefs', 'pstore', 'bpf', 'configfs', 'fusectl', 'hugetlbfs', 'mqueue', 'ramfs', 'squashfs', 'overlay', 'autofs'}
 _SOURCE = re.compile(r'(UUID|LABEL|PARTUUID|PARTLABEL)=[A-Za-z0-9._ -]{1,64}|/dev/[A-Za-z0-9/._-]{1,80}')
@@ -278,6 +280,11 @@ def _text(path):
         return ''
 
 
+def _sensor_number(path):
+    found = re.search(r'\d+', path.name)
+    return (int(found.group()) if found else 0, path.name)
+
+
 def cpu_temperature(root='/sys/class'):
     """The CPU's own temperature: the whole package on Intel (coretemp "Package id 0"), Tctl/Tdie on AMD, the CPU zone on
     ARM boards; plus each core and the limits the chip itself reports (high, critical) when it has them. A motherboard
@@ -288,7 +295,7 @@ def cpu_temperature(root='/sys/class'):
         if name not in CPU_HWMON:
             continue
         readings = []
-        for source in sorted(hw.glob('temp*_input')):
+        for source in sorted(hw.glob('temp*_input'), key=_sensor_number):     # temp2 before temp10, so cores stay in order
             prefix = source.name[:-len('_input')]
             value = _celsius(source)
             if value is not None:
@@ -296,7 +303,8 @@ def cpu_temperature(root='/sys/class'):
                                  'high': _celsius(hw / f'{prefix}_max'), 'critical': _celsius(hw / f'{prefix}_crit')})
         if not readings:
             continue
-        main = next((r for r in readings if r['label'].startswith(('Package', 'Tctl', 'Tdie'))), None) or max(readings, key=lambda r: r['celsius'])
+        # Tdie before Tctl: on AMD chips that report both, Tctl carries a fan-curve offset (up to 27 °C on some Ryzen/Threadripper).
+        main = next((r for label in ('Package', 'Tdie', 'Tctl') for r in readings if r['label'].startswith(label)), None) or max(readings, key=lambda r: r['celsius'])
         return {'celsius': round(main['celsius'], 1), 'high': main['high'], 'critical': main['critical'], 'sensor': name,
                 'cores': [round(r['celsius'], 1) for r in readings if r['label'].startswith('Core')][:64]}
     for zone in sorted(base.glob('thermal/thermal_zone*')):
@@ -320,7 +328,9 @@ def uptime():
         return None
 
 
-UNIT = __import__('re').compile(r'[A-Za-z0-9@_.:-]{1,100}\.(service|socket|timer|mount)\Z')
+# systemd escapes characters in path-based names (mnt-my\x2ddisk.mount), so a backslash is part of a real unit name.
+UNIT_NAME = r'[A-Za-z0-9@_.:\\-]{1,200}\.(service|socket|timer|mount|automount|swap|path|target|slice|scope|device)'
+UNIT = __import__('re').compile(UNIT_NAME + r'\Z')
 
 
 def failed_units(runner=subprocess.run, limit=20):
@@ -368,5 +378,5 @@ def collect(adapter=None, storage=(), ops_db=None):
             'alerts': ops_alerts(ops_db),
             'ats': repo_info(checkout), 'companion': repo_info(companion) if companion else {'available': False},
             'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'temperature_c': cpu['celsius'] if cpu else None, 'cpu_temp': cpu,
-                        'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted']))), 'mounts': mounts,
+                        'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted'] and m['fstype'] not in NETWORK_FS))), 'mounts': mounts,
                         'smart': smart_health()}}
