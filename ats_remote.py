@@ -70,7 +70,7 @@ def dispatch(store, data, authenticated=None):
         import ats_terminal
         terminal, reason = ats_terminal.available()
         return {'server_id': store.node()['id'], 'role': 'global', 'terminal': terminal, 'terminal_reason': reason,
-                'management_ready': Path(os.environ.get('ATS_MONITOR_ADAPTER', '')).is_file()}
+                'management_ready': Path(os.environ.get('ATS_MONITOR_ADAPTER', '')).is_file(), 'ai_sessions': True, 'ai_launch': True}
     if kind == 'revoke':
         with store.db() as db:
             current = authenticated or store.node()
@@ -109,6 +109,28 @@ def dispatch(store, data, authenticated=None):
             raise PublicError('Monitor host adapter is not configured on this Global server; '
                               'run "server setup --apply" on it')
         return execute([sys.executable, adapter], data)
+    if kind in ('ai.start', 'ai.stop'):
+        import ats_ai_launch
+        try:
+            if kind == 'ai.start':
+                return ats_ai_launch.start(data.get('tool'), data.get('cwd'), data.get('resume'), data.get('rows', 40), data.get('cols', 120))
+            return ats_ai_launch.stop(data.get('name'))
+        except ats_ai_launch.LaunchError as exc:
+            raise PublicError(str(exc)[:300]) from None
+    if kind in ('ai.sessions', 'ai.session'):
+        # Claude Code, Codex and Antigravity (agy) sessions on this server, for the Monitor's AI Sessions tab: summaries, or one session's
+        # latest messages as masked, clipped text. Read-only; ATS's own reader, so no Monitor companion is needed.
+        import ats_ai_sessions
+        try:
+            if kind == 'ai.sessions':
+                limit = data.get('limit', ats_ai_sessions.DEFAULT_LIMIT)
+                if not isinstance(limit, int) or isinstance(limit, bool):
+                    raise ValueError('limit must be a whole number')
+                return ats_ai_sessions.collect(limit)
+            found = ats_ai_sessions.session(data.get('tool'), data.get('id'))
+            return found if found is not None else {'missing': True}
+        except ValueError as exc:
+            raise PublicError(str(exc)[:200]) from None
     if kind == 'status':
         import ats_status
         return ats_status.collect(os.environ.get('ATS_MONITOR_ADAPTER'), ops_db=OPS_DB)

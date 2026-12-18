@@ -339,6 +339,14 @@ def backup_delete(a,args):
 
 
 def run(a,op,args):
+    if op in ('ai.start','ai.stop'):
+        # The Local Monitor starts and closes AI sessions through this root-only CLI, so they belong to ATS, not to the Monitor.
+        import ats_ai_launch
+        try:
+            if op=='ai.start':return ats_ai_launch.start(args.get('tool'),args.get('cwd'),args.get('resume'),args.get('rows',40),args.get('cols',120))
+            return ats_ai_launch.stop(args.get('name'))
+        except ats_ai_launch.LaunchError as error:
+            raise a.ServiceOpError(str(error),'validation') from None
     if op in ('operations.get','operations.set','operations.collect','deployments.rollback','backups.verify','alerts.ack'):
         import ats_operations
         return ats_operations.run(a,op,args)

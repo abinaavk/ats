@@ -1,0 +1,234 @@
+"""ats_ai_launch: sessions started from the Monitor live in ATS's own tmux server until they are closed."""
+import os
+from pathlib import Path
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ats_ai_launch as launch
+import ats_ai_sessions
+import ats_remote
+import ats_terminal
+
+FAKE = '''#!/bin/sh
+echo "fake {tool} started in $(pwd) args:$*"
+echo "TERM=$TERM HOME=$HOME"
+exec cat
+'''
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.home = root / 'home'
+        self.project = self.home / 'project'
+        self.project.mkdir(parents=True)
+        me = pwd.getpwuid(os.geteuid())
+        self.entry = pwd.struct_passwd((me.pw_name, 'x', me.pw_uid, me.pw_gid, '', str(self.home), '/bin/sh'))
+        bins = root / 'bin'
+        bins.mkdir()
+        env = {'ATS_AI_SCOPE': '0', 'ATS_AI_ALLOW_ROOT': '1'}
+        for tool in launch.TOOLS:
+            path = bins / tool
+            path.write_text(FAKE.format(tool=tool))
+            path.chmod(0o755)
+            env[f'ATS_AI_{tool.upper()}_BIN'] = str(path)
+        self.env = mock.patch.dict(os.environ, env)
+        self.env.start()
+        os.environ.pop('ATS_AI_LAUNCH', None)
+        self.user = mock.patch.object(launch, 'ai_user', return_value=self.entry)
+        self.user.start()
+
+    def tearDown(self):
+        sock = launch.socket_path(self.entry)
+        if shutil.which('tmux') and os.path.exists(sock):
+            subprocess.run(['tmux', '-S', sock, 'kill-server'], capture_output=True)
+        self.user.stop()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def capture(self, name):
+        sock = launch.socket_path(self.entry)
+        for _ in range(50):
+            out = subprocess.run(['tmux', '-S', sock, 'capture-pane', '-p', '-t', '=' + name + ':'], capture_output=True, text=True).stdout
+            if 'started' in out:
+                return out
+            time.sleep(0.1)
+        return out
+
+
+@unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
+class TmuxTests(Base):
+    def test_a_started_session_runs_in_atss_tmux_until_it_is_closed(self):
+        started = launch.start('claude', str(self.project), rows=30, cols=100)
+        name = started['name']
+        self.assertRegex(name, r'^ai-claude-[0-9a-f]{8}$')
+        self.assertEqual((started['cwd'], started['persistent']), (str(self.project), False))
+        screen = self.capture(name)
+        self.assertIn(f'fake claude started in {self.project} args:', screen)
+        self.assertIn(f'HOME={self.home}', screen)
+        running = launch.list_managed()
+        self.assertEqual([(m['name'], m['tool'], m['cwd'], m['attached']) for m in running], [(name, 'claude', str(self.project), 0)])
+        self.assertIsInstance(running[0]['pid'], int)
+        self.assertEqual(oct(os.stat(launch.state_dir(self.entry)).st_mode & 0o777), '0o700')
+        conf = (Path(launch.state_dir(self.entry)) / 'tmux.conf').read_text()
+        self.assertIn('set -g status off', conf)
+        self.assertIn('set -g prefix None', conf)
+        self.assertEqual(launch.stop(name), {'stopped': True, 'name': name})
+        self.assertEqual(launch.list_managed(), [])
+        with self.assertRaises(launch.LaunchError):
+            launch.stop(name)
+
+    def test_resume_passes_the_id_and_the_session_is_tagged_with_it(self):
+        sid = '1b6c7a52-3f0e-4c1e-9a55-0d2f6c1b9e01'
+        name = launch.start('codex', str(self.project), resume=sid)['name']
+        self.assertIn(f'args:resume {sid}', self.capture(name))
+        self.assertEqual(launch.list_managed()[0]['resume'], sid)
+        claude = launch.start('claude', None, resume=sid)['name']
+        self.assertIn(f'started in {self.home} args:--resume {sid}', self.capture(claude))
+        agy = launch.start('agy', str(self.project), resume=sid)['name']
+        self.assertRegex(agy, r'^ai-agy-[0-9a-f]{8}$')
+        self.assertIn(f'fake agy started in {self.project} args:--conversation {sid}', self.capture(agy))
+        self.assertIn(('agy', sid), [(m['tool'], m['resume']) for m in launch.list_managed()])
+
+    def test_the_limit_and_bad_input_are_refused_before_anything_runs(self):
+        with mock.patch.dict(os.environ, {'ATS_AI_MAX': '1'}):
+            launch.start('claude', str(self.project))
+            with self.assertRaisesRegex(launch.LaunchError, 'limit 1'):
+                launch.start('codex', str(self.project))
+        for args, message in ((('bash',), 'Choose'), (('claude', 'relative/dir'), 'absolute'),
+                              (('claude', str(self.home / 'missing')), 'not a folder'),
+                              (('claude', str(self.project), '$(reboot)'), 'session id'),
+                              (('claude', str(self.project), '--dangerously-skip-permissions'), 'session id')):
+            with self.assertRaisesRegex(launch.LaunchError, message):
+                launch.start(*args)
+        for name in ('ai-claude-zzzz0000', '../x', None, 'ai-claude-1234567'):
+            with self.assertRaises(launch.LaunchError):
+                launch.stop(name)
+        with mock.patch.dict(os.environ, {'ATS_AI_LAUNCH': 'off'}):
+            with self.assertRaisesRegex(launch.LaunchError, 'turned off'):
+                launch.start('claude', str(self.project))
+            self.assertFalse(launch.launch_info()['available'])
+
+    def test_a_folder_with_shell_characters_is_only_a_folder(self):
+        odd = self.home / "it's $(touch pwned) dir"
+        odd.mkdir()
+        name = launch.start('claude', str(odd))['name']
+        self.assertIn('started in', self.capture(name))
+        self.assertFalse((self.home / 'pwned').exists())
+        self.assertFalse(Path('pwned').exists())
+
+    def test_the_terminal_attaches_and_closing_it_only_detaches(self):
+        name = launch.start('claude', str(self.project))['name']
+        self.capture(name)
+        opened = ats_terminal.open_session({'target': 'ai', 'name': name, 'rows': 24, 'cols': 80})
+        try:
+            text, since = b'', 0
+            for _ in range(30):
+                part = ats_terminal.handle('term.read', {'sid': opened['sid'], 'since': since, 'wait': 0.3})
+                import base64
+                text += base64.b64decode(part['data'])
+                since = part['next']
+                if b'fake claude started' in text:
+                    break
+            self.assertIn(b'fake claude started', text)
+            self.assertEqual(launch.list_managed()[0]['attached'], 1)
+        finally:
+            ats_terminal.handle('term.close', {'sid': opened['sid']})
+        for _ in range(50):
+            if launch.list_managed() and launch.list_managed()[0]['attached'] == 0:
+                break
+            time.sleep(0.1)
+        self.assertEqual([(m['name'], m['attached']) for m in launch.list_managed()], [(name, 0)])   # still running
+        with self.assertRaises(ats_terminal.TerminalError):
+            ats_terminal.open_session({'target': 'ai', 'name': 'ai-claude-00000000'})
+
+    def test_the_sessions_list_tags_a_started_session(self):
+        name = launch.start('claude', str(self.project))['name']
+        self.capture(name)
+        with mock.patch.dict(os.environ, {'AI_SESSIONS_HOMES': str(self.home)}):
+            data = ats_ai_sessions.collect()
+        self.assertTrue(data['launch']['available'])
+        self.assertEqual([m['name'] for m in data['managed']], [name])
+        listed = [s for s in data['sessions'] if s.get('managed')]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]['managed']['name'], name)
+
+    def test_the_signed_requests_start_and_stop(self):
+        started = ats_remote.dispatch(None, {'kind': 'ai.start', 'tool': 'codex', 'cwd': str(self.project)})
+        self.assertEqual(ats_remote.dispatch(None, {'kind': 'ai.stop', 'name': started['name']})['stopped'], True)
+        with self.assertRaises(ats_remote.PublicError):
+            ats_remote.dispatch(None, {'kind': 'ai.start', 'tool': 'vim'})
+        with self.assertRaises(ats_remote.PublicError):
+            ats_remote.dispatch(None, {'kind': 'ai.stop', 'name': started['name']})
+
+
+class ScopeTests(Base):
+    def test_with_systemd_the_session_starts_in_its_own_scope_as_the_ai_user(self):
+        entry = pwd.struct_passwd(('gaia', 'x', 1234, 1234, '', str(self.home), '/bin/sh'))
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        with mock.patch.object(launch, 'ai_user', return_value=entry), \
+             mock.patch.object(launch, '_scope_tool', return_value='/usr/bin/systemd-run'), \
+             mock.patch.object(launch, 'tmux_bin', return_value='/usr/bin/tmux'), \
+             mock.patch.object(launch, '_check_folder', return_value=str(self.project)), \
+             mock.patch.object(launch, 'list_managed', return_value=[]), \
+             mock.patch.object(launch, '_prepare', return_value='/x/tmux.conf'), \
+             mock.patch('shutil.which', side_effect=lambda name, path=None: '/usr/bin/setpriv' if name == 'setpriv' else None), \
+             mock.patch('subprocess.run', side_effect=fake_run):
+            started = launch.start('claude', str(self.project))
+        argv, kwargs = calls[0]
+        self.assertTrue(started['persistent'])
+        self.assertEqual(argv[:4], ['/usr/bin/systemd-run', '--scope', '--quiet', '--collect'])
+        self.assertIn(f"--unit=ats-ai-{started['name']}", argv)
+        drop = argv.index('/usr/bin/setpriv')
+        self.assertEqual(argv[drop + 1:drop + 5], ['--reuid=1234', '--regid=1234', '--init-groups', '--'])
+        self.assertEqual(argv[drop + 5:drop + 8], ['/usr/bin/tmux', '-S', str(self.home / '.ats-ai' / 'tmux.sock')])
+        self.assertNotIn('user', kwargs)                    # root starts the scope; setpriv drops to the AI user inside it
+
+    def test_root_is_refused_unless_allowed_and_launch_info_explains_what_is_missing(self):
+        self.user.stop()
+        try:
+            with mock.patch.dict(os.environ, {'ATS_AI_USER': 'root', 'ATS_AI_ALLOW_ROOT': ''}):
+                with self.assertRaisesRegex(launch.LaunchError, 'root'):
+                    launch.ai_user()
+            with mock.patch.dict(os.environ, {'ATS_AI_USER': 'no-such-user-xyz'}):
+                self.assertIn('does not exist', launch.launch_info()['reason'])
+        finally:
+            self.user.start()
+        with mock.patch.object(launch, 'tmux_bin', return_value=None):
+            info = launch.launch_info()
+            self.assertFalse(info['available'])
+            self.assertIn('tmux', info['reason'])
+        with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': '/nope', 'ATS_AI_CODEX_BIN': '/nope', 'ATS_AI_AGY_BIN': '/nope'}), \
+             mock.patch.object(launch, 'tmux_bin', return_value='/usr/bin/tmux'):
+            self.assertIn('None of claude, codex or agy', launch.launch_info()['reason'])
+
+    def test_tools_are_found_where_installers_put_them(self):
+        with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': ''}):
+            os.environ.pop('ATS_AI_CLAUDE_BIN')
+            local = self.home / '.local' / 'bin'
+            local.mkdir(parents=True)
+            (local / 'claude').write_text('#!/bin/sh\n')
+            (local / 'claude').chmod(0o755)
+            self.assertEqual(launch.find_tool('claude', self.entry), str(local / 'claude'))
+            nvm = self.home / '.nvm' / 'versions' / 'node' / 'v22.1.0' / 'bin'
+            nvm.mkdir(parents=True)
+            (nvm / 'codex').write_text('#!/bin/sh\n')
+            (nvm / 'codex').chmod(0o755)
+            os.environ.pop('ATS_AI_CODEX_BIN')
+            self.assertEqual(launch.find_tool('codex', self.entry), str(nvm / 'codex'))
+
+
+if __name__ == '__main__':
+    unittest.main()
