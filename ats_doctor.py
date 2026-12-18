@@ -189,6 +189,7 @@ def check_global(report, store, node, port=None, cloudflare_config=None, **plan_
         report.add(OK, 'Monitor adapter', plan['adapter_env']['ATS_MONITOR_ADAPTER'])
     except ValueError as exc:
         report.add(FAIL, 'Monitor adapter', str(exc), 'install the missing Python modules for the interpreter named above, then retry')
+    update_access_lines(report, plan['adapter_env']['ATS_MONITOR_ADAPTER'])
     for label, public in (('Signed health (loopback)', False), ('Signed health (public HTTPS)', True)):
         _, ms, error = timed(gs.verify_health, plan, public=public)
         if error:
@@ -201,6 +202,21 @@ def check_global(report, store, node, port=None, cloudflare_config=None, **plan_
     _, ms, error = timed(gs.verify_health, plan, management=True)
     report.add(FAIL if error else OK, 'Adapter service read (loopback)', f'{error}' if error else f'{ms} ms',
                'run "server doctor" again after fixing the adapter' if error else '')
+
+
+def update_access_lines(report, adapter=None, check=None):
+    """Can Update (Monitor → Settings → Servers) fetch ATS and the Monitor companion here? Found out now, with a
+    read-only `git ls-remote` run as the account an update would use, instead of when someone presses Update."""
+    import ats_update
+    check = check or ats_update.check_access
+    for name, path in ats_update.directories(adapter).items():
+        label = 'Updates: ' + ('ATS' if name == 'ats' else 'Monitor companion')
+        result = check(path)
+        if result.get('ok'):
+            report.add(OK, label, f"{result['user']} can fetch {result['branch']} for {path}")
+        else:
+            report.add(WARN, label, f"Update would fail for {path}: {result.get('error')}",
+                       result.get('fix') or "check the checkout's origin URL and this server's network, then retry")
 
 
 def terminal_line(report, label, health):

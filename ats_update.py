@@ -102,6 +102,85 @@ def fetch(directory, target, owner):
             raise UpdateError(f'{exc} (as {owner.pw_name}; as root too)') from None
 
 
+def _me():
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return str(os.geteuid())
+
+
+def _target(directory, owner, branch=None):
+    current = git(directory, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner)
+    return branch or os.environ.get('ATS_UPDATE_BRANCH') or (None if current == 'HEAD' else current) or 'main'
+
+
+AUTH_HINTS = ('publickey', 'repository exists', 'repository not found', 'could not read username', 'authentication failed',
+              'permission denied', 'host key verification failed')
+
+
+def access_fix(error, directory, user):
+    """One plain sentence on how to let `user` fetch this checkout, or '' when the error is not about access."""
+    if not any(hint in error.lower() for hint in AUTH_HINTS):
+        return ''
+    return (f'{user} cannot read the origin repository. If its URL is right, make the checkout belong to the account that '
+            f'has a GitHub key (sudo chown -R <that account>: {directory}), or give {user} read access (a read-only deploy key or token).')
+
+
+def check_access(directory):
+    """Whether an update could fetch this checkout now, tried exactly as fetch() does: as the owner, then as root.
+    Read-only: `git ls-remote` asks the remote for the branch's commit and changes nothing on disk."""
+    directory = Path(directory)
+    owner = checkout_owner(directory)
+    user = owner.pw_name if owner else _me()
+    try:
+        target = _target(directory, owner)
+    except UpdateError as exc:
+        return {'ok': False, 'user': user, 'error': str(exc), 'fix': ''}
+    first = None
+    for who in ([owner, None] if owner else [None]):
+        try:
+            git(directory, 'ls-remote', 'origin', 'refs/heads/' + target, timeout=30, owner=who)
+            return {'ok': True, 'user': who.pw_name if who else _me(), 'branch': target}
+        except UpdateError as exc:
+            first = first or exc            # the owner's error is the one worth showing
+    return {'ok': False, 'user': user, 'branch': target, 'error': str(first), 'fix': access_fix(str(first), directory, user)}
+
+
+def access(dirs=None):
+    """check_access for each checkout this daemon would update: {'ats': ..., 'companion': ...}."""
+    return {name: check_access(path) for name, path in (dirs or directories()).items()}
+
+
+ACCESS_TTL = 6 * 3600
+_access = {'at': 0.0, 'result': None, 'running': False}
+_access_lock = threading.Lock()
+
+
+def _refresh_access():
+    try:
+        result = access()
+    except Exception as exc:                # never let a background check take the daemon down
+        result = {'error': f'{type(exc).__name__}'}
+    with _access_lock:
+        _access.update(at=time.time(), result=result, running=False)
+
+
+def access_cached():
+    """The last update-access result, refreshed in the background every few hours (and after each update) so the
+    status reply never waits on the network. None until the first check finishes."""
+    with _access_lock:
+        stale = time.time() - _access['at'] > ACCESS_TTL
+        if stale and not _access['running']:
+            _access['running'] = True
+            threading.Thread(target=_refresh_access, daemon=True).start()
+        return _access['result']
+
+
+def forget_access():
+    with _access_lock:
+        _access['at'] = 0.0
+
+
 def update_one(name, directory, branch=None):
     """Fast-forward one checkout. Returns what changed; raises UpdateError and leaves the checkout as it was."""
     directory = Path(directory)
@@ -175,4 +254,5 @@ def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
             raise UpdateError(str(failure) + done)
         return result
     finally:
+        forget_access()
         LOCK.release()

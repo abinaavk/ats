@@ -32,6 +32,15 @@ def probe(server):
             return False, None, str(health_error if health_error.code != 'unavailable' else status_error)
 
 
+def update_blocks(data):
+    """Checkouts that Update could not fetch at the server's last access check (see ats_update.check_access)."""
+    updates = (data or {}).get('updates')
+    if not isinstance(updates, dict):
+        return []
+    return [{'part': part, 'user': str(r.get('user') or ''), 'error': str(r.get('error') or '')[:200], 'fix': str(r.get('fix') or '')[:300]}
+            for part, r in updates.items() if part in ('ats', 'companion') and isinstance(r, dict) and r.get('ok') is False]
+
+
 def compact(data, now):
     metrics = (data or {}).get('metrics') or {}
     disks = metrics.get('disks') or []
@@ -45,7 +54,7 @@ def compact(data, now):
             'disk_health': [f"{d.get('device')}: {p.get('text')}" for d in metrics.get('smart') or [] if isinstance(d, dict)
                             for p in d.get('problems') or [] if isinstance(p, dict)][:10], 'uptime': (data or {}).get('host', {}).get('uptime'),
             'ats': ((data or {}).get('ats') or {}).get('short'), 'companion': ((data or {}).get('companion') or {}).get('short'),
-            'legacy': bool((data or {}).get('legacy'))}
+            'legacy': bool((data or {}).get('legacy')), 'update_blocked': update_blocks(data)}
 
 
 class Finding(tuple):
@@ -198,6 +207,17 @@ def watches(entry, name, data, watch, quiet=lambda key: False):
         if key not in alerts:
             found.append(Finding('recovered', f"{name}: {old['kind']} problem with {old['name']} cleared", f"alert:{old['kind']}:{old['name']}"))
     seen['alerts'] = {key: {'name': a['name'], 'kind': a['kind']} for key, a in alerts.items()}
+    # Update access: announced when a server can no longer fetch its own code, not weeks later when someone presses Update.
+    if isinstance(data.get('updates'), dict):        # None until that server's first background check finishes
+        blocked = {b['part']: b for b in update_blocks(data)}
+        label = {'ats': 'ATS', 'companion': 'Monitor companion'}
+        for part, block in blocked.items():
+            if part not in seen.get('updates', []):
+                found.append(Finding('warn', f"{name}: Update would fail for its {label[part]}: {block['error']}", f'update:{part}', tone='warn'))
+        for part in seen.get('updates', []):
+            if part not in blocked:
+                found.append(Finding('recovered', f"{name}: Update can fetch its {label[part]} again", f'update:{part}', tone='warn'))
+        seen['updates'] = sorted(blocked)
     return found
 
 
