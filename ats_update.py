@@ -6,6 +6,7 @@ itself in place so the new code runs without a unit name, a reboot or an operato
 """
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 import threading
@@ -21,11 +22,32 @@ class UpdateError(ValueError):
     """A failure whose message is written here and safe to return to the signed caller."""
 
 
-def git(directory, *args, timeout=60, check=True):
+def checkout_owner(directory):
+    """The account that owns a checkout, when the root daemon should act as it rather than as root; otherwise None.
+
+    A checkout owned by a person (e.g. /home/abi/ats cloned over SSH) can only be fetched with that person's GitHub
+    credentials, and files root writes into it (new code, __pycache__) would no longer be theirs to update by hand."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        uid = Path(directory).stat().st_uid
+        return pwd.getpwuid(uid) if uid != 0 else None
+    except (OSError, KeyError):
+        return None
+
+
+def as_owner(owner):
+    """subprocess.run arguments that run a command as `owner` (with its HOME, so its git and SSH settings apply)."""
+    if not owner:
+        return {'env': dict(ENV, HOME=os.environ.get('HOME', '/root'))}
+    return {'user': owner.pw_uid, 'group': owner.pw_gid, 'extra_groups': [], 'env': dict(ENV, HOME=owner.pw_dir, USER=owner.pw_name, LOGNAME=owner.pw_name)}
+
+
+def git(directory, *args, timeout=60, check=True, owner=None):
     try:
         # safe.directory: root updating a checkout its operator owns (see ats_status._git); without it git refuses the repository.
         result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'safe.directory=' + str(directory), '-C', str(directory), *args], capture_output=True, text=True,
-                                timeout=timeout, stdin=subprocess.DEVNULL, env=dict(ENV, HOME=os.environ.get('HOME', '/root')))
+                                timeout=timeout, stdin=subprocess.DEVNULL, **as_owner(owner))
     except subprocess.TimeoutExpired:
         raise UpdateError(f'git {args[0]} timed out') from None
     except OSError:
@@ -36,10 +58,10 @@ def git(directory, *args, timeout=60, check=True):
     return result.stdout.strip()
 
 
-def git_ok(directory, *args):
+def git_ok(directory, *args, owner=None):
     """True when the git command exits 0 (used for yes/no questions such as merge-base --is-ancestor)."""
-    return subprocess.run(['git', '-c', 'safe.directory=' + str(directory), '-C', str(directory), *args], capture_output=True, env=dict(ENV, HOME=os.environ.get('HOME', '/root')),
-                          stdin=subprocess.DEVNULL, timeout=30).returncode == 0
+    return subprocess.run(['git', '-c', 'safe.directory=' + str(directory), '-C', str(directory), *args], capture_output=True,
+                          stdin=subprocess.DEVNULL, timeout=30, **as_owner(owner)).returncode == 0
 
 
 def directories(adapter=None):
@@ -51,7 +73,7 @@ def directories(adapter=None):
     return result
 
 
-def check_code(name, directory):
+def check_code(name, directory, owner=None):
     """The new code must at least compile - every top-level .py file, including app.py, which the daemon re-executes
     (`app.py server serve`) and the Monitor runs for every operation (`app.py --api`) - and ATS's modules must import."""
     directory = Path(directory)
@@ -61,40 +83,55 @@ def check_code(name, directory):
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import ats_cluster, ats_remote, ats_terminal, ats_server_cli, ats_update, ats_status')
         checks.append([sys.executable, '-I', '-c', code, str(directory)])
     for argv in checks:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=str(directory))
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=str(directory), **as_owner(owner))
         if result.returncode:
             raise UpdateError('the new code failed its check: ' + ((result.stderr or '').strip().splitlines() or ['no details'])[-1][:200])
+
+
+def fetch(directory, target, owner):
+    """Fetch as the checkout's owner, whose GitHub credentials (an SSH key for a private repo) root usually lacks;
+    if that fails, try root as well, for hosts where root is the one set up with credentials."""
+    try:
+        git(directory, 'fetch', '--quiet', 'origin', target, timeout=180, owner=owner)
+    except UpdateError as exc:
+        if not owner:
+            raise
+        try:
+            git(directory, 'fetch', '--quiet', 'origin', target, timeout=180)
+        except UpdateError:
+            raise UpdateError(f'{exc} (as {owner.pw_name}; as root too)') from None
 
 
 def update_one(name, directory, branch=None):
     """Fast-forward one checkout. Returns what changed; raises UpdateError and leaves the checkout as it was."""
     directory = Path(directory)
-    if git(directory, 'rev-parse', '--is-inside-work-tree', check=False) != 'true':
+    owner = checkout_owner(directory)
+    if git(directory, 'rev-parse', '--is-inside-work-tree', check=False, owner=owner) != 'true':
         raise UpdateError(f'{name}: {directory} is not a git checkout')
-    if git(directory, 'status', '--porcelain', '--untracked-files=no'):
+    if git(directory, 'status', '--porcelain', '--untracked-files=no', owner=owner):
         raise UpdateError(f'{name}: the checkout has local changes; commit or discard them first')
-    before = git(directory, 'rev-parse', 'HEAD')
-    current = git(directory, 'rev-parse', '--abbrev-ref', 'HEAD')
+    before = git(directory, 'rev-parse', 'HEAD', owner=owner)
+    current = git(directory, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner)
     detached = current == 'HEAD'
     target = branch or os.environ.get('ATS_UPDATE_BRANCH') or (None if detached else current) or 'main'
-    git(directory, 'fetch', '--quiet', 'origin', target, timeout=180)
-    incoming = git(directory, 'rev-parse', 'FETCH_HEAD')
+    fetch(directory, target, owner)
+    incoming = git(directory, 'rev-parse', 'FETCH_HEAD', owner=owner)
     if incoming == before:
         return {'changed': False, 'before': before[:7], 'after': before[:7], 'commits': [], 'detached': detached}
-    if not git_ok(directory, 'merge-base', '--is-ancestor', before, incoming):
+    if not git_ok(directory, 'merge-base', '--is-ancestor', before, incoming, owner=owner):
         raise UpdateError(f'{name}: this checkout has commits that {target} does not; it cannot be fast-forwarded')
-    commits = git(directory, 'log', '--format=%s', f'{before}..{incoming}', '-n', '10').splitlines()
+    commits = git(directory, 'log', '--format=%s', f'{before}..{incoming}', '-n', '10', owner=owner).splitlines()
     if detached:
-        git(directory, 'checkout', '--quiet', '--detach', incoming)
+        git(directory, 'checkout', '--quiet', '--detach', incoming, owner=owner)
     else:
-        git(directory, 'merge', '--ff-only', '--quiet', incoming)
+        git(directory, 'merge', '--ff-only', '--quiet', incoming, owner=owner)
     try:
-        check_code(name, directory)
+        check_code(name, directory, owner)
     except (UpdateError, subprocess.SubprocessError) as exc:
         if detached:
-            git(directory, 'checkout', '--quiet', '--detach', before)
+            git(directory, 'checkout', '--quiet', '--detach', before, owner=owner)
         else:
-            git(directory, 'reset', '--quiet', '--hard', before)
+            git(directory, 'reset', '--quiet', '--hard', before, owner=owner)
         raise UpdateError(f'{name}: {exc}; the previous version was restored') from None
     ats_status.forget()
     return {'changed': True, 'before': before[:7], 'after': incoming[:7], 'commits': commits, 'detached': detached}

@@ -135,7 +135,7 @@ class CollectorFindingsTests(unittest.TestCase):
 
 class UpdateTests(Repos):
     def update(self, **kwargs):
-        with mock.patch.object(ats_update, 'check_code', kwargs.pop('check', lambda name, directory: None)):
+        with mock.patch.object(ats_update, 'check_code', kwargs.pop('check', lambda name, directory, owner=None: None)):
             return ats_update.update_one('companion', self.clone, **kwargs)
 
     def test_fast_forward_on_a_branch(self):
@@ -172,7 +172,7 @@ class UpdateTests(Repos):
         before = git(self.clone, 'rev-parse', 'HEAD')
         self.commit(self.origin, 'broken release')
 
-        def failing(name, directory):
+        def failing(name, directory, owner=None):
             raise ats_update.UpdateError('the new code failed its check: SyntaxError')
         with self.assertRaisesRegex(ats_update.UpdateError, 'previous version was restored'):
             self.update(check=failing)
@@ -262,6 +262,53 @@ class UpdateTests(Repos):
                 if thread is not threading.current_thread() and thread.daemon:
                     thread.join(2)
         execv.assert_called_once_with(ats_update.sys.executable, ['python3', '/opt/ats/app.py', '--daemon'])
+
+
+class OwnerTests(unittest.TestCase):
+    """A root daemon runs a person's checkout's git (fetch, merge, code check) as that person: their SSH key reaches a
+    private repo, and the files written stay theirs. Tests cannot switch users, so they check what subprocess is given."""
+
+    owner = mock.Mock(pw_uid=1000, pw_gid=1000, pw_name='abi', pw_dir='/home/abi')
+
+    def test_owner_is_used_only_when_root_acts_on_someone_elses_checkout(self):
+        here = Path(__file__).parent
+        with mock.patch.object(ats_update.os, 'geteuid', return_value=1000):
+            self.assertIsNone(ats_update.checkout_owner(here))
+        stat = mock.Mock(st_uid=1000)
+        with mock.patch.object(ats_update.os, 'geteuid', return_value=0), mock.patch.object(Path, 'stat', return_value=stat), \
+                mock.patch.object(ats_update.pwd, 'getpwuid', return_value=self.owner) as lookup:
+            self.assertIs(ats_update.checkout_owner(here), self.owner)
+            lookup.assert_called_once_with(1000)
+            stat.st_uid = 0
+            self.assertIsNone(ats_update.checkout_owner(here))
+
+    def test_git_runs_as_the_owner_with_their_home(self):
+        done = subprocess.CompletedProcess([], 0, 'ok\n', '')
+        with mock.patch.object(ats_update.subprocess, 'run', return_value=done) as run:
+            ats_update.git('/home/abi/ats', 'rev-parse', 'HEAD', owner=self.owner)
+            kwargs = run.call_args.kwargs
+            self.assertEqual((kwargs['user'], kwargs['group'], kwargs['env']['HOME']), (1000, 1000, '/home/abi'))
+            ats_update.git('/opt/x', 'rev-parse', 'HEAD')
+            self.assertNotIn('user', run.call_args.kwargs)
+
+    def test_fetch_falls_back_to_root_and_names_both_when_both_fail(self):
+        calls = []
+
+        def fake(directory, *args, owner=None, **kwargs):
+            calls.append(owner)
+            if owner is not None or fake.root_fails:
+                raise ats_update.UpdateError('git fetch failed: Permission denied (publickey).')
+        fake.root_fails = False
+        with mock.patch.object(ats_update, 'git', side_effect=fake):
+            ats_update.fetch('/home/abi/ats', 'main', self.owner)
+            self.assertEqual(calls, [self.owner, None])
+            fake.root_fails = True
+            with self.assertRaisesRegex(ats_update.UpdateError, r'publickey.*as abi; as root too'):
+                ats_update.fetch('/home/abi/ats', 'main', self.owner)
+            calls.clear()
+            with self.assertRaisesRegex(ats_update.UpdateError, 'publickey'):
+                ats_update.fetch('/opt/x', 'main', None)
+            self.assertEqual(calls, [None])      # no owner: root only, tried once
 
 
 class SignedChannelTests(Repos):
