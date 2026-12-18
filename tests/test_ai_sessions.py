@@ -187,6 +187,25 @@ class ListTests(Fixture):
         self.assertEqual(sum(d['total'] for d in data['tokens']['days']), all_tokens)
         self.assertEqual(data['tokens']['listed']['total'], all_tokens)
 
+    def test_the_history_covers_the_year_by_tool_and_leaves_out_older_use(self):
+        month_ago = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(time.time() - 40 * 86400)) + 'Z'
+        long_ago = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(time.time() - 400 * 86400)) + 'Z'
+        for name, at, ago in (('2a6c7a52-3f0e-4c1e-9a55-0d2f6c1b9e02', month_ago, 40), ('3a6c7a52-3f0e-4c1e-9a55-0d2f6c1b9e03', long_ago, 1)):
+            path = jsonl(self.home / '.claude' / 'projects' / '-srv-old' / f'{name}.jsonl', claude_records('/srv/old', at))
+            stamp = time.time() - ago * 86400
+            os.utime(path, (stamp, stamp))
+        with self.no_procs:
+            data = ai.collect(limit=1)
+        history = data['tokens']['history']
+        self.assertEqual((history['span'], history['capped']), (ai.HISTORY_DAYS, False))
+        month_day = ai.day_of(time.time() - 40 * 86400)
+        self.assertEqual(history['days'][month_day], {'total': 2565, 'claude': 2565})     # a file not in the list still counts
+        self.assertNotIn(ai.day_of(time.time() - 400 * 86400), history['days'])           # older than a year
+        self.assertEqual(sum(d['total'] for d in history['days'].values()), 9269 + 2565)
+        self.assertEqual(list(history['days']), sorted(history['days']))
+        today = history['days'].get(ai.day_of(time.time() - 120), {})
+        self.assertEqual(set(today) - {'total'}, {'claude', 'codex', 'agy'})
+
     def test_a_growing_file_is_read_from_where_it_stopped(self):
         with self.no_procs:
             ai.collect()

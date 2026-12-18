@@ -315,18 +315,30 @@ Sessions can also be started from the Monitor (`ats_ai_launch.py`, signed kinds 
 `app.py --api ai.start|ai.stop` on the Local):
 
 * Each one runs in a detached tmux session on a tmux server private to ATS (`~/.ats-ai/tmux.sock` of the AI user,
-  folder mode 0700), as `ATS_AI_USER` (else `ATS_TERMINAL_USER`, else the ATS service user). Root is refused unless
-  `ATS_AI_ALLOW_ROOT=1`. The program uses that account's own Claude Code, Codex or Antigravity sign-in.
+  folder mode 0700), as `ai_user` (else `ATS_TERMINAL_USER`, else the ATS service user). Root is refused unless
+  `ai_allow_root: true`. The program uses that account's own Claude Code, Codex or Antigravity sign-in.
 * With systemd the tmux server is started in a transient scope (`ats-ai-<name>`), outside the ATS and Monitor units,
   so restarting either, or closing the browser, does not end it. It ends when it is closed from the Monitor or the
   program exits.
 * Opening one in the Monitor attaches an ATS terminal (`term.open` with target `ai`) running `tmux attach`; closing
   it only detaches. The tmux configuration shows nothing of its own (no status line, no prefix key).
 * Needs `tmux` on the server. The programs are looked up in the AI user's usual install folders (`~/.local/bin`,
-  `~/.claude/local`, nvm, npm, bun, `/usr/local/bin`, ...) or set with `ATS_AI_CLAUDE_BIN` / `ATS_AI_CODEX_BIN` / `ATS_AI_AGY_BIN`. agy is also looked for in
+  `~/.claude/local`, nvm, npm, bun, `/usr/local/bin`, ...) or set with `ai_claude_bin` / `ai_codex_bin` / `ai_agy_bin`. agy is also looked for in
   `~/.antigravity/bin` and `~/.gemini/antigravity-cli/bin`. Resuming runs `claude --resume ID`, `codex resume ID` or
   `agy --conversation ID`.
 * At most 8 at once per server (`ATS_AI_MAX`); `ATS_AI_LAUNCH=off` turns starting and attaching off.
+* Every `ATS_AI_<NAME>` option can also be set as `ai_<name>` in the ATS settings file (`/etc/ats/config.yml`), and
+  that is where to set them: the Monitor reaches the Local ATS through `sudo app.py --api`, and sudo drops the
+  environment, so a variable set only in a service unit is not seen there. The environment still wins when both are set.
+
+  ```yaml
+  ai_user: deploy           # the login whose Claude Code / Codex / Antigravity sign-in the sessions use
+  # ai_claude_bin: /home/deploy/.local/bin/claude
+  # ai_max: 8
+  # ai_launch: false
+  ```
+* A program that quits within about two seconds of starting (not signed in, a bad key, a missing runtime) is not left
+  as a vanished session: the start fails with its exit code and its last lines on screen, so the Monitor can show why.
 * Only the tool, an existing folder the AI user can open and an optional session id to resume are accepted; the
   command line is built by ATS from those checked values.
 
