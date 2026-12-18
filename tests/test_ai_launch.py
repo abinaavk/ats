@@ -45,11 +45,17 @@ class Base(unittest.TestCase):
         os.environ.pop('ATS_AI_LAUNCH', None)
         self.user = mock.patch.object(launch, 'ai_user', return_value=self.entry)
         self.user.start()
+        self.settings = mock.patch.object(launch, '_settings', return_value={})
+        self.settings.start()
+        self.settle = mock.patch.object(launch, 'SETTLE', 0.6)
+        self.settle.start()
 
     def tearDown(self):
         sock = launch.socket_path(self.entry)
         if shutil.which('tmux') and os.path.exists(sock):
             subprocess.run(['tmux', '-S', sock, 'kill-server'], capture_output=True)
+        self.settle.stop()
+        self.settings.stop()
         self.user.stop()
         self.env.stop()
         self.tmp.cleanup()
@@ -116,6 +122,27 @@ class TmuxTests(Base):
             with self.assertRaisesRegex(launch.LaunchError, 'turned off'):
                 launch.start('claude', str(self.project))
             self.assertFalse(launch.launch_info()['available'])
+
+    def test_a_program_that_quits_at_once_is_reported_with_what_it_said(self):
+        quits = Path(self.tmp.name) / 'bin' / 'quits'
+        quits.write_text('#!/bin/sh\necho "Invalid API key. Please run /login"\nexit 3\n')
+        quits.chmod(0o755)
+        with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': str(quits)}):
+            with self.assertRaisesRegex(launch.LaunchError, r'Claude Code quit right after starting \(exit code 3\): .*Please run /login'):
+                launch.start('claude', str(self.project))
+        self.assertEqual(launch.list_managed(), [])
+        silent = Path(self.tmp.name) / 'bin' / 'silent'
+        silent.write_text('#!/bin/sh\nexit 0\n')
+        silent.chmod(0o755)
+        with mock.patch.dict(os.environ, {'ATS_AI_CODEX_BIN': str(silent)}):
+            with self.assertRaisesRegex(launch.LaunchError, 'Codex quit right after starting.*run codex once as'):
+                launch.start('codex', str(self.project))
+        name = launch.start('agy', str(self.project))['name']          # one that keeps running is left alone
+        sock = launch.socket_path(self.entry)
+        keep = subprocess.run(['tmux', '-S', sock, 'show-options', '-w', '-t', f'={name}:', 'remain-on-exit'],
+                              capture_output=True, text=True).stdout
+        self.assertIn('off', keep)
+        self.assertEqual([m['name'] for m in launch.list_managed()], [name])
 
     def test_a_folder_with_shell_characters_is_only_a_folder(self):
         odd = self.home / "it's $(touch pwned) dir"
@@ -213,6 +240,33 @@ class ScopeTests(Base):
         with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': '/nope', 'ATS_AI_CODEX_BIN': '/nope', 'ATS_AI_AGY_BIN': '/nope'}), \
              mock.patch.object(launch, 'tmux_bin', return_value='/usr/bin/tmux'):
             self.assertIn('None of claude, codex or agy', launch.launch_info()['reason'])
+
+    def test_the_options_can_be_set_in_the_ats_settings_file(self):
+        # `sudo app.py --api` drops the environment, so the settings file is where the Monitor's calls find them
+        for key in ('ATS_AI_MAX', 'ATS_AI_LAUNCH', 'ATS_AI_USER', 'ATS_AI_ALLOW_ROOT', 'ATS_AI_CLAUDE_BIN'):
+            os.environ.pop(key, None)
+        quits = str(Path(self.tmp.name) / 'bin' / 'codex')
+        self.settings.stop()
+        try:
+            with mock.patch.object(launch, '_settings', return_value={'ai_max': 3, 'ai_launch': False, 'ai_claude_bin': quits}):
+                self.assertEqual(launch.max_sessions(), 3)
+                self.assertIn('turned off', launch.launch_info()['reason'])
+                self.assertEqual(launch.find_tool('claude', self.entry), quits)
+            with mock.patch.object(launch, '_settings', return_value={'ai_launch': True}), \
+                 mock.patch.dict(os.environ, {'ATS_AI_LAUNCH': 'off'}):
+                self.assertTrue(launch._off(launch.option('launch')))          # the environment still wins
+            self.user.stop()
+            try:
+                with mock.patch.object(launch, '_settings', return_value={'ai_user': 'root', 'service_user': 'nobody'}):
+                    with self.assertRaisesRegex(launch.LaunchError, 'ai_user'):
+                        launch.ai_user()
+                with mock.patch.object(launch, '_settings', return_value={'ai_user': 'root', 'ai_allow_root': True}):
+                    if os.geteuid() == 0:
+                        self.assertEqual(launch.ai_user().pw_uid, 0)
+            finally:
+                self.user.start()
+        finally:
+            self.settings.start()
 
     def test_tools_are_found_where_installers_put_them(self):
         with mock.patch.dict(os.environ, {'ATS_AI_CLAUDE_BIN': ''}):

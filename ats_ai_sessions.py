@@ -52,6 +52,8 @@ RUNNING_SECONDS = 30             # written to this recently while its process is
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 1000
 DAYS = 14                        # daily token totals kept for the chart
+HISTORY_DAYS = 366               # daily token totals sent for the month and year views
+HISTORY_FILES = 5000             # at most this many session files are read for them, newest first
 
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{3,79}$')
 _CODEX_FILE_ID = re.compile(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', re.I)
@@ -862,6 +864,29 @@ def _process_roots(procs):
     return extra
 
 
+def _history(files, now):
+    """Tokens per day over the last HISTORY_DAYS, from every session file written in that time, split by tool:
+    {'YYYY-MM-DD': {'total': n, 'claude': n, ...}} with only days that have use. Reads each file incrementally, so
+    after the first call only new lines are read."""
+    since = now - HISTORY_DAYS * 86400
+    first = day_of(since)
+    recent = [f for f in files if f['mtime'] >= since]
+    out = {}
+    for f in recent[:HISTORY_FILES]:
+        try:
+            f.setdefault('inode', os.stat(f['path']).st_ino)
+            used = tokens(f)
+        except OSError:
+            continue
+        for day, count in used['days'].items():
+            if day < first or not count:
+                continue
+            slot = out.setdefault(day, {'total': 0})
+            slot['total'] += count
+            slot[f['tool']] = slot.get(f['tool'], 0) + count
+    return dict(sorted(out.items())), len(recent) > HISTORY_FILES
+
+
 # ── what the Monitor asks for ───────────────────────────────────────────
 def collect(limit=DEFAULT_LIMIT):
     """The list: running and recent sessions, counts and token use. Never raises for one unreadable file."""
@@ -921,6 +946,9 @@ def collect(limit=DEFAULT_LIMIT):
     _mark_managed(sessions, managed, procs or [], matched, proc_by_pid)
     order = {'running': 0, 'idle': 1, 'ended': 2}
     sessions.sort(key=lambda s: (order[s['status']], -(s['updated_ts'] or 0)))
+    history, capped = _history(files, now)
+    for day, count in history.items():             # the history reads every file of the year, the list only some
+        days[day] = max(days.get(day, 0), count['total'])
     today = day_of(now)
     midnight = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     chart = [day_of(now - i * 86400) for i in range(DAYS - 1, -1, -1)]
@@ -936,7 +964,8 @@ def collect(limit=DEFAULT_LIMIT):
     return {
         'server': socket.gethostname(), 'scanned_at': iso(now), 'sessions': sessions, 'counts': counts,
         'tokens': {'today': days.get(today, 0), 'days': [{'day': d, 'total': days.get(d, 0)} for d in chart],
-                   'listed': totals},
+                   'listed': totals,
+                   'history': {'days': history, 'span': HISTORY_DAYS, 'capped': capped}},
         'roots': [{'tool': t, 'path': p, 'user': u, 'sessions': sum(f['root'] == p for f in files)} for t, p, u in found_roots],
         'limit': limit, 'more': len(files) > limit, 'process_scan': procs is not None, 'notes': notes,
         'launch': launch, 'managed': managed,

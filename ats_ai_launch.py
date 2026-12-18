@@ -1,8 +1,9 @@
 """Claude Code, Codex and Antigravity (agy) sessions started from the Monitor and kept alive by ATS on this server.
 
 A session started here runs inside a detached tmux session of its own, on a tmux server private to ATS (a socket under
-the AI user's home, ~/.ats-ai/tmux.sock), as the AI user (ATS_AI_USER, else the terminal user, never root unless
-ATS_AI_ALLOW_ROOT=1). When systemd is present the tmux server is started in a transient scope of its own, outside the
+the AI user's home, ~/.ats-ai/tmux.sock), as the AI user (ai_user in /etc/ats/config.yml or ATS_AI_USER, else the terminal user, never
+root unless ai_allow_root is set). Every ATS_AI_<NAME> option can also be written as ai_<name> in that file, which is
+the place to set them: the Monitor reaches ATS through `sudo app.py --api`, and sudo drops the environment. When systemd is present the tmux server is started in a transient scope of its own, outside the
 ATS and Monitor units' control groups, so restarting or stopping ATS or the Monitor, or closing the browser, does not end
 it. It ends only when it is closed from the Monitor (ai.stop kills its tmux session) or the program itself exits.
 
@@ -78,25 +79,42 @@ def _settings():
         return {}
 
 
+def option(name):
+    """ATS_AI_<NAME> from the environment, else ai_<name> in the ATS settings file (/etc/ats/config.yml).
+
+    The settings file is what makes the daemon, `app.py --api` (which the Monitor runs through sudo, and sudo drops the
+    environment) and the Monitor itself agree, so set the AI options there rather than only in one service's unit."""
+    value = os.environ.get('ATS_AI_' + name.upper())
+    if value not in (None, ''):
+        return value
+    value = _settings().get('ai_' + name)
+    if value is None or isinstance(value, (dict, list)):
+        return None
+    if isinstance(value, bool):
+        return '1' if value else 'off'
+    return str(value).strip() or None
+
+
 def max_sessions():
     try:
-        return max(1, min(int(os.environ.get('ATS_AI_MAX', '8')), 50))
+        return max(1, min(int(option('max') or '8'), 50))
     except ValueError:
         return 8
 
 
 def ai_user():
-    """The account sessions run as: ATS_AI_USER, else ATS_TERMINAL_USER, else the ATS service user."""
-    name = os.environ.get('ATS_AI_USER') or os.environ.get('ATS_TERMINAL_USER') or _settings().get('service_user')
+    """The account sessions run as: ai_user (ATS_AI_USER), else ATS_TERMINAL_USER, else the ATS service user."""
+    name = option('user') or os.environ.get('ATS_TERMINAL_USER') or _settings().get('service_user')
     if not name:
-        raise LaunchError('No account is set for AI sessions; set ATS_AI_USER to the login that uses Claude Code or Codex')
+        raise LaunchError('No account is set for AI sessions; add "ai_user: <login>" to /etc/ats/config.yml, '
+                          'using the login that has Claude Code, Codex or Antigravity installed')
     try:
         entry = pwd.getpwnam(name)
     except KeyError:
         raise LaunchError(f'The AI sessions account "{name[:40]}" does not exist on this server') from None
-    if entry.pw_uid == 0 and os.environ.get('ATS_AI_ALLOW_ROOT') != '1':
-        raise LaunchError('AI sessions would run as root. Set ATS_AI_USER to a normal login '
-                          '(or ATS_AI_ALLOW_ROOT=1 to allow root deliberately)')
+    if entry.pw_uid == 0 and option('allow_root') != '1':
+        raise LaunchError('AI sessions would run as root. Add "ai_user: <login>" to /etc/ats/config.yml with the normal '
+                          'login that has Claude Code, Codex or Antigravity installed (or "ai_allow_root: true" to allow root)')
     if os.geteuid() not in (0, entry.pw_uid):
         raise LaunchError(f'ATS is not running as root here, so it cannot start sessions as {entry.pw_name}')
     return entry
@@ -117,7 +135,7 @@ def _candidates(tool, entry):
 
 def find_tool(tool, entry):
     """Absolute path of the program for `tool` as the AI user would find it, or None."""
-    override = os.environ.get(f'ATS_AI_{tool.upper()}_BIN')
+    override = option(f'{tool}_bin')
     if override:
         return override if os.path.isabs(override) and os.access(override, os.X_OK) else None
     for folder in _candidates(tool, entry):
@@ -222,8 +240,8 @@ def launch_info():
     """What the Monitor needs to offer "New session" for this server. Never raises."""
     info = {'available': False, 'reason': '', 'user': None, 'tools': {t: False for t in TOOLS}, 'persistent': False,
             'home': None, 'max': max_sessions()}
-    if _off(os.environ.get('ATS_AI_LAUNCH')):
-        info['reason'] = 'Starting sessions is turned off on this server (ATS_AI_LAUNCH=off)'
+    if _off(option('launch')):
+        info['reason'] = 'Starting sessions is turned off on this server (ai_launch is off in /etc/ats/config.yml or ATS_AI_LAUNCH=off)'
         return info
     try:
         entry = ai_user()
@@ -235,8 +253,8 @@ def launch_info():
     if not tmux_bin():
         info['reason'] = 'tmux is not installed on this server; install it (sudo apt install tmux) to start sessions here'
     elif not any(info['tools'].values()):
-        info['reason'] = (f'None of claude, codex or agy was found for {entry.pw_name}; install one, or set '
-                          'ATS_AI_CLAUDE_BIN / ATS_AI_CODEX_BIN / ATS_AI_AGY_BIN')
+        info['reason'] = (f'None of claude, codex or agy was found for {entry.pw_name}; install one for that login, '
+                          'or give its full path as ai_claude_bin / ai_codex_bin / ai_agy_bin in /etc/ats/config.yml')
     else:
         info['available'] = True
     return info
@@ -288,8 +306,8 @@ def _check_folder(entry, cwd):
 
 def start(tool, cwd=None, resume=None, rows=40, cols=120):
     """Start `tool` in `cwd` (or resume a session) in a new detached tmux session; returns what was started."""
-    if _off(os.environ.get('ATS_AI_LAUNCH')):
-        raise LaunchError('Starting sessions is turned off on this server (ATS_AI_LAUNCH=off)')
+    if _off(option('launch')):
+        raise LaunchError('Starting sessions is turned off on this server (ai_launch is off in /etc/ats/config.yml or ATS_AI_LAUNCH=off)')
     if tool not in TOOLS:
         raise LaunchError('Choose Claude Code, Codex or Antigravity')
     if resume is not None and (not isinstance(resume, str) or not RESUME.match(resume)):
@@ -299,7 +317,8 @@ def start(tool, cwd=None, resume=None, rows=40, cols=120):
     entry = ai_user()
     program = find_tool(tool, entry)
     if not program:
-        raise LaunchError(f'{tool} is not installed for {entry.pw_name} on this server (or set ATS_AI_{tool.upper()}_BIN)')
+        raise LaunchError(f'{tool} is not installed for {entry.pw_name} on this server; install it for that login, '
+                          f'or give its full path as ai_{tool}_bin in /etc/ats/config.yml')
     cwd = _check_folder(entry, cwd)
     running = list_managed(entry)
     if len(running) >= max_sessions():
@@ -310,7 +329,9 @@ def start(tool, cwd=None, resume=None, rows=40, cols=120):
     env = _env(entry, [os.path.dirname(program)])
     inner = 'exec ' + shlex.join(['env'] + [f'{k}={v}' for k, v in env.items() if k != 'TERM'] + argv)
     command = _tmux(entry, 'new-session', '-d', '-s', name, '-x', str(cols), '-y', str(rows), '-c', cwd, inner, conf=conf)
-    command += [';', 'set-option', '-t', name, '@ats_tool', tool, ';', 'set-option', '-t', name, '@ats_cwd', cwd]
+    # keep the pane if the program quits at once, so the reason can be read and shown instead of a vanished session
+    command += [';', 'set-option', '-w', '-t', name, 'remain-on-exit', 'on',
+                ';', 'set-option', '-t', name, '@ats_tool', tool, ';', 'set-option', '-t', name, '@ats_cwd', cwd]
     if resume:
         command += [';', 'set-option', '-t', name, '@ats_resume', resume]
     scope, drop = _scope_tool(), _drop_tool()
@@ -331,8 +352,53 @@ def start(tool, cwd=None, resume=None, rows=40, cols=120):
         detail = (result.stderr or result.stdout or '').strip().splitlines()
         raise LaunchError('The session could not be started' + (': ' + detail[-1][:200] if detail else ''))
     _run(entry, _tmux(entry, 'source-file', conf))          # an older tmux server picks up the current settings
+    _settle(entry, name, tool)
     return {'name': name, 'tool': tool, 'cwd': cwd, 'user': entry.pw_name, 'resume': resume,
             'persistent': bool(scope and drop), 'started_ts': int(time.time())}
+
+
+SETTLE = 2.0          # seconds a new session is watched for a program that quits at once
+
+
+def _dead(entry, name):
+    """None while the pane runs, else the exit code as text ('' when tmux no longer has the session)."""
+    result = _run(entry, _tmux(entry, 'display-message', '-p', '-t', f'={name}:', '#{pane_dead} #{pane_dead_status}'))
+    if result.returncode:
+        return ''
+    dead, _, status = result.stdout.strip().partition(' ')
+    return (status.strip() or '?') if dead == '1' else None
+
+
+def _settle(entry, name, tool):
+    """Raise with the program's last words when it quit right after starting; otherwise let it close normally later."""
+    deadline = time.monotonic() + SETTLE
+    status = None
+    while time.monotonic() < deadline:
+        status = _dead(entry, name)
+        if status is not None:
+            break
+        time.sleep(0.25)
+    if status is None:
+        _run(entry, _tmux(entry, 'set-option', '-w', '-t', f'={name}:', 'remain-on-exit', 'off'))
+        status = _dead(entry, name)
+        if status is None:
+            return
+    said = ''
+    if status != '':
+        shown = _run(entry, _tmux(entry, 'capture-pane', '-p', '-J', '-t', f'={name}:', '-S', '-40'))
+        lines = [line.strip() for line in (shown.stdout or '').splitlines()
+                 if line.strip() and not line.strip().startswith('Pane is dead')]     # tmux's own note on the kept pane
+        if lines:
+            try:
+                from ats_ai_sessions import mask
+            except ImportError:
+                mask = str
+            said = mask(' / '.join(lines[-4:]))[-300:]
+    _run(entry, _tmux(entry, 'kill-session', '-t', f'={name}'))
+    label = {'claude': 'Claude Code', 'codex': 'Codex', 'agy': 'Antigravity'}.get(tool, tool)
+    code = f' (exit code {status})' if status not in ('', '?') else ''
+    raise LaunchError(f'{label} quit right after starting{code}' + (f': {said}' if said else
+                      f'; run {tool} once as {entry.pw_name} in a terminal on this server to see why (often it needs a sign-in first)'))
 
 
 def _known(entry, name):
@@ -353,8 +419,8 @@ def stop(name):
 
 def attach(name):
     """(account, argv) for a terminal that shows session `name`; closing that terminal only detaches."""
-    if _off(os.environ.get('ATS_AI_LAUNCH')):
-        raise LaunchError('AI sessions are turned off on this server (ATS_AI_LAUNCH=off)')
+    if _off(option('launch')):
+        raise LaunchError('AI sessions are turned off on this server (ai_launch is off in /etc/ats/config.yml or ATS_AI_LAUNCH=off)')
     entry = ai_user()
     _known(entry, name)
     return entry, _tmux(entry, 'attach-session', '-t', '=' + name), _env(entry)
