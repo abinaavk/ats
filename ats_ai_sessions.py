@@ -448,7 +448,7 @@ def _num(value):
 
 def _blank_tokens():
     return {'tokens': dict.fromkeys(TOKEN_FIELDS, 0), 'days': {}, 'models': {}, 'context': None, 'window': None,
-            'offset': 0, 'ids': set(), 'codex_total': None, 'replies': 0}
+            'offset': 0, 'ids': {}, 'codex_total': None, 'replies': 0}
 
 
 def _add(state, at_ts, model, counts):
@@ -472,7 +472,10 @@ def _claude_usage(state, record):
     if key:
         if key in state['ids']:
             return                       # the same reply, written once per content block
-        state['ids'].add(key)
+        # Those repeats are adjacent, so recent ids are enough; remembering every id kept growing with the session.
+        state['ids'][key] = None
+        if len(state['ids']) > RECENT_IDS:
+            del state['ids'][next(iter(state['ids']))]
     counts = {'input': _num(usage.get('input_tokens')), 'output': _num(usage.get('output_tokens')),
               'cache_read': _num(usage.get('cache_read_input_tokens')), 'cache_write': _num(usage.get('cache_creation_input_tokens'))}
     if not any(counts.values()):
@@ -527,6 +530,7 @@ def _agy_usage(state, record):
 
 
 _token_cache, _token_lock = {}, threading.Lock()
+RECENT_IDS = 256
 _USAGE_MARK = {'claude': b'"usage"', 'codex': b'token_count', 'agy': b'output_tokens'}
 _USAGE = {'claude': _claude_usage, 'codex': _codex_usage, 'agy': _agy_usage}
 _MODEL_MARK = b'turn_context'
@@ -884,6 +888,11 @@ def _history(files, now):
             slot = out.setdefault(day, {'total': 0})
             slot['total'] += count
             slot[f['tool']] = slot.get(f['tool'], 0) + count
+    # Forget files that left the window (and were not summarised): otherwise every file ever read stays in memory.
+    keep = {f['path'] for f in recent[:HISTORY_FILES]} | set(list(_cache))
+    with _token_lock:
+        for path in [p for p in _token_cache if p not in keep]:
+            del _token_cache[path]
     return dict(sorted(out.items())), len(recent) > HISTORY_FILES
 
 

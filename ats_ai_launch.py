@@ -146,7 +146,7 @@ def find_tool(tool, entry):
 
 
 def _scope_tool():
-    if os.geteuid() != 0 or _off(os.environ.get('ATS_AI_SCOPE')):
+    if os.geteuid() != 0 or _off(option('scope')):        # ai_scope in the settings file, like every ATS_AI_ option
         return None
     tool = shutil.which('systemd-run', path=PATH)
     return tool if tool and os.path.isdir('/run/systemd/system') else None
@@ -278,7 +278,13 @@ def list_managed(entry=None):
     found = []
     for line in result.stdout.splitlines():
         parts = line.split('\t')
-        if len(parts) != 9 or not NAME.match(parts[0]) or parts[8] == '1':
+        if len(parts) != 9 or not NAME.match(parts[0]):
+            continue
+        if parts[8] == '1':
+            # A dead pane kept by remain-on-exit. _settle turns that off after a healthy start, but if it never got that far
+            # (tmux timed out, ATS was restarted mid-start) the pane would linger unseen: close it once it is clearly old.
+            if parts[2].isdigit() and time.time() - int(parts[2]) > 10 * SETTLE:
+                _run(entry, _tmux(entry, 'kill-session', '-t', f'={parts[0]}'))
             continue
         name, pid, created, attached, tool, cwd, resume, current, _ = parts
         found.append({'name': name, 'tool': tool if tool in TOOLS else name.split('-')[1],
@@ -397,8 +403,16 @@ def _settle(entry, name, tool):
     _run(entry, _tmux(entry, 'kill-session', '-t', f'={name}'))
     label = {'claude': 'Claude Code', 'codex': 'Codex', 'agy': 'Antigravity'}.get(tool, tool)
     code = f' (exit code {status})' if status not in ('', '?') else ''
-    raise LaunchError(f'{label} quit right after starting{code}' + (f': {said}' if said else
-                      f'; run {tool} once as {entry.pw_name} in a terminal on this server to see why (often it needs a sign-in first)'))
+    head = f'{label} quit right after starting{code}'
+    if said:
+        # The signed channel passes on 300 characters (ats_remote): trim the program's words from the front so its last
+        # line, the one that says why, is what arrives.
+        room = MESSAGE_LIMIT - len(head) - 2
+        raise LaunchError(f'{head}: ' + (said if len(said) <= room else '…' + said[-(room - 1):]))
+    raise LaunchError(f'{head}; run {tool} once as {entry.pw_name} in a terminal on this server to see why (often it needs a sign-in first)')
+
+
+MESSAGE_LIMIT = 300   # what ats_remote relays of a LaunchError
 
 
 def _known(entry, name):

@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from ats_status import UNIT_NAME
+
 MASK = '********'
 DEFAULT = {'ntfy': {'url': '', 'token': ''}, 'telegram': {'token': '', 'chat_id': ''}, 'webhook': {'url': ''},
            'enabled': {'ntfy': False, 'telegram': False, 'webhook': False},
@@ -104,7 +106,7 @@ def validate(config):
     ignore = watch.get('ignore_units', [])
     if isinstance(ignore, str):
         ignore = ignore.replace(',', ' ').split()
-    if not isinstance(ignore, list) or len(ignore) > 50 or any(not isinstance(u, str) or not re.fullmatch(r'[A-Za-z0-9@_.:-]{1,100}\.(service|socket|timer|mount)', u) for u in ignore):
+    if not isinstance(ignore, list) or len(ignore) > 50 or any(not isinstance(u, str) or not re.fullmatch(UNIT_NAME, u) for u in ignore):
         raise ValueError('Ignored units must look like name.service (up to 50, separated by spaces or commas)')
     result['watch']['ignore_units'] = sorted(set(ignore))
     if result['enabled']['ntfy'] and not result['ntfy']['url']:

@@ -96,9 +96,13 @@ def terminal_user():
     return entry
 
 
+def switched_off():
+    return os.environ.get('ATS_TERMINAL', '').lower() in ('off', '0', 'false', 'no')
+
+
 def available():
     """(enabled, reason). The reason is empty when enabled and safe to show an operator."""
-    if os.environ.get('ATS_TERMINAL', '').lower() in ('off', '0', 'false', 'no'):
+    if switched_off():
         return False, 'Disabled on this server (ATS_TERMINAL=off)'
     try:
         terminal_user()
@@ -206,10 +210,13 @@ class Session:
             return
         self.closing = True
         import signal
-        try:
-            os.killpg(self.process.pid, signal.SIGHUP)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        # Once the shell is reaped its PID can be reused by an unrelated process group, so only signal a live shell. (When
+        # the shell itself exits, the kernel already hangs up the rest of its session.)
+        if not self.exited and self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGHUP)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
         def finish():
             try:
@@ -257,6 +264,8 @@ def _session(sid):
 def open_session(data):
     global _reaper
     kind = data.get('target', 'shell')
+    if switched_off():          # "off" means no interactive terminal of any kind, attaching to an AI session included
+        raise TerminalError('Disabled on this server (ATS_TERMINAL=off)')
     if kind == 'ai':
         # A Claude Code or Codex session that ATS keeps in tmux (ats_ai_launch): this terminal only attaches to it, as
         # the AI sessions account, and closing the terminal detaches without ending the session.

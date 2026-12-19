@@ -42,6 +42,21 @@ class ReadTests(unittest.TestCase):
         amd = ('k10temp', {'temp1_input': 51250, 'temp1_label': 'Tctl', 'temp3_input': 44000, 'temp3_label': 'Tccd1'})
         self.assertEqual(ats_status.cpu_temperature(sysfs([amd]))['celsius'], 51.2)
 
+    def test_amd_prefers_tdie_over_the_offset_tctl(self):
+        ryzen = ('k10temp', {'temp1_input': 87000, 'temp1_label': 'Tctl', 'temp2_input': 60000, 'temp2_label': 'Tdie'})
+        self.assertEqual(ats_status.cpu_temperature(sysfs([ryzen]))['celsius'], 60.0)
+
+    def test_more_than_nine_sensors_keep_core_order(self):
+        files = {'temp1_input': 50000, 'temp1_label': 'Package id 0'}
+        for n in range(12):
+            files[f'temp{n + 2}_input'], files[f'temp{n + 2}_label'] = 30000 + n * 1000, f'Core {n}'
+        self.assertEqual(ats_status.cpu_temperature(sysfs([('coretemp', files)]))['cores'], [30.0 + n for n in range(12)])
+
+    def test_escaped_and_other_unit_types_count_as_failed_units(self):
+        out = 'mnt-my\\x2ddisk.mount loaded failed failed My disk\ndev-sda2.swap loaded failed failed Swap\nbad name.service x\n'
+        run = lambda *a, **k: __import__('subprocess').CompletedProcess(a, 0, out, '')
+        self.assertEqual(ats_status.failed_units(run), ['mnt-my\\x2ddisk.mount', 'dev-sda2.swap'])
+
     def test_a_board_with_only_a_cpu_thermal_zone(self):
         self.assertEqual(ats_status.cpu_temperature(sysfs(zones=[('cpu-thermal', 48312)]))['celsius'], 48.3)
 

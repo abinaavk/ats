@@ -105,6 +105,29 @@ class WatcherTests(unittest.TestCase):
         event = [e for e in self.store.kv_get('fleet_events') if 'disk is 95%' in e['message']][0]
         self.assertTrue(event['muted'])
 
+    def test_an_issue_still_there_when_its_timed_mute_ends_is_sent_then(self):
+        ats_mutes.add(self.store, REMOTE, 'disk:/', '1h', tone='bad', now=1000)
+        ats_mutes.add(self.store, REMOTE, 'unit:coturn.service', '1h', now=1000)
+        self.cycle(1000)
+        self.disk, self.units = 95, ['coturn.service']
+        self.assertEqual(self.cycle(1060), [])                                  # muted: not sent
+        self.assertEqual(self.cycle(2000), [])
+        later = self.cycle(1000 + 3600 + 60)                                    # the hour is over and both are still there
+        text = ' | '.join(m for _, _, m in later)
+        self.assertIn('Still unresolved now that its mute has ended', text)
+        self.assertIn('disk is 95%', text)
+        self.assertIn('coturn.service', text)
+        self.assertEqual(self.cycle(1000 + 3600 + 120), [])                     # and only once
+
+    def test_an_issue_that_clears_while_muted_is_not_sent_later(self):
+        ats_mutes.add(self.store, REMOTE, 'disk:/', '1h', tone='bad', now=1000)
+        self.cycle(1000)
+        self.disk = 95
+        self.cycle(1060)
+        self.disk = 40
+        self.cycle(1120)
+        self.assertEqual([k for k, _, m in self.cycle(1000 + 3600 + 60) if 'Still unresolved' in m], [])
+
     def test_a_muted_server_outage_is_not_sent(self):
         ats_mutes.add(self.store, REMOTE, 'reachable', '1h', tone='bad', now=1000)
         self.cycle(1000); self.down = True

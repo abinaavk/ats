@@ -6077,7 +6077,16 @@ async def run_diagnostics():
             checks.append((label, False))
             check_line(label, "fail", f"NOT MOUNTED ({mount['source'] or mount['fstype']}) — attach it, then: sudo mount -a")
             continue
-        usage = shutil.disk_usage(mount['path'])
+        if mount['fstype'] in ats_status.NETWORK_FS:      # a dead share can block statvfs forever: report presence only
+            checks.append((label, True))
+            check_line(label, "pass", f"mounted ({mount['fstype']}) · space not measured for network shares")
+            continue
+        try:
+            usage = shutil.disk_usage(mount['path'])
+        except OSError as exc:                            # stale share, FUSE that refuses root: say so and keep going
+            checks.append((label, False))
+            check_line(label, "fail", f"mounted but unreadable ({exc.strerror or type(exc).__name__}) — check it, then: sudo umount -l {mount['path']} && sudo mount -a")
+            continue
         pct = round(100.0 * usage.used / max(usage.used + usage.free, 1), 1)
         checks.append((label, pct < 90))
         check_line(label, "pass" if pct < 75 else ("warn" if pct < 90 else "fail"),
