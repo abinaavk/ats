@@ -453,3 +453,30 @@ class FleetTests(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class UpdateAccessWatchTests(unittest.TestCase):
+    """A server that loses the ability to fetch its own code is announced once, and again when that is fixed."""
+
+    WATCH = ats_notify.validate({})['watch']
+    BLOCKED = {'ok': False, 'user': 'root', 'error': 'git ls-remote failed: and the repository exists.', 'fix': 'chown it'}
+
+    def data(self, companion):
+        return {'host': {}, 'alerts': [], 'updates': {'ats': {'ok': True, 'user': 'abi', 'branch': 'main'}, 'companion': companion}}
+
+    def test_blocked_companion_is_summarised_announced_once_and_recovers(self):
+        entry = {}
+        self.assertEqual(ats_fleet.compact(self.data(self.BLOCKED), 1)['update_blocked'],
+                         [{'part': 'companion', 'user': 'root', 'error': self.BLOCKED['error'], 'fix': 'chown it'}])
+        first = ats_fleet.watches(entry, 'server2', self.data(self.BLOCKED), self.WATCH)
+        self.assertEqual([(f[0], f.keys, f.tone) for f in first], [('warn', 'update:companion', 'warn')])
+        self.assertIn('Update would fail for its Monitor companion', first[0][1])
+        self.assertEqual(ats_fleet.watches(entry, 'server2', self.data(self.BLOCKED), self.WATCH), [])       # once
+        healed = ats_fleet.watches(entry, 'server2', self.data({'ok': True, 'user': 'abi', 'branch': 'main'}), self.WATCH)
+        self.assertEqual([f[0] for f in healed], ['recovered'])
+
+    def test_unchecked_or_old_servers_say_nothing(self):
+        entry = {}
+        self.assertEqual(ats_fleet.watches(entry, 's', {'host': {}, 'alerts': [], 'updates': None}, self.WATCH), [])
+        self.assertEqual(ats_fleet.watches(entry, 's', {'host': {}, 'alerts': []}, self.WATCH), [])
+        self.assertEqual(ats_fleet.compact({'host': {}}, 1)['update_blocked'], [])

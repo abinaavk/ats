@@ -382,3 +382,59 @@ class SetupTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class CompanionOwnerTests(unittest.TestCase):
+    """A new companion belongs to the account that owns ATS's checkout and is cloned as it, in the URL style ATS uses,
+    so Update (which fetches as a checkout's owner) works on it from day one."""
+
+    owner = type('Owner', (), {'pw_name': 'abi', 'pw_uid': 1000, 'pw_gid': 1000, 'pw_dir': '/home/abi'})()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_source_follows_ats_owner_and_ssh_origin(self):
+        import ats_update
+        with patch.object(ats_update, 'checkout_owner', return_value=self.owner), \
+                patch.object(ats_update, 'git', return_value='git@github.com:abinaavk/ats.git'):
+            self.assertEqual(setup.companion_source(), (self.owner, 'git@github.com:abinaavk/ats-monitor.git'))
+            # An explicitly chosen repository is kept as given.
+            self.assertEqual(setup.companion_source('https://example.com/m.git')[1], 'https://example.com/m.git')
+        with patch.object(ats_update, 'checkout_owner', return_value=None), \
+                patch.object(ats_update, 'git', return_value='https://github.com/abinaavk/ats.git'):
+            self.assertEqual(setup.companion_source(), (None, setup.DEFAULT_MONITOR_REPO))
+
+    def install(self, owner, repo=setup.DEFAULT_MONITOR_REPO):
+        target, calls = self.root / 'opt-ats-monitor', []
+
+        def git(argv, **kwargs):
+            calls.append((argv, kwargs.get('env', {})))
+            if 'clone' in argv:
+                target.mkdir(exist_ok=True); (target / 'remote_host.py').write_text('# adapter\n')
+            return subprocess.CompletedProcess(argv, 0, 'abc123\n' if argv[-1] == 'HEAD' else '', '')
+        parent = type('S', (), {'st_uid': 0, 'st_mode': 0o40755})()
+        real_stat = Path.stat
+        with patch.object(Path, 'stat', lambda p, **k: parent if p == self.root else real_stat(p, **k)), \
+                patch.object(setup.os, 'chown') as chown:
+            result = setup.install_monitor(git, repo=repo, destination=str(target), owner=owner)
+        return result, calls, chown
+
+    def test_owned_install_runs_git_as_the_owner_and_hands_them_the_directory(self):
+        (adapter, head), calls, chown = self.install(self.owner, 'git@github.com:abinaavk/ats-monitor.git')
+        self.assertEqual(head, 'abc123')
+        chown.assert_called_once_with(self.root / 'opt-ats-monitor', 1000, 1000)
+        for argv, env in calls:
+            self.assertEqual(argv[:4], ['runuser', '-u', 'abi', '--'])
+            self.assertEqual(env['HOME'], '/home/abi')
+
+    def test_root_install_is_unchanged(self):
+        _, calls, chown = self.install(None)
+        chown.assert_not_called()
+        self.assertTrue(all(argv[0] == 'git' for argv, _ in calls))
+
+    def test_ssh_repositories_are_accepted_but_other_schemes_are_not(self):
+        for bad in ('http://x/y.git', 'ssh://git@github.com/o/r.git', 'git@github.com:o/r.git; rm -rf /', 'file:///tmp/r'):
+            with self.assertRaisesRegex(ValueError, 'https:// URL or git@host'):
+                setup.install_monitor(lambda *a, **k: None, repo=bad, destination=str(self.root / 'x'))

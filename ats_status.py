@@ -353,6 +353,15 @@ def ops_alerts(path, limit=50):
     return [{'key': str(key)[:150], 'name': str(name)[:80], 'kind': str(kind)[:20], 'message': str(message or '')[:200]} for key, name, kind, message in rows]
 
 
+def update_access():
+    """Whether Update can fetch each checkout (see ats_update.check_access); None until the first background check ends."""
+    try:
+        import ats_update            # imported here: ats_update imports this module
+        return ats_update.access_cached()
+    except Exception:
+        return None
+
+
 def collect(adapter=None, storage=(), ops_db=None):
     """Everything a fleet view needs about this host, in one small JSON-safe dict."""
     checkout = Path(__file__).resolve().parent
@@ -367,6 +376,7 @@ def collect(adapter=None, storage=(), ops_db=None):
                                                        'cpus': os.cpu_count(), 'uptime': uptime(), 'failed_units': failed_units()},
             'alerts': ops_alerts(ops_db),
             'ats': repo_info(checkout), 'companion': repo_info(companion) if companion else {'available': False},
+            'updates': update_access(),
             'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'temperature_c': cpu['celsius'] if cpu else None, 'cpu_temp': cpu,
                         'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted']))), 'mounts': mounts,
                         'smart': smart_health()}}

@@ -311,6 +311,61 @@ class OwnerTests(unittest.TestCase):
             self.assertEqual(calls, [None])      # no owner: root only, tried once
 
 
+class AccessTests(Repos):
+    """Update access is found out ahead of time with a read-only ls-remote, tried the way an update fetches."""
+
+    def test_reachable_origin_is_ok_and_names_branch_and_account(self):
+        result = ats_update.check_access(self.clone)
+        self.assertEqual((result['ok'], result['branch'], result['user']), (True, 'main', ats_update._me()))
+
+    def test_unreachable_origin_is_reported_and_nothing_changes(self):
+        git(self.clone, 'remote', 'set-url', 'origin', str(self.root / 'gone'))
+        result = ats_update.check_access(self.clone)
+        self.assertFalse(result['ok'])
+        self.assertIn('git ls-remote failed', result['error'])
+        self.assertIn('origin repository', result['fix'])   # git words every remote failure the same
+        self.assertEqual(self.commit(self.clone, 'still local'), git(self.clone, 'rev-parse', 'HEAD'))   # nothing moved
+
+    def test_github_access_errors_get_the_ownership_fix(self):
+        fix = ats_update.access_fix('git ls-remote failed: and the repository exists.', '/opt/ats-monitor-x', 'root')
+        self.assertIn('sudo chown -R <that account>: /opt/ats-monitor-x', fix)
+        self.assertIn('root cannot read the origin', fix)
+        self.assertEqual(ats_update.access_fix('git ls-remote failed: Could not resolve host', '/x', 'root'), '')
+
+    def test_cached_result_is_refreshed_in_the_background_and_after_updates(self):
+        seen = threading.Event()
+
+        def fake():
+            seen.set()
+            return {'ats': {'ok': True}}
+        ats_update._access.update(at=0.0, result=None, running=False)
+        with mock.patch.object(ats_update, 'access', side_effect=fake):
+            self.assertIsNone(ats_update.access_cached())          # first call never waits on the network
+            self.assertTrue(seen.wait(5))
+            for _ in range(50):
+                if ats_update._access['result']:
+                    break
+                threading.Event().wait(0.05)
+            self.assertEqual(ats_update.access_cached(), {'ats': {'ok': True}})
+            ats_update.forget_access()
+            seen.clear()
+            ats_update.access_cached()
+            self.assertTrue(seen.wait(5))                          # re-checked once marked stale
+        ats_update._access.update(at=0.0, result=None, running=False)
+
+    def test_doctor_lines_warn_with_the_fix(self):
+        import ats_doctor
+        report = ats_doctor.Report()
+        results = {str(self.clone): {'ok': True, 'user': 'abi', 'branch': 'main'}}
+        adapter = self.clone / 'remote_host.py'
+        adapter.write_text('# adapter\n')
+        bad = {'ok': False, 'user': 'root', 'error': 'git ls-remote failed: and the repository exists.', 'fix': 'chown it'}
+        ats_doctor.update_access_lines(report, str(adapter), check=lambda path: results.get(str(path), bad))
+        levels = {item['title']: (item['level'], item['fix']) for item in report.items}
+        self.assertEqual(levels['Updates: ATS'], ('warn', 'chown it'))          # the real ATS checkout gets `bad` here
+        self.assertEqual(levels['Updates: Monitor companion'][0], 'ok')
+
+
 class SignedChannelTests(Repos):
     def setUp(self):
         super().setUp()
