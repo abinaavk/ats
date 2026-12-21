@@ -82,10 +82,13 @@ def check_code(name, directory, owner=None):
     (`app.py server serve`) and the Monitor runs for every operation (`app.py --api`) - and ATS's modules must import."""
     directory = Path(directory)
     files = sorted(str(p) for p in directory.glob('*.py') if p.is_file())
-    checks = [[sys.executable, '-I', '-m', 'py_compile', *files]] if files else []
+    # Compile in memory (-B, compile()): py_compile writes __pycache__, which the root daemon may own in a checkout that
+    # belongs to someone else, so the check failed with "Permission denied" on code that was fine (server2, /home/abi/ats).
+    compiler = 'import sys\nfor path in sys.argv[1:]:\n    with open(path, "rb") as handle:\n        compile(handle.read(), path, "exec")'
+    checks = [[sys.executable, '-I', '-B', '-c', compiler, *files]] if files else []
     if name == 'ats':
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import ats_cluster, ats_remote, ats_terminal, ats_server_cli, ats_update, ats_status')
-        checks.append([sys.executable, '-I', '-c', code, str(directory)])
+        checks.append([sys.executable, '-I', '-B', '-c', code, str(directory)])
     for argv in checks:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=str(directory), **as_owner(owner))
         if result.returncode:
