@@ -897,8 +897,11 @@ def _history(files, now):
 
 
 # ── what the Monitor asks for ───────────────────────────────────────────
-def collect(limit=DEFAULT_LIMIT):
-    """The list: running and recent sessions, counts and token use. Never raises for one unreadable file."""
+def collect(limit=DEFAULT_LIMIT, launch=None):
+    """The list: running and recent sessions, counts and token use. Never raises for one unreadable file.
+
+    `launch` is launch_state() worked out by the caller beforehand. The Monitor reads this list in a gevent worker thread,
+    where a subprocess cannot be started (tmux list-panes), so it asks for the launch state on its event loop first."""
     limit = max(1, min(int(limit), MAX_LIMIT))
     procs = processes()
     found_roots = roots(_process_roots(procs))
@@ -951,7 +954,7 @@ def collect(limit=DEFAULT_LIMIT):
                 'updated_ts': p['started_ts'], 'status': 'idle', 'process': _process_view(p), 'model': None,
                 'branch': None, 'version': None, 'size': 0, 'archived': False, 'no_file': True,
                 'tokens': dict.fromkeys(TOKEN_FIELDS, 0), 'context': None, 'window': None, 'replies': 0, 'models': {}})
-    launch, managed = _launch_state()
+    launch, managed = launch if isinstance(launch, tuple) and len(launch) == 2 else _launch_state()
     _mark_managed(sessions, managed, procs or [], matched, proc_by_pid)
     order = {'running': 0, 'idle': 1, 'ended': 2}
     sessions.sort(key=lambda s: (order[s['status']], -(s['updated_ts'] or 0)))
@@ -979,6 +982,11 @@ def collect(limit=DEFAULT_LIMIT):
         'limit': limit, 'more': len(files) > limit, 'process_scan': procs is not None, 'notes': notes,
         'launch': launch, 'managed': managed,
     }
+
+
+def launch_state():
+    """(what "New session" can do here, the sessions ATS started that are running): pass it to collect(launch=...)."""
+    return _launch_state()
 
 
 def _launch_state():
