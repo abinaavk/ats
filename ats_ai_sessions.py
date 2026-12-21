@@ -758,6 +758,32 @@ def _open_jsonl(pid, kind='codex'):
     return found
 
 
+CLAUDE_BUSY = ('busy', 'shell')      # Claude Code's own state for a process that is working (a reply, a tool, a command)
+
+
+def _claude_record(pid, start, config_dir, home):
+    """(session id, state) from Claude Code's own record of a running process, <config>/sessions/<pid>.json, or None.
+
+    Claude Code writes it for every interactive process and keeps it current (/clear and --resume included), with the
+    process's start time (procStart, the same ticks as /proc/<pid>/stat), so a pid the kernel has reused never matches.
+    Guessing from folders and write times paired processes with the wrong conversations when several ran in one folder."""
+    folder = config_dir or (os.path.join(home, '.claude') if home else None)
+    if not folder:
+        return None
+    raw = _read(os.path.join(folder, 'sessions', f'{int(pid)}.json'))
+    try:
+        record = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or str(record.get('procStart')) != str(start):
+        return None
+    sid = record.get('sessionId')
+    if not isinstance(sid, str) or not _ID.match(sid):
+        return None
+    state = record.get('status') if isinstance(record.get('status'), str) else None
+    return sid, state
+
+
 def _home_of(user):
     try:
         return pwd.getpwnam(user).pw_dir if user else None
@@ -805,6 +831,14 @@ def processes():
                 open_files += _open_jsonl(member['pid'], info['kind'])
         argv = info['argv']
         started = boot + info['start'] / hz if boot else 0
+        config_dir = _environ_value(pid, CONFIG_ENV[info['kind']]) if CONFIG_ENV.get(info['kind']) else None
+        home = _home_of(info['user'])
+        record = None
+        if info['kind'] == 'claude':
+            for member in group:                       # the record is keyed by the claude process, not a wrapper around it
+                record = _claude_record(member['pid'], member['start'], config_dir, home)
+                if record:
+                    break
         out.append({
             'pid': pid, 'ppid': info['ppid'], 'pids': [m['pid'] for m in group], 'kind': info['kind'], 'user': info['user'],
             'cwd': info['cwd'],
@@ -813,8 +847,8 @@ def processes():
             'args': one_line(' '.join([os.path.basename(argv[0])] + argv[1:]) if argv else '', 200),
             'headless': any(a in ('-p', '--print') for a in argv) or (len(argv) > 1 and argv[1] == 'exec'),
             'resume_id': _resume_id(info['kind'], argv), 'open_files': open_files,
-            'config_dir': _environ_value(pid, CONFIG_ENV[info['kind']]) if CONFIG_ENV.get(info['kind']) else None,
-            'home': _home_of(info['user']),
+            'session_id': record[0] if record else None, 'state': record[1] if record else None,
+            'config_dir': config_dir, 'home': home,
         })
     for key in list(_cpu_seen):
         if key not in alive:
@@ -827,32 +861,44 @@ def _process_view(p):
 
 
 def match(procs, files, summaries):
-    """pid -> file path, for each process whose session file can be told apart."""
+    """pid -> file path, for each process whose session file can be told apart.
+
+    Exact links first: a file the process has open (Codex, agy), Claude Code's own pid record, an id on its command line.
+    Only a process with none of these is matched by folder, and only to a conversation that began after the process did
+    (one written to later is not enough: an older conversation in the same folder is a different, closed session), the
+    closest such start winning. A conversation that belongs to another process by an exact link is never guessed."""
     by_path = {f['path']: f for f in files}
     by_id = {}
     for f in files:
         by_id.setdefault((f['tool'], file_id(f['tool'], f['path'])), f['path'])
     cwd_of = {s_path: s['cwd'] for s_path, s in summaries.items()}
-    taken, result = set(), {}
-    # newest process first, so it gets the newest file in a shared folder
-    for p in sorted(procs, key=lambda p: p['started_ts'], reverse=True):
+    began = {s_path: parse_time(s.get('started')) for s_path, s in summaries.items()}
+    claimed = {(p['kind'], p['session_id']) for p in procs if p.get('session_id')}
+    taken, result, guess = set(), {}, []
+    for p in sorted(procs, key=lambda p: p['started_ts']):
         path = next((f for f in p['open_files'] if f in by_path and f not in taken), None)
-        if not path and p['cwd']:
-            candidates = []
-            for f in files:
-                if f['tool'] != p['kind'] or f['path'] in taken or f['mtime'] < p['started_ts'] - 5:
-                    continue
-                same_folder = cwd_of.get(f['path']) == p['cwd'] or (
-                    p['kind'] == 'claude' and os.path.basename(os.path.dirname(f['path'])) == claude_folder_name(p['cwd']))
-                if same_folder:
-                    candidates.append(f)
-            if candidates:
-                path = max(candidates, key=lambda f: f['mtime'])['path']
-        if not path and p['resume_id']:
-            path = by_id.get((p['kind'], p['resume_id']))
-            if path in taken:
-                path = None
+        for sid in (p.get('session_id'), p['resume_id']):
+            if not path and sid:
+                path = by_id.get((p['kind'], sid))
+                path = None if path in taken else path
         if path:
+            taken.add(path)
+            result[p['pid']] = path
+        elif not p.get('session_id') and p['cwd']:
+            guess.append(p)             # a known session id without a file yet means "no messages yet", never a guess
+    for p in guess:
+        candidates = []
+        for f in files:
+            start = began.get(f['path'])
+            if (f['tool'] != p['kind'] or f['path'] in taken or (f['tool'], file_id(f['tool'], f['path'])) in claimed
+                    or f['mtime'] < p['started_ts'] - 5 or start is None or start < p['started_ts'] - 5):
+                continue
+            same_folder = cwd_of.get(f['path']) == p['cwd'] or (
+                p['kind'] == 'claude' and os.path.basename(os.path.dirname(f['path'])) == claude_folder_name(p['cwd']))
+            if same_folder:
+                candidates.append((start - p['started_ts'], f['path']))
+        if candidates:
+            path = min(candidates)[1]
             taken.add(path)
             result[p['pid']] = path
     return result
@@ -938,7 +984,11 @@ def collect(limit=DEFAULT_LIMIT, launch=None):
         pid = by_path_pid.get(f['path'])
         if pid:
             s['process'] = _process_view(proc_by_pid[pid])
-            s['status'] = 'running' if now - f['mtime'] < RUNNING_SECONDS else 'idle'
+            state = proc_by_pid[pid].get('state')
+            if state:                                  # Claude Code says whether it is working or waiting for input
+                s['status'] = 'running' if state in CLAUDE_BUSY else 'idle'
+            else:
+                s['status'] = 'running' if now - f['mtime'] < RUNNING_SECONDS else 'idle'
         elif procs is None:
             s['status'] = 'running' if now - f['mtime'] < RUNNING_SECONDS else 'ended'
         else:
