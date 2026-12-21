@@ -339,6 +339,16 @@ def backup_delete(a,args):
 
 
 def run(a,op,args):
+    if op in ('ats.update','ats.local_state'):
+        # The Local Monitor's Update button: pull this checkout, then systemd restarts ATS and the Monitor a few seconds later.
+        import ats_update
+        try:
+            if op=='ats.local_state':return ats_update.local_state()
+            also=args.get('also_restart') or []
+            if not isinstance(also,list) or len(also)>4:raise ValueError('also_restart must be a short list of units')
+            return ats_update.local_update(also)
+        except ats_update.UpdateError as error:
+            raise a.ServiceOpError(str(error),'conflict') from None
     if op in ('ai.start','ai.stop'):
         # The Local Monitor starts and closes AI sessions through this root-only CLI, so they belong to ATS, not to the Monitor.
         import ats_ai_launch

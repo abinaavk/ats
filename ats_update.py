@@ -7,6 +7,10 @@ itself in place so the new code runs without a unit name, a reboot or an operato
 import os
 from pathlib import Path
 import pwd
+import re
+import secrets
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -252,6 +256,100 @@ def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
         if failure:
             done = ' ATS itself was updated and is restarting.' if result['restart'] else (' ATS itself was updated.' if result.get('ats', {}).get('changed') else '')
             raise UpdateError(str(failure) + done)
+        return result
+    finally:
+        forget_access()
+        LOCK.release()
+
+
+# ── the primary Local: the Monitor's Update button on its own row ───────────────────────────────────────────────────────
+# A Global updates itself through the signed channel and re-executes in place. The Local's daemon is a systemd unit the
+# Monitor reaches only through the root-only CLI (`app.py --api ats.update`), and the Monitor imports ATS's modules too,
+# so after the pull both units are restarted by systemd a few seconds later, once the reply is back in the browser.
+UNIT = re.compile(r'[A-Za-z0-9][A-Za-z0-9@_.:-]{0,127}\.service\Z')
+RESTART_DELAY = 3
+
+
+def unit_of(pid):
+    """The systemd service a process runs in, from its cgroup ('ats.service'), or None."""
+    try:
+        with open(f'/proc/{int(pid)}/cgroup') as handle:
+            for line in handle:
+                leaf = line.strip().rsplit('/', 1)[-1]
+                if UNIT.match(leaf):
+                    return leaf
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def daemon_pids(directory=None):
+    """Processes running this checkout's daemon (`app.py --daemon` or `app.py server serve`), never a CLI call like this one."""
+    script = str(Path(directory or Path(__file__).resolve().parent) / 'app.py')
+    found = []
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(f'/proc/{entry}/cmdline', 'rb') as handle:
+                argv = [part.decode(errors='replace') for part in handle.read().split(b'\0') if part]
+        except OSError:
+            continue
+        if script in argv and ('--daemon' in argv or argv[-2:] == ['server', 'serve']):
+            found.append(int(entry))
+    return found
+
+
+def _started(pid):
+    try:
+        return os.stat(f'/proc/{pid}').st_ctime
+    except OSError:
+        return None
+
+
+def local_state(directory=None):
+    """{'unit', 'stale'}: the daemon's unit, and whether code on disk is newer than the running daemon (pulled by hand
+    or by an update whose restart never happened), so the Monitor can say "Restart needed"."""
+    directory = Path(directory or Path(__file__).resolve().parent)
+    pids = daemon_pids(directory)
+    unit = next(filter(None, map(unit_of, pids)), None)
+    started = min(filter(None, map(_started, pids)), default=None)
+    newest = max((p.stat().st_mtime for p in directory.glob('*.py') if p.is_file()), default=0)
+    return {'unit': unit, 'stale': bool(started and newest > started + 1)}
+
+
+def schedule_units_restart(units, delay=RESTART_DELAY):
+    """Ask systemd to restart `units` in `delay` seconds, from a transient timer of its own, so the restart outlives the
+    processes it restarts (this CLI call and the Monitor that asked). reset-failed first: rapid restarts must not leave a
+    unit in start-limit-hit and down."""
+    units = list(dict.fromkeys(u for u in units if isinstance(u, str) and UNIT.match(u)))
+    run = shutil.which('systemd-run', path=ENV['PATH'])
+    ctl = shutil.which('systemctl', path=ENV['PATH'])
+    if not units or not run or not ctl or not os.path.isdir('/run/systemd/system'):
+        raise UpdateError('ATS was updated, but systemd could not be asked to restart it here; restart ATS and the Monitor by hand')
+    script = f'{shlex.join([ctl, "reset-failed", *units])}; {shlex.join([ctl, "restart", *units])}'
+    result = subprocess.run([run, f'--on-active={int(delay)}', f'--unit=ats-restart-{secrets.token_hex(4)}', '--collect', '--quiet',
+                             '--description=ATS update: restart ATS and the Monitor', '/bin/sh', '-c', script],
+                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise UpdateError('ATS was updated, but its restart could not be scheduled: ' + ((result.stderr or '').strip().splitlines() or ['no details'])[-1][:200])
+    return units
+
+
+def local_update(also_restart=(), dirs=None, restarter=schedule_units_restart):
+    """Update the Local's ATS checkout; restart its daemon (and `also_restart`, the Monitor's own unit) when new code
+    arrived or the daemon still runs older code than the files on disk. Returns what changed and what restarts."""
+    if not LOCK.acquire(blocking=False):
+        raise UpdateError('An update is already running')
+    try:
+        directory = (dirs or directories())['ats']
+        result = {'ats': update_one('ats', directory)}
+        state = local_state(directory)
+        extra = [u for u in (also_restart or []) if isinstance(u, str) and UNIT.match(u)]
+        needed = result['ats']['changed'] or state['stale']
+        if needed and not state['unit']:
+            raise UpdateError('ATS was updated, but its daemon was not found running under systemd; restart it by hand')
+        result['restart'] = restarter([state['unit'], *extra]) if needed else []
         return result
     finally:
         forget_access()
