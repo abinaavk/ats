@@ -24,6 +24,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 
 TOOLS = ('claude', 'codex', 'agy')             # agy: Google's Antigravity CLI
@@ -79,6 +80,24 @@ def _settings():
         return {}
 
 
+def settings_problem():
+    """Why this process cannot read the ATS settings file, or '' when it can.
+
+    ats_terminal.settings() answers {} on any failure, which made a Monitor whose Python lacks PyYAML report that ai_user
+    was missing although it is set: say what really went wrong instead."""
+    try:
+        import ats_server_cli
+        ats_server_cli.ats_settings()
+    except ImportError as exc:
+        return (f'This process cannot read the ATS settings file ({exc}), so the AI account set there is unseen. '
+                f'Install PyYAML for it ({sys.executable} -m pip install PyYAML) and restart it.')
+    except OSError as exc:
+        return f'The ATS settings file could not be read here ({exc.strerror or exc}).'
+    except Exception:
+        return 'The ATS settings file could not be parsed; check /etc/ats/config.yml.'
+    return ''
+
+
 def option(name):
     """ATS_AI_<NAME> from the environment, else ai_<name> in the ATS settings file (/etc/ats/config.yml).
 
@@ -106,6 +125,9 @@ def ai_user():
     """The account sessions run as: ai_user (ATS_AI_USER), else ATS_TERMINAL_USER, else the ATS service user."""
     name = option('user') or os.environ.get('ATS_TERMINAL_USER') or _settings().get('service_user')
     if not name:
+        problem = settings_problem()
+        if problem:
+            raise LaunchError(problem)
         raise LaunchError('No account is set for AI sessions; add "ai_user: <login>" to /etc/ats/config.yml, '
                           'using the login that has Claude Code, Codex or Antigravity installed')
     try:
