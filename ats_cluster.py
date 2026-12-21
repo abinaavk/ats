@@ -330,6 +330,56 @@ class Store:
             else:
                 db.execute('UPDATE servers SET connected=0,secret=NULL,revocation_pending=0,revision=revision+1 WHERE id=?', (sid,))
 
+    def removal(self, sid):
+        """What removing saved Global `sid` takes away here, for the operator to read before confirming."""
+        self._local()
+        server = self.server(sid)
+        if server['local']:
+            raise ValueError('The primary Local cannot be removed')
+        import ats_mutes
+        with self.db() as db:
+            routes = [dict(r) for r in db.execute('SELECT repository,service,branch FROM routes WHERE server_id=? ORDER BY repository', (sid,))]
+        mutes = sum(1 for m in ats_mutes.load(self) if m['server_id'] == sid)
+        return {'id': sid, 'name': server['name'], 'domain': server['domain'], 'paired': server['secret'] is not None,
+                'connected': bool(server['connected']), 'routes': routes, 'mutes': mutes}
+
+    def remove(self, sid, confirm, force=False):
+        """Forget saved Global `sid`: revoke its key on the Global, then delete it, its webhook mappings and its mutes here.
+
+        `confirm` must be the server's name exactly as saved. When the Global cannot confirm the revocation (offline, tunnel
+        down, already reset) nothing is changed unless `force` is set; then it is removed here anyway and its key stays
+        valid on that machine until it is rotated there. Services on the Global are never touched."""
+        self._local()
+        server = self.server(sid)
+        if server['local']:
+            raise ValueError('The primary Local cannot be removed')
+        if not isinstance(confirm, str) or confirm.strip() != server['name']:
+            raise ValueError(f"Type the server name exactly ({server['name']}) to confirm")
+        revoked = None                                  # None: it had no key here to revoke
+        if server['secret']:
+            try:
+                result = remote(dict(server, connected=1), {'kind': 'revoke'})
+                if not isinstance(result, dict) or result.get('revoked') is not True:
+                    raise TransportError('the Global did not confirm it', 'protocol')
+                revoked = True
+            except (ValueError, OSError) as exc:
+                if not force:
+                    raise TransportError(f"{server['name']} could not revoke its key ({exc}). Nothing was removed.",
+                                         getattr(exc, 'code', 'unavailable')) from None
+                revoked = False
+        import ats_mutes
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if revoked is not True:
+                self._unchanged(db, server)             # after a revocation the key is dead anyway: remove it whatever changed
+            routes = db.execute('DELETE FROM routes WHERE server_id=?', (sid,)).rowcount
+            mutes = ats_mutes._read(db)
+            kept = [m for m in mutes if m['server_id'] != sid]
+            ats_mutes._write(db, kept)
+            db.execute('DELETE FROM servers WHERE id=? AND local=0', (sid,))
+        return {'removed': True, 'id': sid, 'name': server['name'], 'revoked': revoked, 'routes': routes,
+                'mutes': len(mutes) - len(kept)}
+
     def update_server(self, sid, label, origin):
         self._local()
         server = self.server(sid)
