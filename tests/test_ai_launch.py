@@ -200,6 +200,12 @@ class TmuxTests(Base):
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
 class ReplyAndAdoptTests(Base):
     """Answering a session without opening it, opening one started in another tmux, and moving one into ATS."""
+    def tearDown(self):
+        # before Base removes the temporary folder that holds the socket, or kill-server cannot reach that tmux any more
+        for sock in getattr(self, 'own_sockets', []):
+            subprocess.run(['tmux', '-S', sock, 'kill-server'], capture_output=True)
+        super().tearDown()
+
     def pane(self, sock, target, want):
         out = ''
         for _ in range(60):
@@ -227,7 +233,7 @@ class ReplyAndAdoptTests(Base):
         sock = str(Path(self.tmp.name) / 'own.sock')
         subprocess.run(['tmux', '-S', sock, 'new-session', '-d', '-s', 'mine', 'cat'], check=True)
         pane = subprocess.run(['tmux', '-S', sock, 'display', '-p', '-t', 'mine', '#{pane_id}'], capture_output=True, text=True).stdout.strip()
-        self.addCleanup(subprocess.run, ['tmux', '-S', sock, 'kill-server'], capture_output=True)
+        self.own_sockets = getattr(self, 'own_sockets', []) + [sock]
         info = {'pid': 4242, 'user': self.entry.pw_name, 'argv': ['claude'], 'kind': 'claude', 'cwd': str(self.project)}
         for target, value in (('_proc_info', lambda pid: info if pid == 4242 else None), ('_tmux_of', lambda pid: (sock, pane))):
             p = mock.patch.object(ats_ai_sessions, target, side_effect=value)
