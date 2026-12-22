@@ -11,7 +11,7 @@ The Monitor attaches to one by opening an ordinary ATS terminal whose program is
 "ai"); closing that terminal only detaches. The tmux configuration hides everything tmux would add (no status line, no
 prefix key), so what the browser shows is the program's own screen.
 
-Requests come only from the signed channel (ats_remote kinds ai.start / ai.stop) or the root-only ATS CLI
+Requests come only from the signed channel (ats_remote kinds ai.start / ai.stop / ai.send / ai.adopt) or the root-only ATS CLI
 (`app.py --api ai.start`), which the Local Monitor runs behind its sign-in. Nothing a caller sends reaches a shell: the
 tool is one of two names, the folder is checked as a directory the AI user can enter, a resume id must look like a
 session id, and the command line is built here from those checked values.
@@ -261,7 +261,7 @@ def _tmux(entry, *args, conf=None):
 def launch_info():
     """What the Monitor needs to offer "New session" for this server. Never raises."""
     info = {'available': False, 'reason': '', 'user': None, 'tools': {t: False for t in TOOLS}, 'persistent': False,
-            'home': None, 'max': max_sessions()}
+            'home': None, 'max': max_sessions(), 'send': True, 'adopt': True, 'attach_external': True}
     if _off(option('launch')):
         info['reason'] = 'Starting sessions is turned off on this server (ai_launch is off in /etc/ats/config.yml or ATS_AI_LAUNCH=off)'
         return info
@@ -453,10 +453,130 @@ def stop(name):
     return {'stopped': True, 'name': name}
 
 
+EXTERNAL = re.compile(r'pid-([0-9]{1,9})\Z')
+SEND_LIMIT = 8000
+
+
+def _external(entry, pid):
+    """(socket, pane) for a Claude Code / Codex / agy process of the AI user that was started outside ATS but runs inside a
+    tmux pane (any tmux server of that user: it inherited TMUX and TMUX_PANE). Raises when it is not such a process."""
+    try:
+        import ats_ai_sessions as sessions
+    except ImportError:
+        raise LaunchError('ATS on this server cannot read running sessions') from None
+    info = sessions._proc_info(pid)
+    if not info:
+        raise LaunchError('That session is no longer running')
+    if info['user'] != entry.pw_name:
+        raise LaunchError(f'That session runs as {info["user"] or "another account"}, not as {entry.pw_name}, so it cannot be opened here')
+    if any(a in ('-p', '--print') for a in info['argv']):
+        raise LaunchError('That is a one-off (headless) run with no screen to open')
+    found = sessions._tmux_of(pid)
+    if not found:
+        raise LaunchError('That session does not run inside tmux, so its screen cannot be opened from here; '
+                          'use Move to ATS to continue it in a session ATS keeps')
+    sock, pane = found
+    try:
+        st = os.stat(sock)
+    except OSError:
+        raise LaunchError('The tmux server that session runs in is gone') from None
+    import stat as stat_mod
+    if not stat_mod.S_ISSOCK(st.st_mode) or st.st_uid != entry.pw_uid:
+        raise LaunchError('The tmux socket of that session does not belong to ' + entry.pw_name)
+    return sock, pane
+
+
+def _target(entry, name):
+    """(tmux argv prefix, pane target) for a managed session name or 'pid-<pid>' of a session in another tmux."""
+    if isinstance(name, str) and EXTERNAL.match(name):
+        sock, pane = _external(entry, int(EXTERNAL.match(name).group(1)))
+        tmux = tmux_bin()
+        if not tmux:
+            raise LaunchError('tmux is not installed on this server')
+        return [tmux, '-S', sock], pane
+    _known(entry, name)
+    return _tmux(entry), f'={name}:'
+
+
 def attach(name):
-    """(account, argv) for a terminal that shows session `name`; closing that terminal only detaches."""
+    """(account, argv) for a terminal that shows session `name` (one ATS started, or 'pid-<pid>' for one started elsewhere
+    inside tmux); closing that terminal only detaches."""
     if _off(option('launch')):
         raise LaunchError('AI sessions are turned off on this server (ai_launch is off in /etc/ats/config.yml or ATS_AI_LAUNCH=off)')
     entry = ai_user()
+    if isinstance(name, str) and EXTERNAL.match(name):
+        base, pane = _target(entry, name)
+        # show that pane's window, then attach to its session (the user's own tmux keeps its look: status line and all)
+        return entry, base + ['select-window', '-t', pane, ';', 'select-pane', '-t', pane, ';', 'attach-session', '-t', pane], _env(entry)
     _known(entry, name)
     return entry, _tmux(entry, 'attach-session', '-t', '=' + name), _env(entry)
+
+
+def send(name, text):
+    """Type `text` into a session and press Enter, as if it were typed in its terminal: a reply to a session waiting for
+    you, without opening it. Pasted with bracketed paste, so line breaks stay in one message instead of sending early."""
+    if _off(option('launch')):
+        raise LaunchError('AI sessions are turned off on this server')
+    if not isinstance(text, str) or not text.strip():
+        raise LaunchError('Write something to send')
+    text = text.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
+    if len(text) > SEND_LIMIT or '\0' in text:
+        raise LaunchError(f'A reply can be at most {SEND_LIMIT} characters')
+    entry = ai_user()
+    base, pane = _target(entry, name)
+    buffer = 'ats-reply-' + secrets.token_hex(4)
+    try:
+        loaded = subprocess.run(base + ['load-buffer', '-b', buffer, '-'], input=text, capture_output=True, text=True,
+                                timeout=TIMEOUT, env=_env(entry), cwd='/', **_as_user(entry))
+    except (subprocess.TimeoutExpired, OSError):
+        raise LaunchError('tmux did not take the reply') from None
+    if loaded.returncode:
+        raise LaunchError('tmux did not take the reply')
+    pasted = _run(entry, base + ['paste-buffer', '-p', '-d', '-b', buffer, '-t', pane])
+    if pasted.returncode:
+        _run(entry, base + ['delete-buffer', '-b', buffer])
+        raise LaunchError('The reply could not be typed into that session')
+    time.sleep(0.3)                     # let the program take the paste before Enter, or it lands inside the pasted text
+    _run(entry, base + ['send-keys', '-t', pane, 'Enter'])
+    return {'sent': True, 'name': name, 'chars': len(text)}
+
+
+def adopt(pid, resume, cwd=None, tool=None, rows=40, cols=120):
+    """Move a session started outside ATS into a session ATS keeps: end its process (it saves as it goes) and resume the
+    same conversation here. For a session in a plain terminal, whose screen cannot be opened from anywhere else."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        raise LaunchError('Unknown session')
+    if not isinstance(resume, str) or not RESUME.match(resume):
+        raise LaunchError('That session has no id to resume yet; send it a message first')
+    entry = ai_user()
+    try:
+        import ats_ai_sessions as sessions
+    except ImportError:
+        raise LaunchError('ATS on this server cannot read running sessions') from None
+    info = sessions._proc_info(pid)
+    if not info:
+        raise LaunchError('That session is no longer running')
+    if info['user'] != entry.pw_name:
+        raise LaunchError(f'That session runs as {info["user"] or "another account"}, not {entry.pw_name}')
+    if tool not in (None, info['kind']):
+        raise LaunchError('That process is not the session you picked; reload and try again')
+    if any(m['pid'] == pid for m in list_managed(entry)):
+        raise LaunchError('ATS already keeps that session; open it instead')
+    import signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        raise LaunchError('ATS may not end that process') from None
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and sessions._proc_info(pid):
+        time.sleep(0.25)
+    if sessions._proc_info(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        time.sleep(0.5)
+    started = start(info['kind'], cwd or info['cwd'] or None, resume, rows, cols)
+    return dict(started, adopted=pid)

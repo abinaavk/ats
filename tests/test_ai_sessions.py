@@ -221,12 +221,14 @@ class ListTests(Fixture):
         history = data['tokens']['history']
         self.assertEqual((history['span'], history['capped']), (ai.HISTORY_DAYS, False))
         month_day = ai.day_of(time.time() - 40 * 86400)
-        self.assertEqual(history['days'][month_day], {'total': 2565, 'claude': 2565})     # a file not in the list still counts
+        day = history['days'][month_day]
+        self.assertEqual((day['total'], day['claude']), (2565, 2565))     # a file not in the list still counts
+        self.assertEqual((day['fresh'], day['cost']), (365, 0.0))        # everything but cache reads; the test model has no price
         self.assertNotIn(ai.day_of(time.time() - 400 * 86400), history['days'])           # older than a year
         self.assertEqual(sum(d['total'] for d in history['days'].values()), 9269 + 2565)
         self.assertEqual(list(history['days']), sorted(history['days']))
         today = history['days'].get(ai.day_of(time.time() - 120), {})
-        self.assertEqual(set(today) - {'total'}, {'claude', 'codex', 'agy'})
+        self.assertEqual(set(today) - {'total', 'fresh', 'cost', 'models'}, {'claude', 'codex', 'agy'})
 
     def test_a_growing_file_is_read_from_where_it_stopped(self):
         with self.no_procs:
@@ -467,3 +469,53 @@ class TokenMemoryTests(unittest.TestCase):
         ai._history(files, now)
         self.assertNotIn('/gone/old.jsonl', ai._token_cache)
         self.assertTrue(all(f['path'] in ai._token_cache for f in files))
+
+
+class UsabilityTests(unittest.TestCase):
+    """Cost at API prices, what a session is doing now, and the memory a session and its children use."""
+    def test_models_are_priced_by_their_family_and_unknown_ones_are_not_guessed(self):
+        self.assertEqual(ai.model_key('claude-opus-5-5'), 'claude-opus-5-5')
+        self.assertEqual(ai.model_key('claude-opus-5-5[1m]'), 'claude-opus-5-5')
+        self.assertEqual(ai.model_key('us.anthropic.claude-sonnet-4-6'), 'claude-sonnet-4-6')
+        self.assertEqual(ai.model_key('claude-opus-5'), 'claude-opus-5')            # not taken for opus-5-5
+        self.assertIsNone(ai.model_key('gpt-5-codex'))
+        self.assertIsNone(ai.cost_of('gpt-5-codex', {'input': 1000}))
+        # 1M input $4 + 1M output $20 + 1M cache read $0.20 + 1M 5-minute write $5 on Opus 5.5
+        self.assertAlmostEqual(ai.cost_of('claude-opus-5-5', {'input': 10**6, 'output': 10**6, 'cache_read': 10**6, 'cache_write': 10**6}), 29.2)
+        # a 1-hour write costs twice the input price
+        self.assertAlmostEqual(ai.cost_of('claude-opus-5-5', {'cache_write': 10**6, 'cache_write_1h': 10**6}), 8.0)
+
+    def test_a_sessions_cost_and_fresh_tokens_leave_out_nothing_and_count_cache_reads_apart(self):
+        state = ai._blank_tokens()
+        ai._claude_usage(state, {'type': 'assistant', 'timestamp': TODAY, 'message': {'id': 'm1', 'model': 'claude-opus-5-5',
+                         'usage': usage(1000, 500, read=100000, write=2000)}})
+        ai._codex_usage(state, {'type': 'turn_context', 'payload': {'model': 'gpt-5-codex'}})
+        self.assertEqual(state['fresh'], 3500)
+        self.assertAlmostEqual(state['cost'], (1000 * 4 + 500 * 20 + 100000 * 0.2 + 2000 * 5) / 1e6)
+        day = ai.day_of(ai.parse_time(TODAY))
+        self.assertEqual(state['day_models'][day]['claude-opus-5-5'][0], 3500)
+
+    def test_doing_names_the_running_tool_or_thinking_and_nothing_once_it_answered(self):
+        call = {'type': 'assistant', 'timestamp': TODAY, 'message': {'content': [
+            {'type': 'tool_use', 'name': 'Bash', 'input': {'command': './gradlew assembleDebug --token sk-ant-abcdefghijklmnopqrstuvwx'}}]}}
+        result = {'type': 'user', 'timestamp': TODAY, 'message': {'content': [{'type': 'tool_result', 'content': 'ok'}]}}
+        said = {'type': 'assistant', 'timestamp': TODAY, 'message': {'content': [{'type': 'text', 'text': 'Done.'}]}}
+        now = ai.doing('claude', [call])
+        self.assertEqual(now['tool'], 'Bash')
+        self.assertTrue(now['detail'].startswith('./gradlew assembleDebug'))
+        self.assertNotIn('sk-ant-abcdefghijklmnopqrstuvwx', now['detail'])        # masked like every message
+        self.assertEqual(ai.doing('claude', [call, result])['tool'], 'thinking')
+        self.assertIsNone(ai.doing('claude', [call, result, said]))
+        codex = [{'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'shell', 'arguments': '{"command": ["npm", "test"]}'}}]
+        self.assertEqual(ai.doing('codex', codex), {'tool': 'shell', 'detail': 'npm test', 'at': None})
+
+    def test_memory_is_read_from_meminfo(self):
+        with mock.patch.object(ai, '_read', return_value='MemTotal: 8000 kB\nMemAvailable: 2000 kB\nSwapTotal: 4000 kB\nSwapFree: 1000 kB\n'):
+            self.assertEqual(ai.memory(), {'total': 8192000, 'available': 2048000, 'swap_total': 4096000, 'swap_free': 1024000})
+
+    def test_a_process_in_tmux_offers_to_be_opened_by_pid(self):
+        base = {'pid': 77, 'user': 'u', 'cwd': '/', 'started': None, 'cpu': 0, 'rss': 1, 'tty': '', 'args': 'claude', 'headless': False,
+                'tree_rss': 5, 'tree_top': []}
+        self.assertEqual(ai._process_view(dict(base, tmux=('/tmp/s', '%1')))['attach'], 'pid-77')
+        self.assertIsNone(ai._process_view(dict(base, tmux=None))['attach'])
+        self.assertIsNone(ai._process_view(dict(base, tmux=('/tmp/s', '%1'), headless=True))['attach'])
