@@ -165,6 +165,28 @@ class ListTests(Fixture):
         for hidden in ('SECRET', 'hunter22', 'sk-ant-abcdefghijklmnopqrstuvwx', 'private reasoning'):
             self.assertNotIn(hidden, body)
 
+    def test_sessions_written_just_before_the_server_started_are_marked_interrupted(self):
+        # claude was written 10 min ago, codex 11 min, agy 12 min, the old codex 30 days ago
+        boot = int(time.time() - 600 + 30)          # the server started 30 s after claude's last write
+        with self.no_procs, mock.patch.object(ai, '_boot_time', return_value=boot):
+            data = ai.collect()
+        s = self.by_tool(data)
+        self.assertTrue(s['claude'].get('interrupted'))
+        self.assertTrue(s['codex'].get('interrupted'))
+        self.assertTrue(s['agy'].get('interrupted'))
+        self.assertFalse(s['codex:old'].get('interrupted'))     # long before the restart
+        self.assertEqual(data['interrupted'], 3)
+        self.assertEqual(data['booted'], ai.iso(boot))
+
+    def test_a_session_written_after_the_start_or_still_running_is_not_interrupted(self):
+        boot = int(time.time() - 7200)              # two hours ago: everything recent was written after it
+        with self.no_procs, mock.patch.object(ai, '_boot_time', return_value=boot):
+            data = ai.collect()
+        self.assertFalse(any(x.get('interrupted') for x in data['sessions']))
+        self.assertEqual(data['interrupted'], 0)
+        self.assertFalse(ai.is_interrupted({'id': 'x1234', 'updated_ts': 100, 'archived': False}, 0))   # no boot time known
+        self.assertFalse(ai.is_interrupted({'id': None, 'updated_ts': 100}, 200))                         # nothing to resume
+
     def test_token_use_counts_each_reply_once_and_adds_up_by_day(self):
         with self.no_procs:
             data = ai.collect()

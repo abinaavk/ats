@@ -49,6 +49,7 @@ PREVIEW_CHARS = 240
 DETAIL_MESSAGES = 40
 DETAIL_CHARS = 4000
 RUNNING_SECONDS = 30             # written to this recently while its process is alive: working, not waiting
+INTERRUPT_WINDOW = 60 * 60       # an ended session written to this before the server started was cut off (a freeze can last 20+ min)
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 1000
 DAYS = 14                        # daily token totals kept for the chart
@@ -969,6 +970,7 @@ def collect(limit=DEFAULT_LIMIT, launch=None):
             summaries[f['path']] = summarize(f)
         except OSError:
             continue
+    boot = _boot_time() if procs is not None else 0
     matched = match(procs or [], [f for f in chosen if f['path'] in summaries], summaries)
     by_path_pid = {path: pid for pid, path in matched.items()}
     proc_by_pid = {p['pid']: p for p in procs or []}
@@ -993,6 +995,8 @@ def collect(limit=DEFAULT_LIMIT, launch=None):
             s['status'] = 'running' if now - f['mtime'] < RUNNING_SECONDS else 'ended'
         else:
             s['status'] = 'ended'
+        if s['status'] == 'ended' and is_interrupted(s, boot):
+            s['interrupted'] = True
         if index < limit or pid:
             sessions.append(s)
     for p in procs or []:
@@ -1030,8 +1034,17 @@ def collect(limit=DEFAULT_LIMIT, launch=None):
                    'history': {'days': history, 'span': HISTORY_DAYS, 'capped': capped}},
         'roots': [{'tool': t, 'path': p, 'user': u, 'sessions': sum(f['root'] == p for f in files)} for t, p, u in found_roots],
         'limit': limit, 'more': len(files) > limit, 'process_scan': procs is not None, 'notes': notes,
-        'launch': launch, 'managed': managed,
+        'launch': launch, 'managed': managed, 'booted': iso(boot) if boot else None,
+        'interrupted': sum(bool(s.get('interrupted')) for s in sessions),
     }
+
+
+def is_interrupted(s, boot):
+    """True when a session that is no longer running was last written to in the INTERRUPT_WINDOW before this server
+    started: it was most likely working when the server froze, crashed or rebooted, so the Monitor offers to resume it.
+    A session resumed since then is written to after the start, so it no longer counts."""
+    updated = s.get('updated_ts') or 0
+    return bool(boot and s.get('id') and not s.get('archived') and boot - INTERRUPT_WINDOW <= updated < boot)
 
 
 def launch_state():
