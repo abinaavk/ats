@@ -349,11 +349,13 @@ def run(a,op,args):
             return ats_update.local_update(also)
         except ats_update.UpdateError as error:
             raise a.ServiceOpError(str(error),'conflict') from None
-    if op in ('ai.start','ai.stop'):
-        # The Local Monitor starts and closes AI sessions through this root-only CLI, so they belong to ATS, not to the Monitor.
+    if op in ('ai.start','ai.stop','ai.send','ai.adopt'):
+        # The Local Monitor starts, closes, answers and adopts AI sessions through this root-only CLI, so they belong to ATS.
         import ats_ai_launch
         try:
             if op=='ai.start':return ats_ai_launch.start(args.get('tool'),args.get('cwd'),args.get('resume'),args.get('rows',40),args.get('cols',120))
+            if op=='ai.send':return ats_ai_launch.send(args.get('name'),args.get('text'))
+            if op=='ai.adopt':return ats_ai_launch.adopt(args.get('pid'),args.get('resume'),args.get('cwd'),args.get('tool'),args.get('rows',40),args.get('cols',120))
             return ats_ai_launch.stop(args.get('name'))
         except ats_ai_launch.LaunchError as error:
             raise a.ServiceOpError(str(error),'validation') from None

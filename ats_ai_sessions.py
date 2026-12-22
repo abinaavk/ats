@@ -447,9 +447,47 @@ def _num(value):
     return value if isinstance(value, int) and value >= 0 else 0
 
 
+# API list prices in US dollars per million tokens: (input, output, cache read, 5-minute cache write). A 1-hour cache write
+# costs twice the input price. Used only for an estimate of what a session would cost at API rates (a subscription bills
+# differently); a model not listed here is counted as unpriced, never guessed. Longest matching prefix wins.
+PRICES = {
+    'claude-fable-5-2': (8.0, 40.0, 0.20, 10.0), 'claude-mythos-5-2': (8.0, 40.0, 0.20, 10.0),
+    'claude-fable-5-1': (10.0, 50.0, 0.25, 12.5), 'claude-mythos-5-1': (10.0, 50.0, 0.25, 12.5),
+    'claude-fable-5': (10.0, 50.0, 1.0, 12.5), 'claude-mythos-5': (10.0, 50.0, 1.0, 12.5),
+    'claude-opus-5-5': (4.0, 20.0, 0.20, 5.0), 'claude-opus-5': (5.0, 25.0, 0.50, 6.25),
+    'claude-opus-4-8': (5.0, 25.0, 0.50, 6.25), 'claude-opus-4-7': (5.0, 25.0, 0.50, 6.25), 'claude-opus-4-6': (5.0, 25.0, 0.50, 6.25),
+    'claude-sonnet-5-5': (2.0, 10.0, 0.10, 2.5), 'claude-sonnet-5': (2.0, 10.0, 0.20, 2.5),
+    'claude-sonnet-4-6': (3.0, 15.0, 0.30, 3.75),
+    'claude-haiku-5-5': (0.10, 0.50, 0.01, 0.125), 'claude-haiku-4-5': (1.0, 5.0, 0.10, 1.25),
+}
+_PRICE_KEYS = sorted(PRICES, key=len, reverse=True)
+_MODEL_NOISE = re.compile(r'(\[[^\]]*\]|-\d{8}|@\d{8})$')
+
+
+def model_key(model):
+    """The PRICES key for a model id as transcripts write it ('claude-opus-5-5[1m]', 'us.anthropic.claude-…'), or None."""
+    if not isinstance(model, str) or not model:
+        return None
+    name = model.lower().rsplit('.', 1)[-1] if 'anthropic.' in model.lower() else model.lower()
+    name = _MODEL_NOISE.sub('', _MODEL_NOISE.sub('', name.strip()))
+    return next((k for k in _PRICE_KEYS if name == k or name.startswith(k + '-') or name.startswith(k + '[')), None)
+
+
+def cost_of(model, counts):
+    """Dollars for one reply's token counts at API list prices, or None when the model has no known price."""
+    key = model_key(model)
+    if not key:
+        return None
+    inp, out, read, write5 = PRICES[key]
+    hour = min(counts.get('cache_write_1h', 0), counts.get('cache_write', 0))
+    return (counts.get('input', 0) * inp + counts.get('output', 0) * out + counts.get('cache_read', 0) * read
+            + (counts.get('cache_write', 0) - hour) * write5 + hour * inp * 2) / 1e6
+
+
 def _blank_tokens():
     return {'tokens': dict.fromkeys(TOKEN_FIELDS, 0), 'days': {}, 'models': {}, 'context': None, 'window': None,
-            'offset': 0, 'ids': {}, 'codex_total': None, 'replies': 0}
+            'offset': 0, 'ids': {}, 'codex_total': None, 'replies': 0,
+            'cost': 0.0, 'fresh': 0, 'unpriced': 0, 'day_models': {}}
 
 
 def _add(state, at_ts, model, counts):
@@ -462,6 +500,18 @@ def _add(state, at_ts, model, counts):
         state['days'][day] = state['days'].get(day, 0) + total
     if model:
         state['models'][model] = state['models'].get(model, 0) + total
+    # "fresh" tokens: everything but cache reads, which re-read the same conversation on every reply and dwarf the rest
+    fresh = total - counts.get('cache_read', 0)
+    cost = cost_of(model, counts)
+    state['fresh'] += fresh
+    if cost is None:
+        state['unpriced'] += total
+    else:
+        state['cost'] += cost
+    if day:
+        slot = state['day_models'].setdefault(day, {}).setdefault(model_key(model) or model or 'unknown', [0, 0.0])
+        slot[0] += fresh
+        slot[1] += cost or 0.0
 
 
 def _claude_usage(state, record):
@@ -481,6 +531,9 @@ def _claude_usage(state, record):
               'cache_read': _num(usage.get('cache_read_input_tokens')), 'cache_write': _num(usage.get('cache_creation_input_tokens'))}
     if not any(counts.values()):
         return
+    split = usage.get('cache_creation') if isinstance(usage.get('cache_creation'), dict) else {}
+    if _num(split.get('ephemeral_1h_input_tokens')):
+        counts['cache_write_1h'] = _num(split.get('ephemeral_1h_input_tokens'))     # priced at 2x input, not 1.25x
     model = message.get('model') if message.get('model') != '<synthetic>' else None
     state['replies'] += 1
     _add(state, parse_time(record.get('timestamp')), model, counts)
@@ -570,7 +623,9 @@ def tokens(entry):
                     state['offset'] += end + 1
                     handle.seek(state['offset'])
         out = {'tokens': dict(state['tokens']), 'days': dict(state['days']), 'models': dict(state['models']),
-               'context': state['context'], 'window': state['window'], 'replies': state['replies']}
+               'context': state['context'], 'window': state['window'], 'replies': state['replies'],
+               'cost': round(state['cost'], 4), 'fresh': state['fresh'], 'unpriced': state['unpriced'],
+               'day_models': {d: {m: list(v) for m, v in ms.items()} for d, ms in state['day_models'].items()}}
     return out
 
 
@@ -620,6 +675,8 @@ def summarize(entry):
         'size': entry['size'], 'archived': entry['archived'],
         'tokens': used['tokens'], 'context': used['context'], 'window': used['window'], 'replies': used['replies'],
         'models': used['models'], '_days': used['days'],
+        'cost': used['cost'] if used['cost'] or not used['unpriced'] else None, 'fresh': used['fresh'],
+        'doing': doing(tool, tail or head),
     }
     with _cache_lock:
         _cache[key] = (stamp, summary)
@@ -628,6 +685,62 @@ def summarize(entry):
                 _cache.pop(stale, None)
                 _token_cache.pop(stale, None)
     return summary
+
+
+# ── what a session is doing now ─────────────────────────────────────────
+_DOING_KEYS = ('command', 'file_path', 'path', 'pattern', 'url', 'query', 'description', 'prompt', 'notebook_path')
+
+
+def _tool_detail(name, args):
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return one_line(mask(args), 120)
+    if not isinstance(args, dict):
+        return ''
+    for key in _DOING_KEYS:
+        value = args.get(key)
+        if isinstance(value, list):
+            value = ' '.join(str(v) for v in value)
+        if isinstance(value, str) and value.strip():
+            return one_line(mask(value), 120)
+    return ''
+
+
+def doing(tool, records):
+    """{'tool', 'detail', 'at'} for the step a session was last on: a tool call that has no result yet, or 'thinking' after a
+    result or a prompt; None once it last answered in text (it is then done, or waiting for you). Only meaningful while its
+    process runs: the Monitor shows it for open sessions."""
+    for r in reversed(records or []):
+        if tool == 'claude':
+            kind = r.get('type')
+            if kind not in ('user', 'assistant') or r.get('isSidechain') or r.get('isMeta'):
+                continue
+            content = (r.get('message') or {}).get('content') if isinstance(r.get('message'), dict) else None
+            blocks = content if isinstance(content, list) else []
+            if kind == 'assistant':
+                calls = [b for b in blocks if isinstance(b, dict) and b.get('type') == 'tool_use']
+                if calls:
+                    c = calls[-1]
+                    return {'tool': str(c.get('name') or 'tool')[:60], 'detail': _tool_detail(c.get('name'), c.get('input')), 'at': r.get('timestamp')}
+                if any(isinstance(b, dict) and b.get('type') == 'text' and str(b.get('text', '')).strip() for b in blocks):
+                    return None
+                continue                                  # a thinking-only record: look further back
+            return {'tool': 'thinking', 'detail': '', 'at': r.get('timestamp')}       # a tool result or your prompt
+        if tool == 'codex':
+            payload = r.get('payload') if isinstance(r.get('payload'), dict) else {}
+            kind = payload.get('type') if r.get('type') in ('response_item', 'event_msg') else None
+            if kind in ('function_call', 'local_shell_call', 'custom_tool_call'):
+                args = payload.get('arguments') or payload.get('input') or (payload.get('action') or {})
+                return {'tool': str(payload.get('name') or 'shell')[:60], 'detail': _tool_detail(payload.get('name'), args), 'at': r.get('timestamp')}
+            if kind in ('function_call_output', 'custom_tool_call_output', 'user_message'):
+                return {'tool': 'thinking', 'detail': '', 'at': r.get('timestamp')}
+            if kind in ('agent_message', 'message') and (kind == 'agent_message' or payload.get('role') == 'assistant'):
+                return None
+            continue
+        return None
+    return None
 
 
 # ── running processes (/proc) ───────────────────────────────────────────
@@ -792,6 +905,76 @@ def _home_of(user):
         return None
 
 
+def _tree():
+    """({pid: [child pids]}, {pid: rss bytes}) for every process, read once per scan: a session's MCP servers, shells and
+    builds are its children, and they often use more memory than the session itself."""
+    kids, rss = {}, {}
+    page = os.sysconf('SC_PAGE_SIZE')
+    for name in os.listdir(PROC):
+        if not name.isdigit():
+            continue
+        stat = _read(os.path.join(PROC, name, 'stat')) or ''
+        fields = stat[stat.rfind(')') + 2:].split() if ')' in stat else []
+        if len(fields) < 22:
+            continue
+        pid = int(name)
+        kids.setdefault(int(fields[1]), []).append(pid)
+        rss[pid] = int(fields[21]) * page
+    return kids, rss
+
+
+def _label(pid):
+    """A short name for a child process: 'node mojulo', 'python colab-mcp', 'java GradleDaemon', 'bash'."""
+    argv = [a.decode('utf-8', 'replace') for a in (_read(os.path.join(PROC, str(pid), 'cmdline'), True) or b'').rstrip(b'\0').split(b'\0') if a]
+    if not argv:
+        return (_read(os.path.join(PROC, str(pid), 'comm')) or '?').strip()
+    head = os.path.basename(argv[0])
+    if head.startswith(('node', 'python', 'bun', 'deno')):
+        for i, a in enumerate(argv[1:], 1):
+            if a == '-c':
+                return head[:40]
+            if a == '-m' and i + 1 < len(argv):
+                return f"{head.split('.')[0]} {argv[i + 1][:40]}"
+            if not a.startswith('-'):
+                parts = [p for p in a.split('/') if p and p not in ('node_modules', 'scripts', 'bin', 'dist', 'src', 'lib')]
+                return f"{head.split('.')[0]} {(parts[-2] if len(parts) > 1 and parts[-1].startswith(('index', 'main', 'mcp', 'cli')) else parts[-1] if parts else a)[:40]}"
+    if head == 'java':
+        main = next((a for a in reversed(argv) if not a.startswith('-') and '.' in a and '/' not in a), '')
+        return 'java ' + (main.rsplit('.', 1)[-1] or 'app')[:40]
+    return head[:40]
+
+
+def _descendants(pid, kids, skip):
+    out, todo = [], list(kids.get(pid, []))
+    while todo:
+        child = todo.pop()
+        if child in skip:
+            continue
+        out.append(child)
+        todo.extend(kids.get(child, []))
+    return out
+
+
+def memory():
+    """The server's memory from /proc/meminfo, in bytes: {total, available, swap_total, swap_free}."""
+    info = {}
+    for line in (_read(os.path.join(PROC, 'meminfo')) or '').splitlines():
+        key, _, rest = line.partition(':')
+        if key in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree') and rest.split():
+            info[key] = int(rest.split()[0]) * 1024
+    return {'total': info.get('MemTotal', 0), 'available': info.get('MemAvailable', 0),
+            'swap_total': info.get('SwapTotal', 0), 'swap_free': info.get('SwapFree', 0)}
+
+
+def _tmux_of(pid):
+    """(socket, pane) of the tmux pane a process runs in, from the TMUX / TMUX_PANE it inherited, or None."""
+    value, pane = _environ_value(pid, 'TMUX'), _environ_value(pid, 'TMUX_PANE')
+    if not value or not pane or not re.match(r'^%\d{1,6}$', pane):
+        return None
+    socket_file = value.split(',', 1)[0]
+    return (socket_file, pane) if os.path.isabs(socket_file) else None
+
+
 def processes():
     """Running Claude Code and Codex processes (a wrapper and the program it starts count once), or None without /proc."""
     if not os.path.isdir(PROC):
@@ -813,6 +996,11 @@ def processes():
             parent['children'].append(found.pop(pid))
     now = time.monotonic()
     alive, out = set(), []
+    try:
+        kids, all_rss = _tree()
+    except OSError:
+        kids, all_rss = {}, {}
+    leaders = set(found)
     for pid, info in found.items():
         group = [info] + info['children']
         cpu = rss = 0.0
@@ -830,6 +1018,14 @@ def processes():
             rss += member['rss']
             if info['kind'] in ('codex', 'agy'):
                 open_files += _open_jsonl(member['pid'], info['kind'])
+        members = {m['pid'] for m in group}
+        family = [c for m in group for c in _descendants(m['pid'], kids, members | (leaders - {pid}))]
+        heavy = {}
+        for child in sorted(family, key=lambda c: -all_rss.get(c, 0))[:12]:
+            if all_rss.get(child, 0) >= 8 * 1024 * 1024:
+                label = _label(child)
+                heavy[label] = heavy.get(label, 0) + all_rss[child]
+        tree_rss = int(rss + sum(all_rss.get(c, 0) for c in family))
         argv = info['argv']
         started = boot + info['start'] / hz if boot else 0
         config_dir = _environ_value(pid, CONFIG_ENV[info['kind']]) if CONFIG_ENV.get(info['kind']) else None
@@ -850,6 +1046,8 @@ def processes():
             'resume_id': _resume_id(info['kind'], argv), 'open_files': open_files,
             'session_id': record[0] if record else None, 'state': record[1] if record else None,
             'config_dir': config_dir, 'home': home,
+            'tree_rss': tree_rss, 'tree_top': [{'name': k, 'rss': v} for k, v in sorted(heavy.items(), key=lambda x: -x[1])[:4]],
+            'tmux': _tmux_of(pid),
         })
     for key in list(_cpu_seen):
         if key not in alive:
@@ -858,7 +1056,10 @@ def processes():
 
 
 def _process_view(p):
-    return {k: p[k] for k in ('pid', 'user', 'cwd', 'started', 'cpu', 'rss', 'tty', 'args', 'headless')}
+    view = {k: p.get(k) for k in ('pid', 'user', 'cwd', 'started', 'cpu', 'rss', 'tty', 'args', 'headless', 'tree_rss', 'tree_top')}
+    # A session started outside ATS but inside some tmux can be opened from the Monitor by its pid (ats_ai_launch.attach)
+    view['attach'] = f"pid-{p['pid']}" if p.get('tmux') and not p.get('headless') else None
+    return view
 
 
 def match(procs, files, summaries):
@@ -932,14 +1133,24 @@ def _history(files, now):
         for day, count in used['days'].items():
             if day < first or not count:
                 continue
-            slot = out.setdefault(day, {'total': 0})
+            slot = out.setdefault(day, {'total': 0, 'fresh': 0, 'cost': 0.0, 'models': {}})
             slot['total'] += count
             slot[f['tool']] = slot.get(f['tool'], 0) + count
+            for model, (fresh, cost) in (used.get('day_models', {}).get(day) or {}).items():
+                slot['fresh'] += fresh
+                slot['cost'] += cost
+                m = slot['models'].setdefault(model, {'fresh': 0, 'cost': 0.0})
+                m['fresh'] += fresh
+                m['cost'] += cost
     # Forget files that left the window (and were not summarised): otherwise every file ever read stays in memory.
     keep = {f['path'] for f in recent[:HISTORY_FILES]} | set(list(_cache))
     with _token_lock:
         for path in [p for p in _token_cache if p not in keep]:
             del _token_cache[path]
+    for slot in out.values():
+        slot['cost'] = round(slot['cost'], 4)
+        for m in slot['models'].values():
+            m['cost'] = round(m['cost'], 4)
     return dict(sorted(out.items())), len(recent) > HISTORY_FILES
 
 
@@ -1035,6 +1246,7 @@ def collect(limit=DEFAULT_LIMIT, launch=None):
         'roots': [{'tool': t, 'path': p, 'user': u, 'sessions': sum(f['root'] == p for f in files)} for t, p, u in found_roots],
         'limit': limit, 'more': len(files) > limit, 'process_scan': procs is not None, 'notes': notes,
         'launch': launch, 'managed': managed, 'booted': iso(boot) if boot else None,
+        'memory': dict(memory(), sessions=sum(int(p.get('tree_rss') or 0) for p in procs or [])) if procs is not None else None,
         'interrupted': sum(bool(s.get('interrupted')) for s in sessions),
     }
 

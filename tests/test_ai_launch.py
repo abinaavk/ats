@@ -197,6 +197,82 @@ class TmuxTests(Base):
             ats_remote.dispatch(None, {'kind': 'ai.stop', 'name': started['name']})
 
 
+@unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
+class ReplyAndAdoptTests(Base):
+    """Answering a session without opening it, opening one started in another tmux, and moving one into ATS."""
+    def pane(self, sock, target, want):
+        out = ''
+        for _ in range(60):
+            out = subprocess.run(['tmux', '-S', sock, 'capture-pane', '-p', '-t', target], capture_output=True, text=True).stdout
+            if want in out:
+                return out
+            time.sleep(0.1)
+        return out
+
+    def test_a_reply_is_typed_into_a_started_session_with_enter(self):
+        name = launch.start('claude', str(self.project))['name']
+        self.capture(name)
+        result = ats_remote.dispatch(None, {'kind': 'ai.send', 'name': name, 'text': 'yes, build the inline reply'})
+        self.assertEqual((result['sent'], result['chars']), (True, 27))
+        screen = self.pane(launch.socket_path(self.entry), '=' + name + ':', 'yes, build the inline reply\nyes, build')
+        self.assertEqual(screen.count('yes, build the inline reply'), 2)          # typed, then echoed by cat after Enter
+        for bad in ('', '   ', 'x' * (launch.SEND_LIMIT + 1)):
+            with self.assertRaises(launch.LaunchError):
+                launch.send(name, bad)
+        with self.assertRaises(launch.LaunchError):
+            launch.send('ai-claude-00000000', 'hello')
+
+    def outside(self):
+        """A tmux server of the same user that ATS did not start, with one pane, like a session begun over SSH."""
+        sock = str(Path(self.tmp.name) / 'own.sock')
+        subprocess.run(['tmux', '-S', sock, 'new-session', '-d', '-s', 'mine', 'cat'], check=True)
+        pane = subprocess.run(['tmux', '-S', sock, 'display', '-p', '-t', 'mine', '#{pane_id}'], capture_output=True, text=True).stdout.strip()
+        self.addCleanup(subprocess.run, ['tmux', '-S', sock, 'kill-server'], capture_output=True)
+        info = {'pid': 4242, 'user': self.entry.pw_name, 'argv': ['claude'], 'kind': 'claude', 'cwd': str(self.project)}
+        for target, value in (('_proc_info', lambda pid: info if pid == 4242 else None), ('_tmux_of', lambda pid: (sock, pane))):
+            p = mock.patch.object(ats_ai_sessions, target, side_effect=value)
+            p.start()
+            self.addCleanup(p.stop)
+        return sock, pane, info
+
+    def test_a_session_in_another_tmux_can_be_opened_and_answered_by_its_pid(self):
+        sock, pane, info = self.outside()
+        entry, argv, env = launch.attach('pid-4242')
+        self.assertEqual(argv[1:3], ['-S', sock])
+        self.assertEqual(argv[3:], ['select-window', '-t', pane, ';', 'select-pane', '-t', pane, ';', 'attach-session', '-t', pane])
+        launch.send('pid-4242', 'carry on')
+        self.assertIn('carry on', self.pane(sock, pane, 'carry on'))
+        info['user'] = 'someone-else'
+        with self.assertRaises(launch.LaunchError):
+            launch.attach('pid-4242')                     # only the AI account's own sessions
+        info['user'], info['argv'] = self.entry.pw_name, ['claude', '-p', 'hi']
+        with self.assertRaises(launch.LaunchError):
+            launch.attach('pid-4242')                     # a headless run has no screen
+        with self.assertRaises(launch.LaunchError):
+            launch.attach('pid-999')                      # not running
+
+    def test_a_session_outside_tmux_says_to_move_it_and_cannot_be_opened(self):
+        info = {'pid': 4343, 'user': self.entry.pw_name, 'argv': ['claude'], 'kind': 'claude', 'cwd': str(self.project)}
+        with mock.patch.object(ats_ai_sessions, '_proc_info', return_value=info), mock.patch.object(ats_ai_sessions, '_tmux_of', return_value=None):
+            with self.assertRaisesRegex(launch.LaunchError, 'Move to ATS'):
+                launch.attach('pid-4343')
+
+    def test_move_to_ats_ends_the_process_and_resumes_the_conversation_in_atss_tmux(self):
+        proc = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(proc.kill)
+        info = {'pid': proc.pid, 'user': self.entry.pw_name, 'argv': ['claude'], 'kind': 'claude', 'cwd': str(self.project)}
+        alive = lambda pid: info if pid == proc.pid and proc.poll() is None else None
+        with mock.patch.object(ats_ai_sessions, '_proc_info', side_effect=alive):
+            started = ats_remote.dispatch(None, {'kind': 'ai.adopt', 'pid': proc.pid, 'resume': '1b6c7a52-3f0e-4c1e-9a55-0d2f6c1b9e01'})
+        self.assertIsNotNone(proc.poll())                                     # the old process was ended
+        self.assertEqual((started['adopted'], started['tool'], started['cwd']), (proc.pid, 'claude', str(self.project)))
+        self.assertIn('args:--resume 1b6c7a52-3f0e-4c1e-9a55-0d2f6c1b9e01', self.capture(started['name']))
+        with self.assertRaises(launch.LaunchError):
+            launch.adopt(proc.pid, '1b6c7a52-3f0e-4c1e-9a55-0d2f6c1b9e01')     # gone now
+        with self.assertRaises(launch.LaunchError):
+            launch.adopt(proc.pid, 'bad id!')
+
+
 class ScopeTests(Base):
     def test_with_systemd_the_session_starts_in_its_own_scope_as_the_ai_user(self):
         entry = pwd.struct_passwd(('gaia', 'x', 1234, 1234, '', str(self.home), '/bin/sh'))

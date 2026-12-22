@@ -112,11 +112,15 @@ def dispatch(store, data, authenticated=None):
             raise PublicError('Monitor host adapter is not configured on this Global server; '
                               'run "server setup --apply" on it')
         return execute([sys.executable, adapter], data)
-    if kind in ('ai.start', 'ai.stop'):
+    if kind in ('ai.start', 'ai.stop', 'ai.send', 'ai.adopt'):
         import ats_ai_launch
         try:
             if kind == 'ai.start':
                 return ats_ai_launch.start(data.get('tool'), data.get('cwd'), data.get('resume'), data.get('rows', 40), data.get('cols', 120))
+            if kind == 'ai.send':
+                return ats_ai_launch.send(data.get('name'), data.get('text'))
+            if kind == 'ai.adopt':
+                return ats_ai_launch.adopt(data.get('pid'), data.get('resume'), data.get('cwd'), data.get('tool'), data.get('rows', 40), data.get('cols', 120))
             return ats_ai_launch.stop(data.get('name'))
         except ats_ai_launch.LaunchError as exc:
             raise PublicError(str(exc)[:300]) from None
