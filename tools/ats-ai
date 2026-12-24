@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""ats-ai: manage this server's ATS services from an AI session, within the owner's AI access rules.
+
+  ats-ai ai.policy                                     what AI sessions may do here (Allow / Ask / Off per kind)
+  ats-ai services.list
+  ats-ai services.get '{"name": "shop"}'
+  ats-ai services.logs '{"name": "shop", "source": "error", "lines": 80}'
+  ats-ai services.deploy '{"name": "shop", "repo_url": "git@github.com:me/shop.git", "domain": "shop.example.com",
+                           "env": {"CHARGE_ROLE": "api"}}'
+  ats-ai services.env.set '{"name": "shop", "set": {"DEBUG": "0"}, "unset": ["OLD"]}'   change some variables only
+  ats-ai services.config.set '{"name": "shop", "branch": "main", "workers": 2}'
+  ats-ai services.action '{"name": "shop", "action": "restart"}'
+  ats-ai services.redeploy '{"name": "shop"}'
+
+Arguments are one JSON object (or @file, or - for stdin). Progress goes to stderr, the result's data to stdout as JSON.
+Exit status: 0 done, 1 failed, 2 refused or denied by the rules, 3 cannot reach ATS.
+"""
+import json
+import os
+import socket
+import sys
+
+SOCKET = os.path.join(os.environ.get('ATS_AI_SOCKET_DIR', '/run/ats-ai'), 'ats.sock')
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ('-h', '--help'):
+        print(__doc__.strip())
+        return 0
+    op, raw = argv[1], (argv[2] if len(argv) > 2 else '{}')
+    if raw == '-':
+        raw = sys.stdin.read()
+    elif raw.startswith('@'):
+        with open(raw[1:]) as f:
+            raw = f.read()
+    try:
+        args = json.loads(raw or '{}')
+    except ValueError as e:
+        print(f'ats-ai: arguments must be one JSON object ({e})', file=sys.stderr)
+        return 1
+    who = os.environ.get('ATS_AI_WHO') or ('claude-code' if os.environ.get('CLAUDECODE') else os.environ.get('USER', ''))
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(SOCKET)
+    except OSError as e:
+        print(f'ats-ai: cannot reach ATS at {SOCKET} ({e.strerror or e}). Is the ATS daemon running and updated, '
+              'and is this the AI sessions account (ai_user)?', file=sys.stderr)
+        return 3
+    s.sendall((json.dumps({'op': op, 'args': args, 'who': who}) + '\n').encode())
+    result = None
+    with s.makefile('r', encoding='utf-8') as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get('t') == 'result':
+                result = event
+            elif event.get('t') == 'pending':
+                print(f"… {event.get('m')} (request {event.get('id')})", file=sys.stderr, flush=True)
+            elif event.get('m'):
+                print(event['m'], file=sys.stderr, flush=True)
+    if result is None:
+        print('ats-ai: ATS closed the connection without a result', file=sys.stderr)
+        return 1
+    if result.get('ok'):
+        print(json.dumps(result.get('data'), indent=2, ensure_ascii=False))
+        return 0
+    print(f"ats-ai: {result.get('code')}: {result.get('error')}", file=sys.stderr)
+    return 2 if result.get('code') in ('denied', 'off', 'unsupported') else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

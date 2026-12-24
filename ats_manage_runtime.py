@@ -352,6 +352,11 @@ def deploy(a, args):
             a.audit_log('DEPLOY_SUCCESS', name)
             return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'webhook': {'url': a.webhook_url(name), 'secret': secret}}
         except Exception as error:
+            # The rollback below deletes the service folder and with it the app's own logs, which hold the real reason
+            # (a missing app.py, an import error, a bad setting). Keep their last lines in the error.
+            evidence = startup_evidence(a, directory)
+            if evidence:
+                error = a.ServiceOpError(f'{error}\n\n{evidence}', getattr(error, 'code', 'failed'))
             ops.finish(a, record, 'failed', ops.commit(a,s), error)
             for command in (['systemctl','stop',name], ['systemctl','disable',name]):
                 try: a.run_root(command)
@@ -368,7 +373,28 @@ def deploy(a, args):
                     except Exception: pass
             a.run_root(['systemctl','daemon-reload'])
             a.audit_log('DEPLOY_FAILED', name, {'error': a.redact_repo_url(str(error))})
+            if evidence:
+                raise error from None
             raise
+
+
+def startup_evidence(a, directory, lines=25):
+    """The last lines the app wrote to its error and stderr logs, or '' when there are none."""
+    found = []
+    for leaf in ('error.log', 'stderr.log'):
+        path = os.path.join(directory, 'logs', leaf)
+        try:
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.path.getsize(path) - 16384))
+                tail = f.read().decode('utf-8', 'replace').splitlines()[-lines:]
+        except OSError:
+            continue
+        tail = [a.redact_repo_url(line)[:300] for line in tail if line.strip()]
+        if tail:
+            found.append(f'Last lines of logs/{leaf}:\n' + '\n'.join(tail))
+    return '\n\n'.join(found)
 
 
 def backup_unit(a, name, content):
