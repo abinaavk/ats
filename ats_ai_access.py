@@ -1,0 +1,451 @@
+"""AI access: AI sessions (Claude Code, Codex... running as the ai_user) manage this server's services through ATS.
+
+The owner decides what they may do in ATS Monitor → Settings → AI access. Each kind of action is Allow, Ask or Off:
+
+  read     see services, their settings, logs and deploy history
+  create   deploy a new service from a repository
+  edit     change a service's settings: domain, port, branch, workers, limits, environment variables
+  deploy   pull and redeploy, or roll back to an earlier deploy
+  control  start, stop, restart; take a backup
+  delete   remove a service (its folder, unit and route; the database folder is kept by ATS's own delete rules)
+  secrets  Allow or Off: whether what the AI reads includes environment values and webhook secrets
+
+"Ask" puts the request in Monitor (and sends the alert channels a note); the AI's command waits until the owner
+approves or denies it, or 15 minutes pass. Nothing else is reachable: AI sessions cannot update ATS, change the
+tunnel, restore backups, start other AI sessions or touch ATS's own settings.
+
+How it works: the root daemon listens on a Unix socket (SOCKET_DIR/ats.sock) that only root and the ai_user's group can
+open, checks the caller's uid with SO_PEERCRED, applies the rules, and runs the same `app.py --api <operation>` that
+Monitor runs. Every request is kept in a short history Monitor shows. The client is tools/ats-ai (linked as
+/usr/local/bin/ats-ai), one JSON line in and NDJSON events out:
+
+  {"op": "services.list", "args": {}}
+  → {"t": "log", "m": "..."} ... {"t": "pending", "id": "...", "m": "..."} ... {"t": "result", "ok": true, "data": {...}}
+"""
+import asyncio
+import json
+import os
+import re
+import secrets as _secrets
+import shutil
+import socket
+import struct
+import sys
+import time
+
+KV_POLICY = 'ai_access'
+KV_REQUESTS = 'ai_requests'
+SOCKET_DIR = os.environ.get('ATS_AI_SOCKET_DIR', '/run/ats-ai')
+SOCKET_NAME = 'ats.sock'
+CLIENT_LINK = '/usr/local/bin/ats-ai'
+ASK_TIMEOUT = 15 * 60
+RUN_TIMEOUT = 30 * 60
+MAX_REQUEST = 262144
+KEEP = 200
+RULES = ('allow', 'ask', 'off')
+
+GROUPS = {
+    'read': ('See services, settings, logs and deploy history', (
+        'services.list', 'services.get', 'services.status_text', 'services.logs', 'operations.get', 'ports.suggest',
+        'domains.check', 'webhook.get', 'system.dependencies', 'docker.info', 'cloudflare.status', 'cloudflare.dns.get',
+        'cloudflare.dns.check', 'backups.list')),
+    'create': ('Deploy a new service from a repository', ('services.deploy',)),
+    'edit': ('Change settings and environment variables', (
+        'services.config.set', 'services.env.set', 'services.resources', 'webhook.set', 'cloudflare.dns.set')),
+    'deploy': ('Pull and redeploy, or roll back', ('services.redeploy', 'deployments.rollback')),
+    'control': ('Start, stop, restart, back up', ('services.action', 'backups.create')),
+    'delete': ('Remove a service', ('services.delete', 'services.logs.clear')),
+}
+SECRETS = 'secrets'
+DEFAULT = {'enabled': False,
+           'rules': {'read': 'allow', 'create': 'allow', 'edit': 'allow', 'deploy': 'allow', 'control': 'allow',
+                     'delete': 'ask', SECRETS: 'off'}}
+HIDDEN = '••••••'
+ID = re.compile(r'[0-9a-f]{12}')
+
+
+class Refused(Exception):
+    def __init__(self, message, code='denied'):
+        super().__init__(message)
+        self.code = code
+
+
+def group_of(op):
+    if op == 'ai.policy':
+        return 'policy'
+    return next((g for g, (_, ops) in GROUPS.items() if op in ops), None)
+
+
+# ── rules ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def validate(value):
+    if not isinstance(value, dict):
+        raise ValueError('AI access settings must be an object')
+    result = json.loads(json.dumps(DEFAULT))
+    if 'enabled' in value:
+        if not isinstance(value['enabled'], bool):
+            raise ValueError('enabled must be true or false')
+        result['enabled'] = value['enabled']
+    rules = value.get('rules', {})
+    if not isinstance(rules, dict):
+        raise ValueError('rules must be an object')
+    for key, rule in rules.items():
+        if key not in result['rules']:
+            raise ValueError(f'Unknown kind of action: {str(key)[:40]}')
+        allowed = ('allow', 'off') if key == SECRETS else RULES
+        if rule not in allowed:
+            raise ValueError(f'{key} must be one of: {", ".join(allowed)}')
+        result['rules'][key] = rule
+    return result
+
+
+def load(store):
+    saved = store.kv_get(KV_POLICY)
+    try:
+        return validate(saved) if saved else json.loads(json.dumps(DEFAULT))
+    except ValueError:
+        return json.loads(json.dumps(DEFAULT))
+
+
+def save(store, incoming):
+    """Change some of the settings: what is not sent keeps its current value."""
+    if not isinstance(incoming, dict) or not isinstance(incoming.get('rules', {}), dict):
+        raise ValueError('AI access settings must be {"enabled": bool, "rules": {kind: rule}}')
+    current = load(store)
+    value = validate({'enabled': incoming.get('enabled', current['enabled']),
+                      'rules': dict(current['rules'], **incoming.get('rules', {}))})
+    store.kv_set(KV_POLICY, value)
+    return value
+
+
+def describe(policy):
+    """What an AI session can see about the rules: every kind of action, its rule and its operations."""
+    return {'enabled': policy['enabled'],
+            'groups': [{'id': g, 'label': label, 'rule': policy['rules'][g], 'operations': list(ops)} for g, (label, ops) in GROUPS.items()],
+            'secrets': policy['rules'][SECRETS],
+            'ask_timeout_seconds': ASK_TIMEOUT}
+
+
+# ── what the AI is shown ───────────────────────────────────────────────────────────────────────────────────────────
+
+def redact(data, show_secrets):
+    """Environment values and webhook secrets are hidden unless the owner allows secrets."""
+    if show_secrets:
+        return data
+    if isinstance(data, list):
+        return [redact(v, False) for v in data]
+    if not isinstance(data, dict):
+        return data
+    out = {}
+    for key, value in data.items():
+        if key == 'env' and isinstance(value, dict):
+            out[key] = {k: HIDDEN if v not in ('', None) else v for k, v in value.items()}
+        elif key in ('secret', 'webhook_secret') and isinstance(value, str):
+            out[key] = HIDDEN if value else value
+        else:
+            out[key] = redact(value, False)
+    return out
+
+
+def preview(op, args):
+    """The request as Monitor shows it for approval and in the history: environment values never appear."""
+    shown = redact(args, False)
+    if op == 'services.env.set' and isinstance(args.get('set'), dict):
+        shown = dict(shown, set={k: HIDDEN for k in args['set']})
+    text = json.dumps(shown, ensure_ascii=False, sort_keys=True)
+    return text if len(text) <= 2000 else text[:1997] + '...'
+
+
+def merged_env(current, change):
+    """services.env.set: change some variables without knowing (or resending) the others' values."""
+    if not isinstance(change.get('set', {}), dict) or not isinstance(change.get('unset', []), list):
+        raise ValueError('services.env.set takes {"name": ..., "set": {NAME: value}, "unset": [NAME, ...]}')
+    env = dict(current)
+    for key, value in (change.get('set') or {}).items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError('Environment names and values must be strings')
+        env[key] = value
+    for key in change.get('unset') or []:
+        env.pop(key, None)
+    return env
+
+
+# ── requests: the history Monitor shows, and the approvals ─────────────────────────────────────────────────────────
+
+def _change(store, edit):
+    with store.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT value FROM kv WHERE key=?', (KV_REQUESTS,)).fetchone()
+        try:
+            items = json.loads(row['value']) if row else []
+        except ValueError:
+            items = []
+        items = [i for i in items if isinstance(i, dict) and ID.fullmatch(str(i.get('id', '')))]
+        now = time.time()
+        for item in items:
+            if item.get('status') == 'pending' and now - item.get('created', now) > ASK_TIMEOUT:
+                item.update(status='expired', decided=now)
+        result = edit(items, now)
+        db.execute('INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                   (KV_REQUESTS, json.dumps(items[-KEEP:])))
+    return result
+
+
+def history(store):
+    """Newest first: every request, with its status (pending, approved, denied, expired, done, failed, refused)."""
+    return list(reversed(_change(store, lambda items, now: [dict(i) for i in items])))
+
+
+def pending(store):
+    return [i for i in history(store) if i.get('status') == 'pending']
+
+
+def record(store, op, args, group, status, who='', error=''):
+    entry = {'id': _secrets.token_hex(6), 'op': op, 'group': group, 'service': str(args.get('name', ''))[:64],
+             'args': preview(op, args), 'status': status, 'created': time.time(), 'decided': None, 'who': who[:64],
+             'error': error[:500]}
+    _change(store, lambda items, now: items.append(entry))
+    return entry
+
+
+def update(store, rid, **fields):
+    def edit(items, now):
+        for item in items:
+            if item['id'] == rid:
+                item.update(fields)
+                return dict(item)
+        return None
+    return _change(store, edit)
+
+
+def decide(store, rid, approve, by=''):
+    """Monitor's Approve / Deny. Only a pending request can be decided."""
+    if not ID.fullmatch(str(rid)):
+        raise ValueError('Unknown request')
+
+    def edit(items, now):
+        for item in items:
+            if item['id'] == rid:
+                if item.get('status') != 'pending':
+                    raise ValueError(f"This request is already {item.get('status')}")
+                item.update(status='approved' if approve else 'denied', decided=now, decided_by=str(by)[:64])
+                return dict(item)
+        raise ValueError('Unknown request')
+    return _change(store, edit)
+
+
+def status(store, rid):
+    return next((i for i in history(store) if i['id'] == rid), None)
+
+
+# ── the socket ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def peer_uid(writer):
+    sock = writer.get_extra_info('socket')
+    raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+    return struct.unpack('3i', raw)[1]
+
+
+def app_command(app_path):
+    return [sys.executable, app_path, '--api']
+
+
+async def run_op(app_path, op, args, emit, timeout=RUN_TIMEOUT):
+    """Run `app.py --api <op>` as Monitor does, in its own systemd scope so an ATS restart does not cut a deploy short."""
+    argv = app_command(app_path) + [op]
+    if shutil.which('systemd-run') and os.geteuid() == 0:
+        argv = ['systemd-run', '--scope', '--quiet', '--collect', f'--unit=ats-ai-{_secrets.token_hex(4)}'] + argv
+    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                stderr=asyncio.subprocess.PIPE, cwd=os.path.dirname(app_path) or None,
+                                                limit=4 * 1024 * 1024)
+    proc.stdin.write(json.dumps(args).encode())
+    proc.stdin.close()
+    result = None
+
+    async def read():
+        nonlocal result
+        async for line in proc.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get('t') == 'result':
+                result = event
+            else:
+                await emit(event)
+    try:
+        await asyncio.wait_for(read(), timeout)
+        await proc.wait()
+    except asyncio.TimeoutError:
+        proc.kill()
+        return {'t': 'result', 'ok': False, 'code': 'failed', 'error': f'{op} took longer than {timeout // 60} minutes'}
+    if result is None:
+        tail = (await proc.stderr.read()).decode(errors='replace')[-800:]
+        return {'t': 'result', 'ok': False, 'code': 'failed', 'error': f'ATS gave no result (exit {proc.returncode}) {tail}'.strip()}
+    return result
+
+
+class Server:
+    """The daemon side. `runner(op, args, emit)` runs an ATS operation and returns its result event."""
+
+    def __init__(self, store, runner, allowed_uids, read_env=None, notify=None, ask_timeout=ASK_TIMEOUT, poll=1.0):
+        self.store, self.runner, self.allowed = store, runner, set(allowed_uids)
+        self.read_env, self.notify = read_env, notify
+        self.ask_timeout, self.poll = ask_timeout, poll
+
+    async def handle(self, reader, writer):
+        async def emit(event):
+            writer.write((json.dumps(event, ensure_ascii=False) + '\n').encode())
+            await writer.drain()
+        try:
+            try:
+                uid = peer_uid(writer)
+            except OSError:
+                uid = None
+            try:
+                # Read the request first even from a stranger, so the client gets the refusal instead of a broken pipe.
+                line = await asyncio.wait_for(reader.readuntil(b'\n'), 30)
+            except asyncio.IncompleteReadError as e:
+                line = e.partial
+            except asyncio.LimitOverrunError:
+                raise Refused('Request is larger than 256 KiB', 'validation')
+            except asyncio.TimeoutError:
+                raise Refused('No request received', 'validation')
+            if uid not in self.allowed:
+                await emit({'t': 'result', 'ok': False, 'code': 'denied', 'error': 'Only the AI sessions account may use this socket'})
+                return
+            await emit(await self.serve_one(line, emit, uid))
+        except Refused as e:
+            await emit({'t': 'result', 'ok': False, 'code': e.code, 'error': str(e)})
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def serve_one(self, line, emit, uid=None):
+        try:
+            request = json.loads(line or b'{}')
+        except ValueError:
+            raise Refused('Send one JSON line: {"op": "...", "args": {...}}', 'validation')
+        op, args = request.get('op'), request.get('args') or {}
+        who = str(request.get('who') or '')[:64]
+        if not isinstance(op, str) or not isinstance(args, dict):
+            raise Refused('Send one JSON line: {"op": "...", "args": {...}}', 'validation')
+        policy = load(self.store)
+        if not policy['enabled']:
+            raise Refused('AI access is off on this server. The owner can turn it on in ATS Monitor → Settings → AI access.', 'off')
+        group = group_of(op)
+        if group == 'policy':
+            return {'t': 'result', 'ok': True, 'data': describe(policy)}
+        if group is None:
+            record(self.store, op, args, '', 'refused', who, 'not available to AI sessions')
+            raise Refused(f'{op[:60]} is not available to AI sessions. Run "ats-ai ai.policy" to see what is.', 'unsupported')
+        rule = policy['rules'][group]
+        if rule == 'off':
+            record(self.store, op, args, group, 'refused', who, f'{group} is off')
+            raise Refused(f'The owner has turned "{GROUPS[group][0]}" off for AI sessions.', 'denied')
+        if rule == 'ask':
+            entry = record(self.store, op, args, group, 'pending', who)
+            await emit({'t': 'pending', 'id': entry['id'],
+                        'm': f'Waiting for the owner to approve this in ATS Monitor → Settings → AI access (up to {self.ask_timeout // 60} minutes)'})
+            if self.notify:
+                try:
+                    self.notify(f'AI asks to run {op}', f"{entry['service'] or ''} {entry['args']}".strip())
+                except Exception:
+                    pass
+            decision = await self.wait(entry['id'])
+            if decision != 'approved':
+                raise Refused({'denied': 'The owner denied this request.', 'expired': 'Nobody approved this request in time.'}.get(decision, 'The request was not approved.'), 'denied')
+            rid = entry['id']
+        else:
+            rid = record(self.store, op, args, group, 'approved', who)['id']
+        update(self.store, rid, status='running')
+        call_op, call_args = op, args
+        if op == 'services.env.set':
+            if not self.read_env:
+                raise Refused('services.env.set is not available here', 'unsupported')
+            call_op = 'services.config.set'
+            try:
+                call_args = {'name': args.get('name'), 'env': merged_env(self.read_env(args.get('name')), args)}
+            except (ValueError, LookupError) as e:
+                update(self.store, rid, status='failed', error=str(e)[:500], decided=time.time())
+                raise Refused(str(e), 'validation')
+        result = await self.runner(call_op, call_args, emit)
+        update(self.store, rid, status='done' if result.get('ok') else 'failed', error=str(result.get('error') or '')[:500],
+               finished=time.time())
+        if result.get('ok'):
+            result = dict(result, data=redact(result.get('data'), policy['rules'][SECRETS] == 'allow'))
+        return result
+
+    async def wait(self, rid):
+        end = time.monotonic() + self.ask_timeout
+        while time.monotonic() < end:
+            item = status(self.store, rid)
+            if item and item.get('status') != 'pending':
+                return item['status']
+            await asyncio.sleep(self.poll)
+        update(self.store, rid, status='expired', decided=time.time())
+        return 'expired'
+
+
+async def listen(server, path, gid=None):
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o750, exist_ok=True)
+    if gid is not None:
+        os.chown(folder, 0, gid)
+        os.chmod(folder, 0o750)
+    if os.path.lexists(path):
+        os.unlink(path)
+    unix = await asyncio.start_unix_server(server.handle, path=path, limit=MAX_REQUEST + 2)
+    os.chmod(path, 0o660)
+    if gid is not None:
+        os.chown(path, 0, gid)
+    return unix
+
+
+async def serve(app, store):
+    """Started by the daemon: listen for the ai_user's AI sessions. Quietly does nothing when no ai_user is set."""
+    import ats_ai_launch
+    log = getattr(app, 'logger', None)
+    try:
+        entry = ats_ai_launch.ai_user()
+    except Exception as e:
+        if log:
+            log.info(f'AI access socket not started: {e}')
+        return
+    app_path = os.path.abspath(app.__file__)
+    tool = os.path.join(os.path.dirname(app_path), 'tools', 'ats-ai')
+    try:
+        if os.path.isfile(tool) and (not os.path.lexists(CLIENT_LINK) or os.path.islink(CLIENT_LINK)):
+            if os.path.islink(CLIENT_LINK) and os.readlink(CLIENT_LINK) != tool:
+                os.unlink(CLIENT_LINK)
+            if not os.path.lexists(CLIENT_LINK):
+                os.symlink(tool, CLIENT_LINK)
+    except OSError:
+        pass
+
+    def read_env(name):
+        import ats_api
+        row = app.db.query('SELECT * FROM services WHERE name=?', (str(name or ''),), fetch_one=True)
+        if not row:
+            raise LookupError(f'No service named {str(name)[:64]}')
+        return ats_api.read_env(app, dict(row))
+
+    def notify(title, message):
+        import ats_notify
+        ats_notify.send(ats_notify.load(store), title, message, 'warn')
+
+    async def runner(op, args, emit):
+        return await run_op(app_path, op, args, emit)
+
+    server = Server(store, runner, {0, entry.pw_uid}, read_env=read_env,
+                    notify=lambda t, m: asyncio.get_running_loop().run_in_executor(None, notify, t, m))
+    path = os.path.join(SOCKET_DIR, SOCKET_NAME)
+    unix = await listen(server, path, entry.pw_gid)
+    if log:
+        log.info(f'AI access socket ready at {path} for {entry.pw_name}')
+    async with unix:
+        await unix.serve_forever()

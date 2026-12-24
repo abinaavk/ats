@@ -7498,6 +7498,8 @@ async def run_daemon():
         asyncio.create_task(ats_operations.worker(sys.modules[__name__]))
         asyncio.create_task(auto_backup_scheduler())
         ats_remote.OPS_DB = DB_FILE
+        import ats_ai_access
+        asyncio.create_task(ats_ai_access.serve(sys.modules[__name__], registry))   # AI sessions manage services (if allowed)
         await asyncio.to_thread(ats_remote.serve, ats_cluster.Store(), int(os.environ.get('ATS_REMOTE_PORT', '9997')))
         return
     # Tunnel configuration is an explicit operator task, never a daemon side effect.
@@ -7511,6 +7513,8 @@ async def run_daemon():
     import ats_operations
     asyncio.create_task(ats_operations.worker(sys.modules[__name__]))
     asyncio.create_task(auto_backup_scheduler())
+    import ats_ai_access
+    asyncio.create_task(ats_ai_access.serve(sys.modules[__name__], registry))       # AI sessions manage services (if allowed)
     await start_webhook_server() # This runs forever
 
 async def run_backup_all():

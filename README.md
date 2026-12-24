@@ -50,6 +50,10 @@ preview its complete service environment with `server adapter`. See
 [persistent startup](docs/persistent-startup.md). A passing signed health check
 does not verify management reads or writes.
 
+## AI access
+
+AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).
+
 ## Fleet operations
 
 Version visibility and one-click update, one-time pairing codes, key rotation, a fleet overview (CPU, memory, disk), alerts
