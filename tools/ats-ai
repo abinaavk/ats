@@ -10,7 +10,8 @@
   ats-ai services.env.set '{"name": "shop", "set": {"DEBUG": "0"}, "unset": ["OLD"]}'   change some variables only
   ats-ai services.config.set '{"name": "shop", "branch": "main", "workers": 2}'
   ats-ai services.action '{"name": "shop", "action": "restart"}'
-  ats-ai services.redeploy '{"name": "shop"}'
+  ats-ai services.action '{"name": "shop", "action": "update"}'           pull the branch and restart (the usual deploy)
+  ats-ai services.redeploy '{"name": "shop", "repo_url": "git@github.com:me/shop.git"}'   fresh clone (also to change repo)
 
 Arguments are one JSON object (or @file, or - for stdin). Progress goes to stderr, the result's data to stdout as JSON.
 Exit status: 0 done, 1 failed, 2 refused or denied by the rules, 3 cannot reach ATS.
