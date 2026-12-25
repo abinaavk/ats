@@ -19,6 +19,11 @@ open, checks the caller's uid with SO_PEERCRED, applies the rules, and runs the 
 Monitor runs. Every request is kept in a short history Monitor shows. The client is tools/ats-ai (linked as
 /usr/local/bin/ats-ai), one JSON line in and NDJSON events out:
 
+Through the Monitor: once this server has joined a Monitor (global-only mode), every request goes ATS → Monitor → the
+target server's ATS, even one for this same server. The Monitor checks its rules for that pair of servers (Settings →
+AI access → Between servers), and the target's own Allow / Ask / Off rules still apply there. A request may name another
+server with "server": "<name>" ({"op": ..., "args": ..., "server": "web-2"}; ats-ai --server web-2 ...).
+
   {"op": "services.list", "args": {}}
   → {"t": "log", "m": "..."} ... {"t": "pending", "id": "...", "m": "..."} ... {"t": "result", "ok": true, "data": {...}}
 """
@@ -288,10 +293,12 @@ async def run_op(app_path, op, args, emit, timeout=RUN_TIMEOUT):
 class Server:
     """The daemon side. `runner(op, args, emit)` runs an ATS operation and returns its result event."""
 
-    def __init__(self, store, runner, allowed_uids, read_env=None, notify=None, ask_timeout=ASK_TIMEOUT, poll=1.0):
+    def __init__(self, store, runner, allowed_uids, read_env=None, notify=None, ask_timeout=ASK_TIMEOUT, poll=1.0, relay=None):
         self.store, self.runner, self.allowed = store, runner, set(allowed_uids)
         self.read_env, self.notify = read_env, notify
         self.ask_timeout, self.poll = ask_timeout, poll
+        # relay(op, args, server, who, emit) -> result event: sends the request through the Monitor. None: local only.
+        self.relay = relay
 
     async def handle(self, reader, writer):
         async def emit(event):
@@ -332,11 +339,37 @@ class Server:
             raise Refused('Send one JSON line: {"op": "...", "args": {...}}', 'validation')
         op, args = request.get('op'), request.get('args') or {}
         who = str(request.get('who') or '')[:64]
-        if not isinstance(op, str) or not isinstance(args, dict):
+        target = request.get('server')
+        if not isinstance(op, str) or not isinstance(args, dict) or (target is not None and not isinstance(target, str)):
             raise Refused('Send one JSON line: {"op": "...", "args": {...}}', 'validation')
         policy = load(self.store)
         if not policy['enabled']:
             raise Refused('AI access is off on this server. The owner can turn it on in ATS Monitor → Settings → AI access.', 'off')
+        if self.relay is not None:
+            relayed = await self.relay(op, args, target, who, emit)
+            if relayed is not None:
+                return relayed
+        if target:
+            raise Refused('This server has not joined a Monitor, so AI sessions here can only manage this server.', 'unsupported')
+        return await self.local(op, args, who, emit, policy)
+
+    async def remote(self, op, args, who, source_name):
+        """A request the Monitor hands over from an AI session (on this or another server). This server's own rules apply."""
+        events = []
+
+        async def emit(event):
+            if len(events) < 200:
+                events.append(event)
+        if not isinstance(op, str) or not isinstance(args, dict):
+            raise Refused('Send an operation and its arguments', 'validation')
+        policy = load(self.store)
+        if not policy['enabled']:
+            raise Refused('AI access is off on this server. The owner can turn it on in ATS Monitor → Settings → AI access.', 'off')
+        label = (str(who or '') + ' via ' + str(source_name or 'another server'))[:64]
+        result = await self.local(op, args, label, emit, policy)
+        return dict(result, log=[e.get('m') for e in events if e.get('m')][-50:])
+
+    async def local(self, op, args, who, emit, policy):
         group = group_of(op)
         if group == 'policy':
             return {'t': 'result', 'ok': True, 'data': describe(policy)}
@@ -406,17 +439,33 @@ async def listen(server, path, gid=None):
     return unix
 
 
+REMOTE = {}        # {'server': Server, 'loop': event loop}: how requests the Monitor hands over are run here
+
+
+def run_remote(op, args, who, source_name, timeout=ASK_TIMEOUT + RUN_TIMEOUT + 60):
+    """Called from the agent's worker thread for a request the Monitor handed over ("ai.op")."""
+    server, loop = REMOTE.get('server'), REMOTE.get('loop')
+    if not server or not loop:
+        return {'t': 'result', 'ok': False, 'code': 'unsupported', 'error': 'AI access is not running on this server (the ATS daemon has not started it)'}
+    future = asyncio.run_coroutine_threadsafe(server.remote(op, args, who, source_name), loop)
+    try:
+        return future.result(timeout)
+    except Refused as e:
+        return {'t': 'result', 'ok': False, 'code': e.code, 'error': str(e)}
+
+
 async def serve(app, store):
-    """Started by the daemon: listen for the ai_user's AI sessions. Quietly does nothing when no ai_user is set."""
+    """Started by the daemon: listen for the ai_user's AI sessions, and run requests the Monitor hands over.
+    The socket is not started when no ai_user is set; requests from the Monitor are still served."""
     import ats_ai_launch
     log = getattr(app, 'logger', None)
+    app_path = os.path.abspath(app.__file__)
     try:
         entry = ats_ai_launch.ai_user()
     except Exception as e:
+        entry = None
         if log:
             log.info(f'AI access socket not started: {e}')
-        return
-    app_path = os.path.abspath(app.__file__)
     tool = os.path.join(os.path.dirname(app_path), 'tools', 'ats-ai')
     try:
         if os.path.isfile(tool) and (not os.path.lexists(CLIENT_LINK) or os.path.islink(CLIENT_LINK)):
@@ -441,8 +490,21 @@ async def serve(app, store):
     async def runner(op, args, emit):
         return await run_op(app_path, op, args, emit)
 
-    server = Server(store, runner, {0, entry.pw_uid}, read_env=read_env,
-                    notify=lambda t, m: asyncio.get_running_loop().run_in_executor(None, notify, t, m))
+    async def relay(op, args, target, who, emit):
+        import ats_agent
+        if not ats_agent.monitor(store):
+            return None
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(None, lambda: ats_agent.ai_request(store, op, args, target, who, on_wait=lambda m: asyncio.run_coroutine_threadsafe(emit({'t': 'log', 'm': m}), loop)))
+        except ats_agent.AgentError as e:
+            raise Refused(f'Cannot reach the Monitor: {e}', 'unreachable')
+
+    server = Server(store, runner, {0} | ({entry.pw_uid} if entry else set()), read_env=read_env,
+                    notify=lambda t, m: asyncio.get_running_loop().run_in_executor(None, notify, t, m), relay=relay)
+    REMOTE.update(server=server, loop=asyncio.get_running_loop())
+    if entry is None:
+        await asyncio.Event().wait()           # keep serving the Monitor's requests; there is no local socket
     path = os.path.join(SOCKET_DIR, SOCKET_NAME)
     unix = await listen(server, path, entry.pw_gid)
     if log:
