@@ -74,7 +74,7 @@ def registry_checks(report, store):
 
 
 def check_local(report, store, node):
-    issues = cli.configuration_issues(node)
+    issues = cli.configuration_issues(node, outbound=cli.joined_monitor(store))
     if issues:
         report.add(FAIL, 'Local configuration', ', '.join(issues), 'run: sudo python3 app.py server configure --role local')
         return
@@ -132,10 +132,33 @@ def clock_check(report):
         report.add(WARN, 'Clock', 'not synchronized', 'run: timedatectl set-ntp true — a skewed clock makes signed requests fail')
 
 
+def check_outbound(report, store, node, poll=None):
+    """A Global that joined a Monitor: it needs no public API route, only a working outbound connection."""
+    import ats_agent
+    target = ats_agent.monitor(store)
+    report.add(OK, 'Global identity', f"{node['name']} ({node['id'][:8]}…), outbound connection to its Monitor")
+    report.add(OK, 'Monitor', f"{target['name']} at {target['url']} (ID {target['id'][:8]}…)")
+    clock_check(report)
+    try:
+        (poll or (lambda: ats_agent.Agent(store)._poll([], False)))()
+        report.add(OK, 'Monitor connection', 'a signed check reached the Monitor and it answered for the same ID')
+    except ats_agent.AgentError as exc:
+        report.add(FAIL, 'Monitor connection', str(exc), 'check this server can reach the Monitor over HTTPS; if the key was rejected, join again with a new code')
+    adapter = os.environ.get('ATS_MONITOR_ADAPTER', '')
+    if adapter and Path(adapter).is_file():
+        report.add(OK, 'Monitor adapter', adapter)
+    else:
+        report.add(WARN, 'Monitor adapter', 'not set for this shell; the daemon\'s environment may still have it',
+                   'set ATS_MONITOR_ADAPTER to the companion remote_host.py in the ATS service')
+
+
 def check_global(report, store, node, port=None, cloudflare_config=None, **plan_options):
-    issues = cli.configuration_issues(node)
+    issues = cli.configuration_issues(node, outbound=cli.joined_monitor(store))
     if issues:
         report.add(FAIL, 'Global configuration', ', '.join(issues), 'run: sudo python3 app.py server configure --role global')
+        return
+    if not node.get('domain'):
+        check_outbound(report, store, node)
         return
     report.add(OK, 'Global identity', f"{node['name']} ({node['id'][:8]}…), API origin {node['domain']}")
     pairing = cli.default_pairing_path()

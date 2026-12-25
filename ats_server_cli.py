@@ -16,7 +16,8 @@ from ats_cluster import Store
 
 def _main():
     parser = argparse.ArgumentParser(description='ATS multi-server configuration (signed HTTPS management and automatic Global setup)')
-    parser.add_argument('action', choices=['configure', 'show', 'export', 'rotate', 'serve', 'map', 'unmap', 'pair', 'disconnect', 'reconnect', 'revoke', 'tunnel', 'service', 'adapter', 'setup', 'replace-credentials', 'doctor', 'pair-code', 'rotate-global', 'backup', 'backups', 'restore', 'backup-push', 'backup-fetch'])
+    parser.add_argument('action', choices=['configure', 'show', 'export', 'rotate', 'serve', 'map', 'unmap', 'pair', 'disconnect', 'reconnect', 'revoke', 'tunnel', 'service', 'adapter', 'setup', 'replace-credentials', 'doctor', 'pair-code', 'rotate-global', 'backup', 'backups', 'restore', 'backup-push', 'backup-fetch', 'join', 'leave', 'monitor', 'convert-to-global'])
+    parser.add_argument('--monitor', help='join: the Monitor\'s HTTPS address')
     parser.add_argument('--role', choices=['local', 'global'])
     parser.add_argument('--name')
     parser.add_argument('--api-domain')
@@ -74,7 +75,11 @@ def _main():
             parser.error('map requires --repository, --server-id and --service (or --from-service NAME for a Local service)')
         elif bool(args.secret_file) == bool(args.generate_secret):
             parser.error('map needs exactly one of --secret-file or --generate-secret')
+    if args.action == 'join' and not args.monitor:
+        parser.error('join requires --monitor, and --code unless the Monitor already has this server (make the code in the Monitor: Settings → Servers → Add a server)')
     store = Store()
+    if args.action in ('join', 'leave', 'monitor', 'convert-to-global'):
+        return monitor_command(store, args, parser)
     if args.action == 'configure':
         try:
             configure(store, args, sys.stdin.isatty())
@@ -161,6 +166,47 @@ def _main():
         print('Mapping removed; future deliveries are rejected')
     else:
         store.connection(args.server_id, args.action)
+
+
+def monitor_command(store, args, parser):
+    """Global-only mode: join a Monitor, show or forget it, and turn the old primary Local into a Global."""
+    import ats_agent
+    if args.action == 'join':
+        try:
+            saved = ats_agent.join(store, args.monitor, args.code, name=args.name)
+        except ValueError as exc:
+            parser.error('Join failed: ' + str(exc))
+        print(f"Joined the Monitor {saved['name']} at {saved['url']}. Restart the ATS daemon to connect "
+              "(sudo systemctl restart ats), then this server appears in the Monitor.")
+    elif args.action == 'leave':
+        target = ats_agent.monitor(store)
+        if not target:
+            print('This server has not joined a Monitor.')
+            return
+        if not args.yes and (not sys.stdin.isatty() or input(f"Forget the Monitor {target['name']} ({target['url']})? [y/N] ").strip().lower() != 'y'):
+            print('Nothing changed.')
+            return
+        ats_agent.leave(store)
+        print('Monitor forgotten. Remove this server in the Monitor too, then restart the ATS daemon.')
+    elif args.action == 'monitor':
+        node = store.node() or {}
+        target = ats_agent.monitor(store)
+        print(json.dumps({'server': {'id': node.get('id'), 'name': node.get('name'), 'role': node.get('role')},
+                          'monitor': target, 'connection': 'outbound' if target else ('inbound' if node.get('domain') else None)}))
+    else:
+        node = store.node()
+        if not node or node['role'] != 'local':
+            parser.error('Only the primary Local can be converted')
+        if not args.yes:
+            print('This turns the primary Local into a Global with the same ID, so the Monitor manages it like every other '
+                  'server. The webhook receiver on this server stops after the daemon restarts: move webhooks to ats-webhook '
+                  'first. Paired servers and mappings stay in this registry for the Monitor\'s "migrate" command.')
+            if not sys.stdin.isatty() or input('Convert now? [y/N] ').strip().lower() != 'y':
+                print('Nothing changed.')
+                return
+        node = store.convert_to_global(args.api_domain)
+        print(f"{node['name']} is now a Global (ID {node['id']}). Next: make a join code in the Monitor and run "
+              "\"server join --monitor URL --code CODE\" here, then restart the ATS daemon.")
 
 
 def main():
@@ -463,8 +509,10 @@ def tunnel_guidance(store, config_path=None, port=None):
     return route
 
 
-def configuration_issues(node):
-    """Validate persisted startup requirements without changing identity or keys."""
+def configuration_issues(node, outbound=False):
+    """Validate persisted startup requirements without changing identity or keys.
+
+    `outbound`: this Global has joined a Monitor (ats_agent) and needs no public API address."""
     import re
     from ats_cluster import domain, name, ID
     issues = []
@@ -483,7 +531,8 @@ def configuration_issues(node):
         if role == 'local':
             domain('https://' + (node.get('webhook') or ''))
         elif role == 'global':
-            domain(node.get('domain'))
+            if not (outbound and not node.get('domain')):
+                domain(node.get('domain'))
             if node.get('webhook'):
                 issues.append('Global must not have a webhook receiver')
         else:
@@ -498,9 +547,9 @@ def ensure_startup_configuration(*, interactive, cloudflare_config=None, store=N
     store = store or Store()
     while True:
         node = store.node()
-        issues = configuration_issues(node)
+        issues = configuration_issues(node, outbound=joined_monitor(store))
         if not issues:
-            if node['role'] == 'global':
+            if node['role'] == 'global' and node.get('domain'):
                 save_pairing(store)
             return node
         detail = 'ATS setup incomplete: ' + ', '.join(issues)
@@ -532,11 +581,20 @@ def ensure_startup_configuration(*, interactive, cloudflare_config=None, store=N
         except (EOFError, KeyboardInterrupt):
             raise ValueError('ATS setup cancelled; no background services were started') from None
         except (ValueError, OSError, yaml.YAMLError) as exc:
-            if not configuration_issues(store.node()):
+            if not configuration_issues(store.node(), outbound=joined_monitor(store)):
                 raise ValueError('Configuration saved, but pairing export failed; fix private file permissions and use server export; existing credentials are preserved') from exc
             print('Setup could not be completed: ' + str(exc))
             if isinstance(exc, (OSError, yaml.YAMLError)):
                 cloudflare_config = None
+
+def joined_monitor(store):
+    """True when this server reaches its Monitor through the outbound connection (server join)."""
+    try:
+        import ats_agent
+        return bool(ats_agent.monitor(store))
+    except Exception:
+        return False
+
 
 def default_pairing_path():
     """Relative to the installed app.py, never to the current working directory."""
