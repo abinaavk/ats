@@ -33,3 +33,14 @@ Restart the ATS daemon after joining (`sudo systemctl restart ats`). The daemon 
 `server convert-to-global` keeps the server's ID, makes a fresh key, clears the webhook hostname and leaves the old
 registry (paired servers, mappings, mutes, alert settings) in place for the Monitor's `migrate` command. After the daemon
 restarts, this server no longer runs the webhook receiver, so move webhooks to ats-webhook first.
+
+## Looking at a repository before deploying
+
+`repo.inspect {repo_url, branch, name}` clones the repository shallowly as the service user into a temporary folder, reads up to
+400 small text files and deletes the clone; nothing in it runs. It reports the runtime (Dockerfile, package.json, Python files),
+ports named in the code (Dockerfile EXPOSE, app.run, uvicorn/gunicorn binds, PORT= in .env examples, listen()), the container
+port for Docker, and databases (sqlite, postgres, mysql, mongodb, redis) with whether each looks local or on another host.
+Credentials in database URLs are never repeated.
+
+Each service now records `database_mode`: `local` (files in `<storage>/database/<name>`, which the unit exposes as
+`ATS_DATABASE_DIR` and ATS backs up) or `remote` (another host: ATS does not back it up, and scheduled backups skip it).

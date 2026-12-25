@@ -737,6 +737,7 @@ class DatabaseManager:
             ("container_port", "INTEGER"),
             ("auto_update", "INTEGER DEFAULT 1"),
             ("webhook_secret", "TEXT"),
+            ("database_mode", "TEXT DEFAULT 'local'"),   # 'local': files in database/<name>, backed up; 'remote': elsewhere
         ):
             if col in existing_cols:
                 continue
@@ -1578,6 +1579,8 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
             f'Environment="PYTHONUNBUFFERED=1"'
         )
 
+    if db_dir:
+        env_block += f'\nEnvironment="ATS_DATABASE_DIR={db_dir}"'
     content = f"""[Unit]
 Description={config.name} API [ATS v7.0 MANAGED]
 After=network-online.target
