@@ -139,6 +139,18 @@ exit 0
         Path(listed['local_path'] or os.path.join(self.a.BACKUP_DIR,made['filename'])).unlink()
         self.assertTrue(self.api('backups.delete',{'id':listed['id']})['deleted'])
         self.assertFalse([b for b in self.api('backups.list',{'name':'demo'})['backups'] if b['id']==listed['id']])
+    def test_a_backup_can_be_read_in_parts_for_the_monitor(self):
+        import base64,hashlib
+        self.deploy();database=Path(self.env.storage)/'database'/'demo';(database/'db.sqlite').write_text('x'*5000)
+        made=self.api('backups.create',{'name':'demo'})
+        first=self.api('backups.read',{'filename':made['filename'],'index':0})
+        data=base64.b64decode(first['data'])
+        listed=[b for b in self.api('backups.list',{'name':'demo'})['backups'] if b['filename']==made['filename']][0]
+        on_disk=Path(listed['local_path'] or os.path.join(self.a.BACKUP_DIR,made['filename'])).read_bytes()
+        self.assertEqual((first['parts'],first['size'],data,first['sha256']),(1,len(on_disk),on_disk,hashlib.sha256(on_disk).hexdigest()))
+        self.assertIn('past the end',self.api('backups.read',{'filename':made['filename'],'index':1},ok=False)['error'])
+        self.assertEqual(self.api('backups.read',{'filename':'other.zip','index':0},ok=False)['code'],'notfound')
+        self.api('backups.read',{'filename':'../etc/passwd'},ok=False)
     def test_complete_service_and_backup_flow(self):
         deployed=self.deploy();self.assertEqual(deployed['runtime'],'node')
         self.assertTrue((self.systemd/'demo.service').is_file())

@@ -1,5 +1,10 @@
 """Update this Global's ATS checkout and Monitor companion from their git remotes, safely.
 
+Servers set up by the one-line installer have no git checkout: each version is unpacked in <base>/releases/<tag> and
+<base>/current points at the one that runs. For those, update_release() downloads the newest GitHub release, checks it
+against the release's SHA256SUMS (and its minisign signature when ATS_RELEASE_PUBKEY is set), unpacks it beside the
+others, checks the code, and only then moves `current`. The previous two versions are kept to go back to.
+
 Only a fast-forward is ever applied, a checkout with local changes is refused, the new code must import
 (or compile) before it is kept, and a failed check puts the previous commit back. The daemon then re-executes
 itself in place so the new code runs without a unit name, a reboot or an operator.
@@ -188,9 +193,156 @@ def forget_access():
         _access['at'] = 0.0
 
 
+# ── servers set up by the installer: tagged releases ────────────────────────────────────────────────────────────────
+RELEASE_REPOS = {'ats': 'ats', 'companion': 'ats-monitor'}
+GITHUB = os.environ.get('ATS_RELEASE_GITHUB', 'https://github.com/abinaavk')
+GITHUB_API = os.environ.get('ATS_RELEASE_API', 'https://api.github.com/repos/abinaavk')
+TAG = re.compile(r'v\d{1,4}\.\d{1,4}\.\d{1,4}')
+KEEP_RELEASES = 3
+
+
+def release_base(directory):
+    """<base> when `directory` is <base>/releases/<version> and <base>/current links to it; else None."""
+    directory = Path(directory)
+    base = directory.parent.parent
+    current = base / 'current'
+    if directory.parent.name == 'releases' and current.is_symlink() and current.resolve() == directory.resolve():
+        return base
+    return None
+
+
+def _download(url, dest, limit=200 * 1024 * 1024):
+    import urllib.request
+    req = urllib.request.Request(url, headers={'User-Agent': 'ats-update', 'Accept': 'application/octet-stream'})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(dest, 'wb') as out:
+            total = 0
+            while True:
+                block = r.read(1024 * 1024)
+                if not block:
+                    break
+                total += len(block)
+                if total > limit:
+                    raise UpdateError('the release download is larger than expected')
+                out.write(block)
+    except OSError as exc:
+        raise UpdateError(f'could not download {url.rsplit("/", 1)[-1]} ({getattr(exc, "reason", exc)})') from None
+
+
+def latest_tag(repo):
+    import json
+    import urllib.request
+    req = urllib.request.Request(f'{GITHUB_API}/{repo}/releases/latest', headers={'User-Agent': 'ats-update', 'Accept': 'application/vnd.github+json'})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            tag = json.loads(r.read(1_000_000)).get('tag_name', '')
+    except (OSError, ValueError) as exc:
+        raise UpdateError(f'could not ask GitHub for the newest {repo} release ({getattr(exc, "reason", exc)})') from None
+    if not TAG.fullmatch(str(tag)):
+        raise UpdateError(f'{repo} has no release that looks like v1.2.3')
+    return tag
+
+
+def verify_release(folder, asset, repo, tag):
+    import hashlib
+    sums = (Path(folder) / 'SHA256SUMS').read_text(errors='replace')
+    expected = next((line.split()[0] for line in sums.splitlines() if len(line.split()) == 2 and line.split()[1].lstrip('*') == asset), None)
+    if not expected or not re.fullmatch('[0-9a-f]{64}', expected):
+        raise UpdateError(f'{asset} is not listed in the release checksums')
+    digest = hashlib.sha256()
+    with open(Path(folder) / asset, 'rb') as f:
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        raise UpdateError('the download does not match its SHA-256 checksum')
+    key = os.environ.get('ATS_RELEASE_PUBKEY')
+    if key:
+        if not shutil.which('minisign'):
+            raise UpdateError('minisign is needed to check the release signature (apt install minisign)')
+        _download(f'{GITHUB}/{repo}/releases/download/{tag}/SHA256SUMS.minisig', str(Path(folder) / 'SHA256SUMS.minisig'))
+        r = subprocess.run(['minisign', '-Vm', str(Path(folder) / 'SHA256SUMS'), '-P', key, '-x', str(Path(folder) / 'SHA256SUMS.minisig')],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            raise UpdateError('the release signature is not valid')
+
+
+def _unpack(archive, target):
+    """Unpack a release tarball, refusing links, devices and paths that leave the target."""
+    import tarfile
+    target = Path(target)
+    with tarfile.open(archive, 'r:gz') as tar:
+        members = tar.getmembers()
+        top = {m.name.split('/', 1)[0] for m in members if m.name}
+        if len(top) != 1:
+            raise UpdateError('the release archive has an unexpected layout')
+        for m in members:
+            rel = m.name.split('/', 1)[1] if '/' in m.name else ''
+            if not rel:
+                continue
+            if m.issym() or m.islnk() or not (m.isfile() or m.isdir()) or rel.startswith('/') or '..' in rel.split('/'):
+                raise UpdateError(f'the release archive contains an unsafe entry ({m.name[:80]})')
+            dest = target / rel
+            if m.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(m) as src, open(dest, 'wb') as out:
+                    shutil.copyfileobj(src, out)
+                os.chmod(dest, 0o755 if m.mode & 0o100 else 0o644)
+
+
+def _point(base, version_dir):
+    """Move <base>/current to version_dir in one step (a new link renamed over the old one)."""
+    tmp = Path(base) / f'.current-{secrets.token_hex(4)}'
+    os.symlink(str(version_dir), tmp)
+    os.replace(tmp, Path(base) / 'current')
+
+
+def update_release(name, directory, tag=None):
+    """Install the newest release of `name` beside the running one and switch to it. Raises UpdateError and changes nothing
+    when anything fails before the switch."""
+    import tempfile
+    directory = Path(directory)
+    base = release_base(directory)
+    if base is None:
+        raise UpdateError(f'{name}: {directory} is not an installed release')
+    repo = RELEASE_REPOS[name]
+    before = directory.name
+    tag = tag or latest_tag(repo)
+    if tag == before:
+        return {'changed': False, 'before': before, 'after': before, 'commits': [], 'release': True}
+    target = base / 'releases' / tag
+    if target.exists():
+        raise UpdateError(f'{name}: {target} already exists but is not the running version; remove it and try again')
+    asset = f'{repo}-{tag}.tar.gz'
+    with tempfile.TemporaryDirectory(prefix='ats-update-') as tmp:
+        _download(f'{GITHUB}/{repo}/releases/download/{tag}/{asset}', str(Path(tmp) / asset))
+        _download(f'{GITHUB}/{repo}/releases/download/{tag}/SHA256SUMS', str(Path(tmp) / 'SHA256SUMS'))
+        verify_release(tmp, asset, repo, tag)
+        staging = base / 'releases' / f'.{tag}-{secrets.token_hex(4)}'
+        try:
+            staging.mkdir(mode=0o755)
+            _unpack(str(Path(tmp) / asset), staging)
+            check_code(name, staging)
+            os.rename(staging, target)
+        except (UpdateError, OSError, subprocess.SubprocessError) as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise UpdateError(f'{name}: {exc}; the running version was kept') from None
+    _point(base, target)
+    # Keep the newest few versions (the running one always stays).
+    versions = sorted((p for p in (base / 'releases').iterdir() if p.is_dir() and not p.name.startswith('.') and p != target),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in versions[KEEP_RELEASES - 1:]:
+        shutil.rmtree(old, ignore_errors=True)
+    ats_status.forget()
+    return {'changed': True, 'before': before, 'after': tag, 'commits': [], 'release': True}
+
+
 def update_one(name, directory, branch=None):
     """Fast-forward one checkout. Returns what changed; raises UpdateError and leaves the checkout as it was."""
     directory = Path(directory)
+    if release_base(directory) is not None and not (directory / '.git').exists():
+        return update_release(name, directory)
     owner = checkout_owner(directory)
     if git(directory, 'rev-parse', '--is-inside-work-tree', check=False, owner=owner) != 'true':
         raise UpdateError(f'{name}: {directory} is not a git checkout')
