@@ -255,3 +255,57 @@ class StartupEvidenceTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ThroughTheMonitorTests(Base):
+    """Once the server has joined a Monitor, requests go through it; the Monitor's handover runs with this server's rules."""
+    run_one = ServerTests.run_one
+
+    def test_joined_requests_are_relayed_with_their_target(self):
+        self.enable()
+        seen, runner = [], Recorder()
+
+        async def relay(op, args, target, who, emit):
+            seen.append((op, args, target, who))
+            return {'t': 'result', 'ok': True, 'data': {'via': 'monitor'}}
+        events = self.run_one(ai.Server(self.store, runner, {os.getuid()}, relay=relay),
+                              {'op': 'services.list', 'server': 'web-2', 'who': 'claude-code'})
+        self.assertEqual(seen, [('services.list', {}, 'web-2', 'claude-code')])
+        self.assertEqual(events[-1]['data'], {'via': 'monitor'})
+        self.assertEqual(runner.calls, [])                      # nothing ran here
+
+    def test_ai_access_off_here_stops_before_the_monitor(self):
+        seen = []
+
+        async def relay(*a):
+            seen.append(a)
+        events = self.run_one(ai.Server(self.store, Recorder(), {os.getuid()}, relay=relay), {'op': 'services.list'})
+        self.assertEqual((events[-1]['code'], seen), ('off', []))
+
+    def test_another_server_needs_a_monitor(self):
+        self.enable()
+
+        async def not_joined(*a):
+            return None
+        for relay in (None, not_joined):
+            events = self.run_one(ai.Server(self.store, Recorder(), {os.getuid()}, relay=relay), {'op': 'services.list', 'server': 'web-2'})
+            self.assertEqual(events[-1]['code'], 'unsupported')
+        events = self.run_one(ai.Server(self.store, Recorder(), {os.getuid()}, relay=not_joined), {'op': 'services.list'})
+        self.assertTrue(events[-1]['ok'])                       # not joined: this server, as before
+
+    def test_handover_from_the_monitor_follows_this_servers_rules_and_names_the_source(self):
+        self.enable(delete='off')
+        runner = Recorder()
+        server = ai.Server(self.store, runner, {os.getuid()})
+        ok = asyncio.run(server.remote('services.get', {'name': 'shop'}, 'claude-code', 'web-1'))
+        self.assertTrue(ok['ok'])
+        self.assertEqual(ok['log'], ['running services.get'])
+        self.assertEqual(ok['data']['env'], {'KEY': ai.HIDDEN})
+        self.assertEqual(ai.history(self.store)[0]['who'], 'claude-code via web-1')
+        with self.assertRaises(ai.Refused):
+            asyncio.run(server.remote('services.delete', {'name': 'shop'}, 'claude-code', 'web-1'))
+        self.assertEqual([c[0] for c in runner.calls], ['services.get'])
+
+    def test_run_remote_without_the_daemon(self):
+        ai.REMOTE.clear()
+        self.assertEqual(ai.run_remote('services.list', {}, '', 'web-1')['code'], 'unsupported')

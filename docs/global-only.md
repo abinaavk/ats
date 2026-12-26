@@ -33,3 +33,16 @@ Restart the ATS daemon after joining (`sudo systemctl restart ats`). The daemon 
 `server convert-to-global` keeps the server's ID, makes a fresh key, clears the webhook hostname and leaves the old
 registry (paired servers, mappings, mutes, alert settings) in place for the Monitor's `migrate` command. After the daemon
 restarts, this server no longer runs the webhook receiver, so move webhooks to ats-webhook first.
+
+## AI access through the Monitor
+
+Once a server has joined a Monitor, every request an AI session makes with `ats-ai` goes through the Monitor, even one for
+the same server: ats-ai → this server's ATS → Monitor → the target server's ATS. The Monitor checks its rule for that pair of
+servers and kind of action (Monitor → Settings → AI access → Between servers): by default AI may act on its own server and on no
+other. The target's own Allow / Ask / Off rules still apply, so the Monitor can only narrow what a server allows.
+
+    ats-ai services.list                       this server
+    ats-ai --server web-2 services.list        another server, if the Monitor allows it
+
+AI access must be turned on on the server where the AI session runs. A server that has not joined a Monitor keeps working
+as before: its AI sessions manage that server only.
