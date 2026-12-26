@@ -127,6 +127,13 @@ def dispatch(store, data, authenticated=None):
             return ats_ai_launch.stop(data.get('name'))
         except ats_ai_launch.LaunchError as exc:
             raise PublicError(str(exc)[:300]) from None
+    if kind == 'ai.op':
+        # An AI request the Monitor passed on after checking its rules for the two servers. This server's own AI access
+        # rules (Allow / Ask / Off) still apply here.
+        import ats_ai_access
+        source = data.get('source') if isinstance(data.get('source'), dict) else {}
+        return {'result': ats_ai_access.run_remote(data.get('op'), data.get('args'), str(data.get('who') or '')[:64],
+                                                   str(source.get('name') or '')[:64])}
     if kind in ('ai.sessions', 'ai.session'):
         # Claude Code, Codex and Antigravity (agy) sessions on this server, for the Monitor's AI Sessions tab: summaries, or one session's
         # latest messages as masked, clipped text. Read-only; ATS's own reader, so no Monitor companion is needed.

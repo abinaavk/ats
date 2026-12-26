@@ -32,6 +32,8 @@ log = logging.getLogger('ats.agent')
 PROTOCOL = 1
 JOIN_PATH = '/agent/v1/join'
 POLL_PATH = '/agent/v1/poll'
+AI_PATH = '/agent/v1/ai'
+AI_SECONDS = 50 * 60            # as long as the Monitor lets a target take (its own Ask, then a deploy)
 HOLD = 25                    # seconds the Monitor may hold a poll open when it has nothing to send
 WORKERS = threading.BoundedSemaphore(8)
 KV_KEY = 'monitor'
@@ -100,6 +102,37 @@ def _post(origin, path, body, headers, timeout):
         return r.status, value if isinstance(value, dict) else {}
     finally:
         conn.close()
+
+
+def ai_request(store, op, args, server=None, who='', *, on_wait=None, deadline=AI_SECONDS):
+    """Send an AI session's request through the Monitor (ATS → Monitor → target ATS) and return its result event.
+    `server` names the target (its name or ID); None means this server. on_wait(message) is told while it waits."""
+    node, target = store.node(), monitor(store)
+    if not node or node['role'] != 'global' or not target:
+        raise AgentError('This server has not joined a Monitor')
+    payload = {'kind': 'ai', 'op': op, 'args': args, 'target': server, 'who': who}
+    end = time.monotonic() + deadline
+    waited = 0
+    while True:
+        body = json.dumps(payload, separators=(',', ':')).encode()
+        headers = cluster.signed_headers(node['secret'], node['id'], body, path=AI_PATH)
+        headers['X-ATS-Monitor'] = target['id']
+        status, reply = _post(target['url'], AI_PATH, body, headers, timeout=60)
+        if status == 401:
+            raise AgentError('The Monitor rejected this server\'s key')
+        if status == 404 and payload['kind'] == 'ai':
+            raise AgentError('The Monitor does not take AI requests yet (update it)')
+        if status != 200 or reply.get('ok') is not True or reply.get('monitor_id') != target['id']:
+            raise AgentError(f'The Monitor answered HTTP {status} instead of a signed reply.')
+        if reply.get('state') in ('done', 'failed', 'refused') and isinstance(reply.get('result'), dict):
+            return reply['result']
+        if time.monotonic() >= end:
+            return {'t': 'result', 'ok': False, 'code': 'failed', 'error': 'The request is still running on the other server; '
+                    'check Monitor → Settings → AI access for its result.'}
+        waited += 1
+        if on_wait and waited % 4 == 1:
+            on_wait(f"Still working on {server or 'this server'}…")
+        payload = {'kind': 'ai.result', 'id': reply.get('id')}
 
 
 def join(store, origin, code=None, *, name=None, timeout=15):
