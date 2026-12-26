@@ -7500,6 +7500,13 @@ async def run_daemon():
         ats_remote.OPS_DB = DB_FILE
         import ats_ai_access
         asyncio.create_task(ats_ai_access.serve(sys.modules[__name__], registry))   # AI sessions manage services (if allowed)
+        import ats_agent
+        agent = ats_agent.start(registry)                       # outbound connection to the Monitor this server joined
+        if agent:
+            print(f"{C_CYAN}→ Monitor connection:   {ats_agent.monitor(registry)['url']}{C_RESET}")
+        if not node.get('domain'):
+            await asyncio.Event().wait()                        # joined by outbound connection only: no inbound listener
+            return
         await asyncio.to_thread(ats_remote.serve, ats_cluster.Store(), int(os.environ.get('ATS_REMOTE_PORT', '9997')))
         return
     # Tunnel configuration is an explicit operator task, never a daemon side effect.

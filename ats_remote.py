@@ -72,8 +72,11 @@ def dispatch(store, data, authenticated=None):
     if kind == 'health':
         import ats_terminal
         terminal, reason = ats_terminal.available()
+        import ats_agent
+        joined = ats_agent.monitor(store)
         return {'server_id': store.node()['id'], 'role': 'global', 'terminal': terminal, 'terminal_reason': reason,
-                'management_ready': Path(os.environ.get('ATS_MONITOR_ADAPTER', '')).is_file(), 'ai_sessions': True, 'ai_launch': True}
+                'management_ready': Path(os.environ.get('ATS_MONITOR_ADAPTER', '')).is_file(), 'ai_sessions': True, 'ai_launch': True,
+                'agent_protocol': ats_agent.PROTOCOL, 'monitor': {'id': joined['id'], 'name': joined['name']} if joined else None}
     if kind == 'revoke':
         with store.db() as db:
             current = authenticated or store.node()

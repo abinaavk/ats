@@ -50,6 +50,12 @@ preview its complete service environment with `server adapter`. See
 [persistent startup](docs/persistent-startup.md). A passing signed health check
 does not verify management reads or writes.
 
+## Global-only mode
+
+A server can join a Monitor with a one-time code and reach it by an outbound HTTPS connection, with no public API route
+of its own: `server join --monitor URL --code CODE`. The old primary Local becomes a normal server with
+`server convert-to-global`. See [docs/global-only.md](docs/global-only.md).
+
 ## AI access
 
 AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).

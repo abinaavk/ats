@@ -179,6 +179,41 @@ class Store:
                 db.execute('INSERT INTO servers(id,name,local) VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET name=excluded.name', (sid, label))
         return self.node()
 
+    def configure_outbound(self, label):
+        """A Global that reaches its Monitor by an outbound connection (ats_agent) and needs no public API address."""
+        name(label)
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old = db.execute('SELECT * FROM node').fetchone()
+            if old:
+                if old['role'] != 'global':
+                    raise ValueError('Changing the role requires "server convert-to-global"')
+                db.execute('UPDATE node SET name=? WHERE id=?', (label, old['id']))
+            else:
+                db.execute('INSERT INTO node VALUES(?,?,?,?,?,?)', (uuid.uuid4().hex, 'global', label, None, secrets.token_hex(32), None))
+        return self.node()
+
+    def convert_to_global(self, api_domain=None):
+        """Turn the primary Local into a Global with the SAME identity, so the Monitor can manage it like every other server.
+
+        The Local's registry rows (paired Globals, webhook mappings, mutes, alert settings) are left in place for the
+        Monitor's "migrate" command to copy; nothing is deleted. A fresh key is made because the Local never had one that
+        a Monitor could sign with (its row held a key only for its own use)."""
+        if api_domain is not None:
+            api_domain = domain(api_domain)
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old = db.execute('SELECT * FROM node').fetchone()
+            if not old:
+                raise ValueError('This ATS is not configured yet; there is nothing to convert')
+            if old['role'] == 'global':
+                raise ValueError('This ATS is already a Global')
+            secret = secrets.token_hex(32)
+            db.execute('UPDATE node SET role=?,domain=?,secret=?,webhook=NULL WHERE id=?', ('global', api_domain, secret, old['id']))
+            db.execute('INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                       ('converted_from_local', json.dumps({'at': int(time.time()), 'webhook': old['webhook']})))
+        return self.node()
+
     def servers(self):
         with self.db() as db:
             return [dict(r) for r in db.execute('SELECT id,name,domain,connected,local,revocation_pending,(secret IS NOT NULL) AS paired FROM servers ORDER BY local DESC,name')]
