@@ -264,7 +264,9 @@ def collect(a):
                     scheduled = c.execute('SELECT * FROM ops_config WHERE name=?', (name,)).fetchone()
                 if scheduled:
                     cfg = json.loads(scheduled['config'])
-                    if cfg['backup_enabled'] and (scheduled['next_backup'] or 0) <= now:
+                    if cfg['backup_enabled'] and (s.get('database_mode') or 'local') == 'remote':
+                        pass                    # its database lives elsewhere: nothing here to back up
+                    elif cfg['backup_enabled'] and (scheduled['next_backup'] or 0) <= now:
                         # Advance before execution: a crash cannot cause rapid repeated backups.
                         with connection(a) as c: c.execute('UPDATE ops_config SET next_backup=? WHERE name=?', (now + cfg['interval_hours'] * 3600, name))
                         try:

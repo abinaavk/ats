@@ -282,6 +282,9 @@ def validate(a, args, current=None):
         if clash:
             raise ValueError(f"{', '.join(clash)} is set by ATS for Node services (it is always the service's port, {s['port']}). "
                              "Remove it from the environment variables; change the port in the configuration instead.")
+    s['database_mode'] = s.get('database_mode') or 'local'
+    if s['database_mode'] not in ('local', 'remote'):
+        raise ValueError('database_mode must be local (files on this server, backed up) or remote (another host)')
     if 'auto_update' in args and not isinstance(args['auto_update'], bool):
         raise ValueError('auto_update must be boolean')
     s['auto_update'] = bool(s.get('auto_update', True))
@@ -345,12 +348,13 @@ def deploy(a, args):
                     raise a.ServiceOpError('Service failed health checks')
             step(a, 'health', health)
             secret = a.generate_webhook_secret()
-            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret))
+            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode']))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
-            return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'webhook': {'url': a.webhook_url(name), 'secret': secret}}
+            return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'webhook': {'url': a.webhook_url(name), 'secret': secret},
+                    'database': {'mode': s['database_mode'], 'path': database if s['database_mode'] == 'local' else None}}
         except Exception as error:
             # The rollback below deletes the service folder and with it the app's own logs, which hold the real reason
             # (a missing app.py, an import error, a bad setting). Keep their last lines in the error.

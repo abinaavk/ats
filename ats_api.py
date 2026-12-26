@@ -102,6 +102,8 @@ def detail(a,s):
     result['cloudflare']={'route_present':bool(found),'correct':found.get('service') in (f'http://localhost:{s["port"]}',f'http://127.0.0.1:{s["port"]}')}
     backup=a.db.query('SELECT COUNT(*) AS n,MAX(timestamp) AS last FROM backups WHERE service_name=?',(s['name'],),fetch_one=True)
     result['backups']={'count':backup['n'],'last':backup['last']}
+    mode=s.get('database_mode') or 'local'
+    result['database']={'mode':mode,'path':runtime.paths(a,s)[1] if mode=='local' else None}
     result['webhook']=dict(a.get_webhook_info(s['name']),last_events=a.list_webhook_events(s['name'],20))
     result['env']=read_env(a,s)
     result['docker']={'image':'ats-'+s['name']+':latest','container':'ats-'+s['name'],'container_port':s.get('container_port') or 8000} if s['runtime']=='docker' else None
@@ -252,6 +254,8 @@ def backup_list(a,args):
 
 def backup_create(a,args,scheduled=False):
     s=service(a,args);gd=args.get('gdrive',False)
+    if (s.get('database_mode') or 'local')=='remote':
+        raise a.ServiceOpError(f"{s['name']} keeps its database on another host, so ATS does not back it up. Back it up where it runs.",'unsupported')
     if not isinstance(gd,bool):raise ValueError('gdrive must be boolean')
     with a.service_lock(s['name']):
         output=a.create_local_backup(s,retain_legacy=False) if scheduled else a.create_local_backup(s)
@@ -266,6 +270,32 @@ def backup_create(a,args,scheduled=False):
             runtime.sql(a,'INSERT INTO backups(service_name,filename,size_bytes,checksum,location,encrypted) VALUES (?,?,?,?,?,?)',(s['name'],enc.name,enc.stat().st_size,a.calculate_file_hash(str(enc)),'gdrive',1))
             a.audit_log('BACKUP_UPLOAD',s['name'],{'filename':enc.name})
             return {'filename':enc.name,'size_bytes':enc.stat().st_size,'location':'gdrive'}
+
+
+PART_BYTES=2*1024*1024
+
+
+def backup_read(a,args):
+    """One 2 MiB part of a local backup, base64-encoded, so the Monitor can copy it off the server through the signed
+    channel (backups through the Monitor). Only files recorded as this server's local backups can be read."""
+    import base64,hashlib
+    name=filename(args.get('filename'))
+    if not a.db.query("SELECT id FROM backups WHERE filename=? AND location='local'",(name,),fetch_one=True):
+        raise a.ServiceOpError('Backup not found','notfound')
+    path=backup_path(a,name)
+    index=args.get('index',0)
+    if isinstance(index,bool) or not isinstance(index,int) or index<0:raise ValueError('index must be a whole number')
+    size=path.stat().st_size;parts=max(1,(size+PART_BYTES-1)//PART_BYTES)
+    if index>=parts:raise ValueError('index is past the end of the backup')
+    with path.open('rb') as f:
+        f.seek(index*PART_BYTES);chunk=f.read(PART_BYTES)
+        if index==0:
+            digest=hashlib.sha256()
+            f.seek(0)
+            for block in iter(lambda:f.read(1024*1024),b''):digest.update(block)
+            sha=digest.hexdigest()
+        else:sha=None
+    return {'filename':name,'size':size,'parts':parts,'index':index,'sha256':sha,'data':base64.b64encode(chunk).decode()}
 
 
 def find_backup(a,args):
@@ -392,6 +422,13 @@ def run(a,op,args):
                 if 'auto_update' in args:a.set_auto_update(s['name'],args['auto_update'])
                 if args.get('rotate_secret'):a.rotate_webhook_secret(s['name'])
         return webhook(a,args)
+    if op=='repo.inspect':
+        import ats_inspect
+        name=a.validate_service_name(args['name']) if args.get('name') else None
+        storage=args.get('storage_root') or settings(a)['storage_root']
+        return ats_inspect.inspect_repo(a,args.get('repo_url',''),args.get('branch') or 'main',name,storage,
+                                        clone=lambda argv,cwd:runtime.git_remote(a,argv,cwd,args.get('repo_url',''),timeout=180,stream=False))
+    if op=='backups.read':return backup_read(a,args)
     if op=='backups.list':return backup_list(a,args)
     if op=='backups.create':return backup_create(a,args)
     if op=='backups.restore':return backup_restore(a,args)

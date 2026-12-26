@@ -46,3 +46,24 @@ other. The target's own Allow / Ask / Off rules still apply, so the Monitor can 
 
 AI access must be turned on on the server where the AI session runs. A server that has not joined a Monitor keeps working
 as before: its AI sessions manage that server only.
+
+## Looking at a repository before deploying
+
+`repo.inspect {repo_url, branch, name}` clones the repository shallowly as the service user into a temporary folder, reads up to
+400 small text files and deletes the clone; nothing in it runs. It reports the runtime (Dockerfile, package.json, Python files),
+ports named in the code (Dockerfile EXPOSE, app.run, uvicorn/gunicorn binds, PORT= in .env examples, listen()), the container
+port for Docker, and databases (sqlite, postgres, mysql, mongodb, redis) with whether each looks local or on another host.
+Credentials in database URLs are never repeated.
+
+Each service now records `database_mode`: `local` (files in `<storage>/database/<name>`, which the unit exposes as
+`ATS_DATABASE_DIR` and ATS backs up) or `remote` (another host: ATS does not back it up, and scheduled backups skip it).
+
+## Updating servers set up by the installer
+
+The installer puts each version in `/opt/ats/releases/<tag>` with `/opt/ats/current` pointing at the running one. The Monitor's
+Update button then installs the newest GitHub release beside it: it checks the download against the release's `SHA256SUMS` (and
+its minisign signature when `ATS_RELEASE_PUBKEY` is set), refuses archives with links or paths outside the folder, checks the code,
+and only then moves `current` and restarts. If any step fails the running version stays. The previous two versions are kept.
+A git checkout keeps updating with a fast-forward as before.
+
+`backups.read {filename, index}` returns one 2 MiB part of a local backup, base64-encoded, for backups through the Monitor.
