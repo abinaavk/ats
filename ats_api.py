@@ -272,6 +272,32 @@ def backup_create(a,args,scheduled=False):
             return {'filename':enc.name,'size_bytes':enc.stat().st_size,'location':'gdrive'}
 
 
+PART_BYTES=2*1024*1024
+
+
+def backup_read(a,args):
+    """One 2 MiB part of a local backup, base64-encoded, so the Monitor can copy it off the server through the signed
+    channel (backups through the Monitor). Only files recorded as this server's local backups can be read."""
+    import base64,hashlib
+    name=filename(args.get('filename'))
+    if not a.db.query("SELECT id FROM backups WHERE filename=? AND location='local'",(name,),fetch_one=True):
+        raise a.ServiceOpError('Backup not found','notfound')
+    path=backup_path(a,name)
+    index=args.get('index',0)
+    if isinstance(index,bool) or not isinstance(index,int) or index<0:raise ValueError('index must be a whole number')
+    size=path.stat().st_size;parts=max(1,(size+PART_BYTES-1)//PART_BYTES)
+    if index>=parts:raise ValueError('index is past the end of the backup')
+    with path.open('rb') as f:
+        f.seek(index*PART_BYTES);chunk=f.read(PART_BYTES)
+        if index==0:
+            digest=hashlib.sha256()
+            f.seek(0)
+            for block in iter(lambda:f.read(1024*1024),b''):digest.update(block)
+            sha=digest.hexdigest()
+        else:sha=None
+    return {'filename':name,'size':size,'parts':parts,'index':index,'sha256':sha,'data':base64.b64encode(chunk).decode()}
+
+
 def find_backup(a,args):
     if 'id' in args:
         try:bid=int(args['id'])
@@ -402,6 +428,7 @@ def run(a,op,args):
         storage=args.get('storage_root') or settings(a)['storage_root']
         return ats_inspect.inspect_repo(a,args.get('repo_url',''),args.get('branch') or 'main',name,storage,
                                         clone=lambda argv,cwd:runtime.git_remote(a,argv,cwd,args.get('repo_url',''),timeout=180,stream=False))
+    if op=='backups.read':return backup_read(a,args)
     if op=='backups.list':return backup_list(a,args)
     if op=='backups.create':return backup_create(a,args)
     if op=='backups.restore':return backup_restore(a,args)
