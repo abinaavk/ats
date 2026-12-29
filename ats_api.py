@@ -177,10 +177,13 @@ def logs(a,args,clear=False):
                 fd=os.open(p,os.O_WRONLY|os.O_TRUNC|os.O_NOFOLLOW);os.close(fd)
             a.audit_log('LOGS_CLEAR',name,{'source':source})
         return {'cleared':True}
+    # The filter applies to the last 4 MB (20,000 journal lines), then the newest `count` matches are returned: filtering only the
+    # last `count` lines missed every match that was a little older.
+    matching=lambda lines:([line for line in lines if grep.casefold() in line.casefold()] if grep else lines)[-count:]
     if source=='journal':
-        r=command(['journalctl','-u',name,'-n',str(count),'--no-pager','-o','short-iso'])
+        r=command(['journalctl','-u',name,'-n',str(max(count,20000) if grep else count),'--no-pager','-o','short-iso'])
         if r.returncode:raise a.ServiceOpError(r.stderr[-500:])
-        lines=r.stdout.splitlines();size=len(r.stdout.encode())
+        lines=matching(r.stdout.splitlines());size=len(r.stdout.encode())
     else:
         p=root/(source+'.log');size=p.stat().st_size if p.exists() else 0;lines=[]
         if p.exists():
@@ -188,8 +191,7 @@ def logs(a,args,clear=False):
             with os.fdopen(fd,'rb') as f:
                 f.seek(max(0,size-4*1024*1024))
                 if f.tell():f.readline(4*1024*1024)
-                lines=f.read(4*1024*1024).decode('utf-8','replace').splitlines()[-count:]
-    if grep:lines=[line for line in lines if grep.casefold() in line.casefold()]
+                lines=matching(f.read(4*1024*1024).decode('utf-8','replace').splitlines())
     return {'source':source,'lines':lines,'size_bytes':size,'sources':sources}
 
 
@@ -241,6 +243,11 @@ def sync_drive_inventory(a,name):
         if response.returncode: return
         entries=json.loads(response.stdout)
         if not isinstance(entries,list): return
+        # Files removed on the Drive (by its retention, or by hand) can no longer be restored: stop listing them. Rows of the last
+        # hour stay, because a file that was just uploaded can take a moment to show up in the listing.
+        present={str(e.get('Name','')) for e in entries if isinstance(e,dict)}
+        for row in a.db.query("SELECT id,filename FROM backups WHERE service_name=? AND location='gdrive' AND datetime(timestamp)<datetime('now','-1 hour')",(name,),fetch_all=True) or []:
+            if row['filename'] not in present:runtime.sql(a,'DELETE FROM backups WHERE id=?',(row['id'],))
         for entry in entries:
             leaf=filename(entry.get('Name',''))
             if entry.get('IsDir') or not leaf.endswith(('.zip','.zip.enc')): continue
@@ -320,13 +327,72 @@ def find_backup(a,args):
     return dict(value)
 
 
-def backup_restore(a,args):
+def _carry_over(previous,stage):
+    """Keep what the archive does not hold when a restore replaces the whole folder: top-level folders missing from it (older
+    backups held only the files at the top, and very large folders are left out) and links, which are never archived.
+    Moves folders from `previous` into `stage`; returns [(kept at, came from)] so a failed restore can move them back."""
+    moved=[]
+    for root,dirs,files in os.walk(previous):
+        relative=Path(root).relative_to(previous);target=Path(stage)/relative
+        for leaf in list(dirs)+files:
+            source=Path(root)/leaf;kept=target/leaf
+            if kept.exists() or kept.is_symlink() or not target.is_dir():continue
+            if source.is_symlink():
+                kept.symlink_to(os.readlink(source));os.lchown(kept,source.lstat().st_uid,source.lstat().st_gid)
+            elif relative==Path('.') and source.is_dir():
+                source.rename(kept);moved.append((kept,source));dirs.remove(leaf)
+    return moved
+
+
+def restore_archive(a,s,archive,label,keep_previous=False):
+    """Replace a service's database folder with a (decrypted) backup archive; the caller holds the service lock.
+
+    Everything is checked and unpacked beside the folder first, the service is stopped only for the swap, and any failure puts
+    the previous folder back. Returns {'kept': top-level folders the archive did not hold and that were kept}."""
+    name=s['name'];_,database=runtime.paths(a,s);destination=Path(database)
+    if destination.is_symlink():raise ValueError('Database path cannot be a symlink')
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    stage=Path(tempfile.mkdtemp(prefix='.ats-restore-',dir=destination.parent));previous=Path(str(stage)+'-previous');was_active=a.check_systemd_active(name);swapped=False;moved=[]
+    try:
+        with zipfile.ZipFile(archive) as zf:a._plan_zip_extraction(zf,str(stage))
+        a._safe_extract_zip(str(archive),str(stage))
+        for root,dirs,files in os.walk(stage):
+            shutil.chown(root,user=a.SERVICE_USER,group=a.SERVICE_GROUP);os.chmod(root,0o750)
+            for leaf in files:
+                p=Path(root)/leaf;shutil.chown(p,user=a.SERVICE_USER,group=a.SERVICE_GROUP);p.chmod(0o660)
+        if was_active:a._systemctl('stop',name)
+        if destination.exists():
+            destination.rename(previous)
+            moved=_carry_over(previous,stage)
+        stage.rename(destination);swapped=True
+        if was_active:a._systemctl_and_verify('start',name)
+        kept=sorted(x[0].name for x in moved)
+        a.audit_log('RESTORE_SUCCESS',name,dict({'filename':label},**({'kept_folders':kept} if kept else {})))
+        if previous.exists():
+            if keep_previous:previous.rename(destination.with_name(destination.name+'_pre_restore_'+time.strftime('%Y%m%d_%H%M%S')))
+            else:shutil.rmtree(previous)
+        return {'kept':kept}
+    except Exception:
+        current=destination if swapped else stage
+        for kept,source in moved:
+            here=current/kept.name
+            if here.exists():here.rename(source)
+        if swapped and destination.exists():shutil.rmtree(destination)
+        if previous.exists():previous.rename(destination)
+        if was_active:
+            try:a._systemctl_and_verify('start',name)
+            except Exception:pass
+        a.audit_log('RESTORE_FAILED',name,{'filename':label})
+        raise
+    finally:
+        if stage.exists():shutil.rmtree(stage)
+
+
+def backup_restore(a,args,keep_previous=False):
     s=service(a,args);b=find_backup(a,args);name=s['name']
     if b['service_name']!=name:raise ValueError('Backup belongs to a different service')
     source=args.get('source','local')
     if source not in ('local','gdrive') or b['location']!=source:raise ValueError('Backup source does not match its record')
-    _,database=runtime.paths(a,s);destination=Path(database)
-    if destination.is_symlink():raise ValueError('Database path cannot be a symlink')
     with a.service_lock(name),tempfile.TemporaryDirectory(prefix='ats-restore-') as temp:
         archive=backup_path(a,b['filename']) if source=='local' else Path(temp)/filename(b['filename'])
         if source=='gdrive':
@@ -337,32 +403,7 @@ def backup_restore(a,args):
             decrypted=Path(temp)/'backup.zip'
             if not a._decrypt_file(str(archive),str(decrypted)):raise a.ServiceOpError('Decryption failed')
             archive=decrypted
-        destination.parent.mkdir(parents=True,exist_ok=True)
-        stage=Path(tempfile.mkdtemp(prefix='.ats-restore-',dir=destination.parent));previous=Path(str(stage)+'-previous');was_active=a.check_systemd_active(name);swapped=False
-        try:
-            with zipfile.ZipFile(archive) as zf:a._plan_zip_extraction(zf,str(stage))
-            a._safe_extract_zip(str(archive),str(stage))
-            for root,dirs,files in os.walk(stage):
-                shutil.chown(root,user=a.SERVICE_USER,group=a.SERVICE_GROUP);os.chmod(root,0o750)
-                for leaf in files:
-                    p=Path(root)/leaf;shutil.chown(p,user=a.SERVICE_USER,group=a.SERVICE_GROUP);p.chmod(0o660)
-            if was_active:a._systemctl('stop',name)
-            if destination.exists():destination.rename(previous)
-            stage.rename(destination);swapped=True
-            if was_active:a._systemctl_and_verify('start',name)
-            a.audit_log('RESTORE_SUCCESS',name,{'filename':b['filename']})
-            if previous.exists():shutil.rmtree(previous)
-            return {'restored':True}
-        except Exception:
-            if swapped and destination.exists():shutil.rmtree(destination)
-            if previous.exists():previous.rename(destination)
-            if was_active:
-                try:a._systemctl_and_verify('start',name)
-                except Exception:pass
-            a.audit_log('RESTORE_FAILED',name,{'filename':b['filename']})
-            raise
-        finally:
-            if stage.exists():shutil.rmtree(stage)
+        return dict(restore_archive(a,s,archive,b['filename'],keep_previous),restored=True)
 
 
 def backup_delete(a,args):

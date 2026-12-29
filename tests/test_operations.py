@@ -44,6 +44,36 @@ class OperationsTests(unittest.TestCase):
         ops.set_config(self.a, {'name': 'demo', 'backup_enabled': False})
         self.assertIsNone(ops.get(self.a, {'name': 'demo'})['schedule']['next_backup'])
 
+    def test_a_health_check_keeps_the_nightly_backup_until_backups_are_decided(self):
+        name = {'name': 'demo'}
+        ops.set_config(self.a, dict(name, health_enabled=True))
+        self.assertTrue(ops.get(self.a, name)['schedule']['legacy_midnight'])
+        ops.set_config(self.a, dict(name, backup_enabled=True))
+        self.assertNotIn('legacy_midnight', ops.get(self.a, name)['schedule'])
+        self.assertFalse(ops.config(self.a, 'demo')['nightly'])
+        ops.set_config(self.a, dict(name, backup_enabled=False, nightly=True))
+        self.assertTrue(ops.config(self.a, 'demo')['nightly'])
+        with ops.connection(self.a) as c: c.execute("UPDATE ops_config SET config='{\"backup_enabled\":false}'")     # saved by an older ATS
+        self.assertFalse(ops.config(self.a, 'demo')['nightly'])
+
+    def test_an_interrupted_deployment_does_not_stay_running(self):
+        record = ops.begin(self.a, self.s, 'update')
+        with ops.connection(self.a) as c: c.execute('UPDATE ops_deployments SET started=started-600 WHERE id=?', (record,))
+        state = lambda: next(x for x in ops.history(self.a, self.s)['deployments'] if x['id'] == record)
+        with self.a.service_lock('demo'):
+            ops.close_interrupted(self.a)
+            self.assertEqual(state()['status'], 'running')                  # somebody is still working on it
+        ops.collect(self.a)
+        self.assertEqual(state()['status'], 'failed')
+        self.assertIn('Interrupted', state()['error'])
+
+    def test_own_backups_have_no_verification_limit(self):
+        database = Path(self.host.env.storage) / 'database' / 'demo' / 'zeros.bin'
+        database.write_bytes(bytes(20 * 1024 ** 2))                          # compresses about 1000 to 1
+        made = ats_api.backup_create(self.a, {'name': 'demo'})
+        row = self.a.db.query('SELECT id FROM backups WHERE filename=?', (made['filename'],), fetch_one=True)
+        self.assertIn('verified_at', ops.verify_backup(self.a, {'name': 'demo', 'id': row['id']}))
+
     def test_local_http_checks_do_not_follow_redirects_and_alert_recovery(self):
         class Handler(BaseHTTPRequestHandler):
             code = 302

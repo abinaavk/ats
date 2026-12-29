@@ -16,6 +16,7 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "server":
 import subprocess
 import sqlite3
 import shutil
+import stat
 import time
 import re
 import logging
@@ -4501,6 +4502,13 @@ def _snapshot_databases(db_path, db_files, scratch, name):
         if f.endswith(SQLITE_SIDECARS) or not _is_sqlite_file(os.path.join(db_path, f)):
             continue
         target = os.path.join(scratch, f)
+        folder = os.path.dirname(f)
+        while folder and not os.path.isdir(os.path.join(scratch, folder)):       # a database in a subfolder
+            top = folder
+            while os.path.dirname(top) and not os.path.isdir(os.path.join(scratch, os.path.dirname(top))):
+                top = os.path.dirname(top)
+            os.mkdir(os.path.join(scratch, top), 0o700)
+            shutil.chown(os.path.join(scratch, top), user=SERVICE_USER, group=SERVICE_GROUP)
         try:
             rc, _out, err = run_as_gaia([interpreter, "-c", SQLITE_SNAPSHOT_SCRIPT, os.path.join(db_path, f), target],
                                         timeout=300, capture=True)
@@ -4520,6 +4528,77 @@ def _snapshot_databases(db_path, db_files, scratch, name):
     return plan, warnings, snapshots
 
 
+def _free_bytes(folder):
+    """Free space where `folder` is (or will be), or None when it cannot be told."""
+    while folder and not os.path.isdir(folder):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+    try:
+        return shutil.disk_usage(folder).free
+    except OSError:
+        return None
+
+
+def _backup_contents(db_path, free=None, name=""):
+    """What a backup of a service's database folder holds: (relative file paths, relative folder paths, warnings).
+
+    The whole folder, subfolders included (uploads/, media/...): a restore replaces the whole folder, so anything a backup leaves
+    out would be missing after it. Links and special files are left out and reported. When the subfolders hold more than a quarter
+    of the free space where the backup is written, only the files at the top are taken (with a warning), so nightly copies of a
+    large folder can never fill the disk; a restore keeps the subfolders its archive does not hold (see ats_api.restore_archive).
+    """
+    files, folders, warnings, links, nested = [], [], [], [], 0
+    for root, dirs, names in os.walk(db_path):
+        relative = os.path.relpath(root, db_path)
+        inside = lambda leaf: leaf if relative == "." else os.path.join(relative, leaf)
+        for d in list(dirs):
+            if os.path.islink(os.path.join(root, d)):
+                dirs.remove(d)
+                links.append(inside(d))
+            else:
+                folders.append(inside(d))
+        for leaf in names:
+            path = os.path.join(root, leaf)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue                                   # vanished while we were looking
+            if stat.S_ISLNK(info.st_mode):
+                if relative == "." and os.path.isfile(path):
+                    files.append(leaf)                     # a linked database file at the top was always backed up by content
+                else:
+                    links.append(inside(leaf))
+            elif stat.S_ISREG(info.st_mode):
+                files.append(inside(leaf))
+                if relative != ".":
+                    nested += info.st_size
+    if links:
+        warnings.append(f"{len(links)} link{'s are' if len(links) != 1 else ' is'} not in the backup: " + ", ".join(sorted(links)[:5]) + ("..." if len(links) > 5 else ""))
+    if free is not None and nested > free // 4:
+        files, folders = [f for f in files if os.sep not in f], []
+        warnings.append(f"the subfolders hold {nested / 1024 ** 3:.1f} GB, more than a quarter of the {free / 1024 ** 3:.1f} GB that is free, "
+                        "so only the files at the top of the folder were backed up. Free some space or back the subfolders up another way")
+    for message in warnings:
+        logger.warning(f"[{name}] Backup: {message}")
+    return sorted(files), sorted(folders), warnings
+
+
+def _write_backup_zip(archive, plan, folders=()):
+    """Write {archive name: file} and the folders to a zip. Returns how many files vanished meanwhile (a transient journal)."""
+    skipped = 0
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
+        for folder in folders:
+            zf.writestr(zipfile.ZipInfo(folder.replace(os.sep, "/") + "/"), b"")
+        for arcname, source in plan.items():
+            try:
+                zf.write(source, arcname)
+            except FileNotFoundError:
+                skipped += 1
+    return skipped
+
+
 def create_local_backup(svc, retain_legacy=True):
     """Internal logic to create a zip of the database"""
     name = svc['name']
@@ -4537,7 +4616,7 @@ def create_local_backup(svc, retain_legacy=True):
             audit_log("BACKUP_FAILED", name, {"stage": "path_check", "path": db_path})
             return None
 
-        db_files = [f for f in os.listdir(db_path) if os.path.isfile(os.path.join(db_path, f))]
+        db_files, db_folders, scan_warnings = _backup_contents(db_path, _free_bytes(BACKUP_DIR), name)
         if not db_files:
             logger.warning(f"[{name}] Backup skipped: no files in {db_path}")
             print_status(f"No files to backup in {db_path}", "warning")
@@ -4556,13 +4635,8 @@ def create_local_backup(svc, retain_legacy=True):
             shutil.chown(scratch, user=SERVICE_USER, group=SERVICE_GROUP)
             os.chmod(scratch, 0o700)
             plan, backup_warnings, snapshots = _snapshot_databases(db_path, db_files, scratch, name)
-            skipped = 0
-            with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                for arcname, source in plan.items():
-                    try:
-                        zf.write(source, arcname)
-                    except FileNotFoundError:
-                        skipped += 1     # a transient file (a journal) that vanished while we were copying
+            backup_warnings = scan_warnings + backup_warnings
+            skipped = _write_backup_zip(backup_path, plan, db_folders)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         for message in backup_warnings:
@@ -4594,12 +4668,12 @@ def create_local_backup(svc, retain_legacy=True):
         import ats_operations
         ats_operations.init(sys.modules[__name__])
         backups = db.query(
-            "SELECT id, filename FROM backups WHERE service_name=? AND location='local' AND id NOT IN (SELECT backup_id FROM ops_backups) ORDER BY id DESC",
+            "SELECT id, filename, local_path FROM backups WHERE service_name=? AND location='local' AND id NOT IN (SELECT backup_id FROM ops_backups) ORDER BY id DESC",
             (name,), fetch_all=True
         )
         if retain_legacy and len(backups) > 7:
             for oldest in backups[7:]:
-                old_path = os.path.join(BACKUP_DIR, oldest['filename'])
+                old_path = _local_backup_file(oldest)
                 if os.path.exists(old_path):
                     try:
                         os.remove(old_path)
@@ -4710,7 +4784,7 @@ def _encrypt_file(input_path, output_path):
         result = subprocess.run(
             ["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2",
              "-in", input_path, "-out", output_path, "-pass", f"file:{ENCRYPTION_KEY_FILE}"],
-            capture_output=True, text=True, timeout=120
+            capture_output=True, text=True, timeout=3600
         )
         ok = (result.returncode == 0
               and os.path.isfile(output_path)
@@ -4736,7 +4810,7 @@ def _decrypt_file(input_path, output_path):
         result = subprocess.run(
             ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2",
              "-in", input_path, "-out", output_path, "-pass", f"file:{ENCRYPTION_KEY_FILE}"],
-            capture_output=True, text=True, timeout=120
+            capture_output=True, text=True, timeout=3600
         )
         return result.returncode == 0
     except Exception as e:
@@ -4744,12 +4818,16 @@ def _decrypt_file(input_path, output_path):
         return False
 
 
-def _rclone_delete_old(remote_path):
-    """Delete backups older than GDRIVE_RETENTION_DAYS from a remote path"""
+def _rclone_delete_old(remote_path, name):
+    """Delete the nightly job's own backups of `name` older than GDRIVE_RETENTION_DAYS from its Drive folder.
+
+    Only files named the way that job names them are touched: the folder also holds backups uploaded by hand or by a schedule,
+    which this used to delete as well."""
     try:
         result = subprocess.run(
             ["rclone", "delete", remote_path,
              "--min-age", f"{GDRIVE_RETENTION_DAYS}d",
+             "--include", f"/{name}-????????_??????.zip.enc",
              "--bwlimit", RCLONE_BWLIMIT],
             capture_output=True, text=True, timeout=120
         )
@@ -4763,6 +4841,21 @@ def _rclone_delete_old(remote_path):
     except Exception as e:
         _write_backup_log(f"WARNING: Retention cleanup error: {e}")
         return False
+
+
+def drive_problem():
+    """Why Google Drive backups cannot run on this server ('' when they can): rclone and its remote are optional."""
+    if not shutil.which("rclone"):
+        return "rclone is not installed"
+    try:
+        result = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"rclone could not list its remotes ({type(error).__name__})"
+    if result.returncode != 0:
+        return "rclone could not list its remotes: " + ((result.stderr or "").strip().splitlines() or ["no details"])[-1][:200]
+    if f"{GDRIVE_REMOTE}:" not in result.stdout.split():
+        return f"rclone has no remote called {GDRIVE_REMOTE} (set one up with: rclone config)"
+    return ""
 
 
 def _rclone_show_size():
@@ -4795,14 +4888,16 @@ def backup_gdrive_now():
     Backup all services' databases to Google Drive via rclone.
     Each service gets its own folder under gdrive:backups/<service_name>/.
 
+    Services keep running: SQLite databases are taken with SQLite's own online backup (see _snapshot_databases), so nothing is
+    stopped and a service its owner stopped stays stopped. Nothing at all happens on a server without a Drive remote.
+
     Flow per service:
-      1. Stop service
-      2. Zip DB into a private (0700) temp dir created with mkdtemp
-      3. Encrypt it; start service again
-      4. Upload the ENCRYPTED file to gdrive:backups/<service_name>/ (retry once
+      1. Zip its database folder into a private (0700) temp dir created with mkdtemp
+      2. Encrypt it
+      3. Upload the ENCRYPTED file to gdrive:backups/<service_name>/ (retry once
          on failure). If encryption fails the backup for that service FAILS --
          a plaintext archive is never uploaded.
-      5. Remove the temp dir
+      4. Remove the temp dir
 
     Returns: (success: bool, filename_or_reason: str)
     """
@@ -4813,16 +4908,32 @@ def backup_gdrive_now():
         logger.warning("GDrive backup: no services found")
         audit_log("GDRIVE_BACKUP_SKIP", "SYSTEM", {"reason": "no_services"})
         return (False, reason)
+    problem = drive_problem()
+    if problem:
+        reason = f"Google Drive is not set up: {problem}"
+        _write_backup_log(f"Skipped: {reason}")
+        audit_log("GDRIVE_BACKUP_SKIP", "SYSTEM", {"reason": problem})
+        return (False, reason)
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     results = []
-    all_ok = True
+    failed = []
 
     logger.info(f"GDrive backup started for {len(services)} services")
     audit_log("GDRIVE_BACKUP_START", "SYSTEM", {"services": len(services)})
 
+    def fail(name, reason, detail=None):
+        _write_backup_log(f"[{name}] ERROR: {reason}")
+        logger.error(f"[{name}] GDrive backup failed: {reason}")
+        audit_log("GDRIVE_BACKUP_FAIL", name, {"error": detail or reason})
+        failed.append(name)
+        results.append(f"{name}: FAILED - {reason}")
+
     for svc in services:
+        svc = dict(svc)
         name = svc['name']
+        if (svc.get('database_mode') or 'local') == 'remote':
+            continue                                       # its database lives on another host: nothing here to back up
         storage_base = svc['storage_path'].rstrip('/')
         if storage_base.endswith('/api'):
             storage_base = storage_base[:-4]
@@ -4830,166 +4941,85 @@ def backup_gdrive_now():
         db_dir = os.path.join(storage_base, "database", name)
         backup_filename = f"{name}-{timestamp}.zip"
         remote_target = f"{GDRIVE_FOLDER}/{name}"
-        service_restarted = False
-        tmp_dir = None
-        lock_handle = None
+        tmp_dir = scratch = None
 
         try:
-            # Private scratch dir (mode 0700): no predictable /tmp path as root.
-            tmp_dir = tempfile.mkdtemp(prefix="ats-backup-")
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            # Private scratch dirs (mode 0700) on the backup disk: no predictable /tmp path as root, and /tmp may be small.
+            tmp_dir = tempfile.mkdtemp(prefix=".ats-drive-", dir=BACKUP_DIR)
+            scratch = tempfile.mkdtemp(prefix=".ats-snapshot-", dir=BACKUP_DIR)
+            shutil.chown(scratch, user=SERVICE_USER, group=SERVICE_GROUP)
+            os.chmod(scratch, 0o700)
             tmp_path = os.path.join(tmp_dir, backup_filename)
 
-            # Hold the per-service lock for the stop..start window so a webhook
-            # update/restart cannot interleave with the backup.
-            lock_handle = acquire_service_lock(name)
-
-            # Step 1: Stop service
-            _write_backup_log(f"[{name}] Stopping service...")
-            result = subprocess.run(
-                ["systemctl", "stop", name],
-                capture_output=True, text=True, timeout=30
-            )
-            if result.returncode != 0:
-                reason = f"systemctl stop {name} failed: {result.stderr.strip()}"
-                _write_backup_log(f"[{name}] ERROR: {reason}")
-                all_ok = False
-                results.append(f"{name}: FAILED - {reason}")
-                continue
-
-            # Step 2: Zip database files into the scratch dir
-            db_files = []
-            if os.path.exists(db_dir):
-                db_files = [f for f in os.listdir(db_dir) if os.path.isfile(os.path.join(db_dir, f))]
-
-            if not db_files:
-                reason = f"No database files found at {db_dir}"
-                _write_backup_log(f"[{name}] ERROR: {reason}")
-                subprocess.run(["systemctl", "start", name], timeout=30)
-                all_ok = False
-                results.append(f"{name}: FAILED - {reason}")
-                continue
-
-            # Zip all DB files into a single backup
-            with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                for f in db_files:
-                    zf.write(os.path.join(db_dir, f), f)
+            # Hold the per-service lock while copying so an update or a restore cannot interleave with the backup.
+            with service_lock(name):
+                files, folders, warnings = _backup_contents(db_dir, _free_bytes(BACKUP_DIR), name) if os.path.isdir(db_dir) else ([], [], [])
+                if not files:
+                    _write_backup_log(f"[{name}] Nothing to back up: no database files in {db_dir}")
+                    continue
+                plan, more, _snapshots = _snapshot_databases(db_dir, files, scratch, name)
+                if _write_backup_zip(tmp_path, plan, folders) == len(plan):
+                    raise RuntimeError("no database file could be copied")
+            for message in warnings + more:
+                _write_backup_log(f"[{name}] WARNING: {message}")
+            shutil.rmtree(scratch, ignore_errors=True)
             _write_backup_log(f"[{name}] Database zipped to {tmp_path}")
 
-            # Encrypt the backup before upload
             enc_path = tmp_path + ".enc"
-            encrypted = _encrypt_file(tmp_path, enc_path)
-
-            # Step 3: Restart service immediately after the copy (whatever the
-            # encryption outcome -- downtime must not depend on openssl).
-            subprocess.run(["systemctl", "start", name], timeout=30)
-            service_restarted = True
-            release_service_lock(lock_handle)
-            lock_handle = None
-            _write_backup_log(f"[{name}] Service restarted")
-
-            if not encrypted:
+            if not _encrypt_file(tmp_path, enc_path):
                 # Never fall back to uploading the plaintext archive.
-                reason = "Encryption failed; refusing to upload an unencrypted backup"
-                _write_backup_log(f"[{name}] ERROR: {reason}")
-                logger.error(f"[{name}] GDrive backup aborted: {reason}")
-                audit_log("GDRIVE_BACKUP_FAIL", name, {"error": "encryption_failed"})
-                all_ok = False
-                results.append(f"{name}: FAILED - {reason}")
+                fail(name, "Encryption failed; refusing to upload an unencrypted backup", "encryption_failed")
                 continue
-
-            _write_backup_log(f"[{name}] Backup encrypted: {enc_path}")
-            upload_path = enc_path
+            os.remove(tmp_path)
             backup_filename_enc = backup_filename + ".enc"
+            _write_backup_log(f"[{name}] Backup encrypted: {enc_path}")
 
-            # Step 4: Upload to Google Drive (with one retry on failure, bandwidth throttle)
-            uploaded = False
+            # Upload to Google Drive (with one retry on failure, bandwidth throttle)
             for attempt in range(2):
                 _write_backup_log(f"[{name}] Uploading to {remote_target} (attempt {attempt + 1}/2)...")
                 result = subprocess.run(
-                    ["rclone", "copy", upload_path, remote_target, "--bwlimit", RCLONE_BWLIMIT],
-                    capture_output=True, text=True, timeout=300
+                    ["rclone", "copy", enc_path, remote_target, "--bwlimit", RCLONE_BWLIMIT],
+                    capture_output=True, text=True, timeout=OFFLOAD_TIMEOUT
                 )
                 if result.returncode == 0:
                     _write_backup_log(f"[{name}] Backup successful: {backup_filename_enc}")
                     logger.info(f"[{name}] GDrive backup uploaded: {backup_filename_enc} -> {remote_target}")
                     audit_log("GDRIVE_BACKUP_OK", name, {"filename": backup_filename_enc, "target": remote_target})
                     results.append(f"{name}: {backup_filename_enc}")
-                    uploaded = True
+                    _rclone_delete_old(remote_target, name)
                     break
+                reason = f"rclone failed (exit {result.returncode}): {result.stderr.strip()[-300:]}"
+                if attempt == 0:
+                    _write_backup_log(f"[{name}] WARNING: {reason}; retrying upload...")
+                    time.sleep(2)
                 else:
-                    reason = f"rclone failed (exit {result.returncode}): {result.stderr.strip()}"
-                    _write_backup_log(f"[{name}] WARNING: {reason}")
-                    if attempt == 0:
-                        _write_backup_log(f"[{name}] Retrying upload...")
-                        time.sleep(2)
-                    else:
-                        _write_backup_log(f"[{name}] Backup failed: {reason}")
-                        logger.error(f"[{name}] GDrive backup failed: {reason}")
-                        audit_log("GDRIVE_BACKUP_FAIL", name, {"error": reason})
-                        all_ok = False
-                        results.append(f"{name}: FAILED - {reason}")
-
-            # Step 5 (temp dir removal) happens in the finally block below.
-
-            # Step 6: Retention — delete old backups on Drive
-            if uploaded:
-                _rclone_delete_old(remote_target)
+                    fail(name, reason)
 
         except ServiceBusyError as e:
-            # Nothing was stopped, so there is nothing to restart.
-            reason = str(e)
-            _write_backup_log(f"[{name}] Backup skipped: {reason}")
-            audit_log("GDRIVE_BACKUP_FAIL", name, {"error": "busy"})
-            all_ok = False
-            results.append(f"{name}: FAILED - {reason}")
-
+            fail(name, str(e), "busy")
         except subprocess.TimeoutExpired:
-            reason = f"Command timed out for {name}"
-            _write_backup_log(f"[{name}] Backup failed: {reason}")
-            logger.error(f"[{name}] GDrive backup timeout: {reason}")
-            audit_log("GDRIVE_BACKUP_FAIL", name, {"error": reason})
-            if not service_restarted:
-                try:
-                    subprocess.run(["systemctl", "start", name], timeout=30)
-                except Exception:
-                    pass
-            all_ok = False
-            results.append(f"{name}: FAILED - {reason}")
-
+            fail(name, f"Command timed out for {name}")
         except Exception as e:
-            reason = str(e)
-            _write_backup_log(f"[{name}] Backup failed: {reason}")
-            logger.error(f"[{name}] GDrive backup error: {reason}")
-            audit_log("GDRIVE_BACKUP_FAIL", name, {"error": reason})
-            if not service_restarted:
-                try:
-                    subprocess.run(["systemctl", "start", name], timeout=30)
-                except Exception:
-                    pass
-            all_ok = False
-            results.append(f"{name}: FAILED - {reason}")
-
+            fail(name, str(e))
         finally:
-            release_service_lock(lock_handle)
-            if tmp_dir:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+            for folder in (tmp_dir, scratch):
+                if folder:
+                    shutil.rmtree(folder, ignore_errors=True)
 
+    all_ok = not failed
     # Print summary
     for r in results:
-        if r.endswith("FAILED") or "FAILED" in r:
-            print(f"  {r}")
-        else:
-            print(f"  {r}")
+        print(f"  {r}")
 
     if all_ok:
-        summary = f"Backup successful: {len(services)} services"
-        logger.info(f"GDrive backup completed: {len(services)} services")
-        audit_log("GDRIVE_BACKUP_END", "SYSTEM", {"services_count": len(services), "status": "success"})
+        summary = f"Backup successful: {len(results)} services"
+        logger.info(f"GDrive backup completed: {len(results)} services")
+        audit_log("GDRIVE_BACKUP_END", "SYSTEM", {"services_count": len(results), "status": "success"})
     else:
-        failed = sum(1 for r in results if "FAILED" in r)
-        summary = f"Backup failed: {failed}/{len(services)} services failed"
-        logger.error(f"GDrive backup completed with failures: {failed}/{len(services)}")
-        audit_log("GDRIVE_BACKUP_END", "SYSTEM", {"services_count": len(services), "failed": failed, "status": "partial_fail"})
+        summary = f"Backup failed: {len(failed)}/{len(services)} services failed"
+        logger.error(f"GDrive backup completed with failures: {len(failed)}/{len(services)}")
+        audit_log("GDRIVE_BACKUP_END", "SYSTEM", {"services_count": len(services), "failed": len(failed), "status": "partial_fail"})
 
     _write_backup_log(summary)
 
@@ -5071,19 +5101,6 @@ def _safe_extract_zip(zip_path: str, dest: str) -> int:
     return count
 
 
-def _rollback_restore(db_path: str, archived: Optional[str]):
-    """Put the pre-restore database back after a failed extraction."""
-    if not archived or not os.path.exists(archived):
-        return
-    try:
-        if os.path.exists(db_path):
-            shutil.rmtree(db_path)
-        shutil.move(archived, db_path)
-        logger.info(f"Restore rolled back: {archived} -> {db_path}")
-    except Exception as e:
-        logger.error(f"Restore rollback failed ({archived} -> {db_path}): {e}")
-
-
 async def restore_backup_menu():
     """Restore backup from local or Google Drive"""
     loop = asyncio.get_running_loop()
@@ -5137,7 +5154,7 @@ async def restore_from_local():
 
     # List local backups for this service
     backups = db.query(
-        "SELECT id, filename, size_bytes, timestamp FROM backups WHERE service_name=? ORDER BY timestamp DESC",
+        "SELECT id, filename, size_bytes, timestamp FROM backups WHERE service_name=? AND location='local' ORDER BY timestamp DESC",
         (name,), fetch_all=True
     )
     if not backups:
@@ -5156,12 +5173,12 @@ async def restore_from_local():
     if bk_id == "0" or not bk_id:
         return
 
-    backup = db.query("SELECT * FROM backups WHERE id=?", (bk_id,), fetch_one=True)
+    backup = db.query("SELECT * FROM backups WHERE id=? AND service_name=? AND location='local'", (bk_id, name), fetch_one=True)
     if not backup:
         print_status("Invalid Backup ID.", "error")
         return
 
-    backup_path = os.path.join(BACKUP_DIR, backup['filename'])
+    backup_path = _local_backup_file(backup)
     if not os.path.exists(backup_path):
         print_status(f"Backup file missing: {backup['filename']}", "error")
         await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
@@ -5320,69 +5337,23 @@ async def _do_restore(svc, backup_path, filename):
         await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
         return
 
-    temp_old = None
-    lock_handle = None
+    import ats_api
+    logger.info(f"[{name}] Restore started: {filename}")
+    audit_log("RESTORE_START", name, {"filename": filename})
     try:
-        db_path = os.path.join(svc['storage_path'], "database", name)
-
-        logger.info(f"[{name}] Restore started: {filename}")
-        audit_log("RESTORE_START", name, {"filename": filename})
-
-        # Reject unsafe archives (absolute paths, '..', symlinks) BEFORE the
-        # service is stopped or the live database is touched.
-        with zipfile.ZipFile(backup_path, 'r') as zf:
-            _plan_zip_extraction(zf, db_path)
-
-        lock_handle = acquire_service_lock(name)   # busy -> ServiceBusyError, nothing touched
-        print_status(f"Stopping service {name}...", "info")
-        run_root(["systemctl", "stop", name])
-        logger.info(f"[{name}] Service stopped for restore")
-
-        # Archive current DB files
-        if os.path.exists(db_path) and os.listdir(db_path):
-            temp_old = db_path + "_pre_restore_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            shutil.move(db_path, temp_old)
-            os.makedirs(db_path, exist_ok=True)
-            print_status("Current database archived to temporary folder", "info")
-            logger.info(f"[{name}] Current DB archived to {temp_old}")
-        else:
-            os.makedirs(db_path, exist_ok=True)
-
-        print_status("Extracting backup files...", "info")
-        _safe_extract_zip(backup_path, db_path)
-        logger.info(f"[{name}] Backup extracted to {db_path}")
-
-        # Set permissions
-        for root, dirs, files in os.walk(db_path):
-            for d in dirs:
-                shutil.chown(os.path.join(root, d), user=SERVICE_USER, group=SERVICE_GROUP)
-            for f in files:
-                filepath = os.path.join(root, f)
-                shutil.chown(filepath, user=SERVICE_USER, group=SERVICE_GROUP)
-                os.chmod(filepath, 0o660)
-
-        print_status("Restarting service...", "info")
-        run_root(["systemctl", "start", name])
-
-        print_status(f"Restore successful: {filename}", "success")
+        with service_lock(name):                           # busy -> ServiceBusyError, nothing touched
+            print_status("Restoring (the service stops for a moment)...", "info")
+            done = await loop.run_in_executor(None, lambda: ats_api.restore_archive(sys.modules[__name__], dict(svc), backup_path, filename, keep_previous=True))
+        print_status(f"Restore successful: {filename}. The files from before are kept next to the database folder (…_pre_restore_…).", "success")
+        if done['kept']:
+            print_status("Folders the backup does not hold were kept: " + ", ".join(done['kept']), "info")
         logger.info(f"[{name}] Restore completed: {filename}")
-        audit_log("RESTORE_SUCCESS", name, {"filename": filename})
-
     except ServiceBusyError as e:
         print_status(str(e), "warning")
         audit_log("RESTORE_FAILED", name, {"filename": filename, "error": "busy"})
     except Exception as e:
         logger.error(f"[{name}] Restore failed: {e}")
-        print_status(f"Restore failed: {e}", "error")
-        audit_log("RESTORE_FAILED", name, {"filename": filename, "error": str(e)})
-        _rollback_restore(os.path.join(svc['storage_path'], "database", name), temp_old)
-        # Try to restart service anyway
-        try:
-            run_root(["systemctl", "start", name])
-        except Exception:
-            pass
-    finally:
-        release_service_lock(lock_handle)
+        print_status(f"Restore failed, nothing was changed: {e}", "error")
 
     await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
 
@@ -5515,7 +5486,7 @@ async def sync_all_backups_remote():
 
     for cfg in configs:
         name = cfg['service_name']
-        backups = db.query("SELECT filename FROM backups WHERE service_name=?", (name,), fetch_all=True)
+        backups = db.query("SELECT filename, local_path FROM backups WHERE service_name=? AND location='local'", (name,), fetch_all=True)
         
         if not backups:
             print(f"  {C_YELLOW}! No local backups found for {name}{C_RESET}")
@@ -5523,7 +5494,7 @@ async def sync_all_backups_remote():
 
         print(f"  {C_CYAN}Syncing {len(backups)} backups for {C_BOLD}{name}{C_RESET} to {cfg['target']}...")
         for b in backups:
-            path = os.path.join(BACKUP_DIR, b['filename'])
+            path = _local_backup_file(b)
             if os.path.exists(path):
                 if await offload_backup(path, cfg):
                     total_synced += 1
@@ -5572,6 +5543,11 @@ async def list_backups():
 
         await show_service_backups(svc['name'])
 
+def _local_backup_file(backup):
+    """Where a local backup's file is: recorded when it was made, so it is found after the storage folder changed."""
+    return dict(backup).get('local_path') or os.path.join(BACKUP_DIR, backup['filename'])
+
+
 async def show_service_backups(name: str):
     """View and manage backups for a specific service"""
     while True:
@@ -5588,10 +5564,13 @@ async def show_service_backups(name: str):
         print(f"  {C_BOLD}{'ID':<4} {'SIZE (MB)':<12} {'DATE':<20} {'STATUS'}{C_RESET}")
         print(f"  {C_CYAN}{'─' * 60}{C_RESET}")
         for idx, b in enumerate(backups, 1):
-            size_mb = b['size_bytes'] / 1024 / 1024
-            ts = b['timestamp'][:19]
-            backup_file = os.path.join(BACKUP_DIR, b['filename'])
-            status = f"{C_GREEN}✓{C_RESET}" if os.path.exists(backup_file) else f"{C_RED}✗{C_RESET}"
+            size_mb = (b['size_bytes'] or 0) / 1024 / 1024
+            ts = (b['timestamp'] or '')[:19]
+            b = dict(b)
+            if b.get('location') == 'gdrive':
+                status = "Google Drive"
+            else:
+                status = f"{C_GREEN}✓{C_RESET}" if os.path.exists(_local_backup_file(b)) else f"{C_RED}✗{C_RESET}"
             print(f"  {idx:<4} {size_mb:<12.2f} {ts:<20} {status}")
 
         print(f"\n  {C_BOLD}[ID]{C_RESET} Restore  |  {C_BOLD}[D + ID]{C_RESET} Delete (ex: d1)  |  {C_BOLD}[0]{C_RESET} Back")
@@ -5621,103 +5600,46 @@ async def show_service_backups(name: str):
                 await asyncio.sleep(1)
 
 async def delete_backup(backup: Dict):
-    """Permanently delete a backup file and database record"""
+    """Permanently delete a backup (its file here or on Google Drive) and its record"""
+    import ats_api
     filename = backup['filename']
-    path = os.path.join(BACKUP_DIR, filename)
-    
-    print(f"\n{C_RED}Delete backup {filename}? (yes/no):{C_RESET} ", end="")
+    where = "Google Drive" if dict(backup).get('location') == 'gdrive' else "this server"
+    print(f"\n{C_RED}Delete backup {filename} from {where}? (yes/no):{C_RESET} ", end="")
     loop = asyncio.get_running_loop()
     confirm = (await loop.run_in_executor(None, lambda: input())).strip().lower()
-    
+
     if confirm == "yes":
-        if os.path.exists(path):
-            os.remove(path)
-        db.query("DELETE FROM backups WHERE id=?", (backup['id'],))
-        print_status("Backup deleted successfully", "success")
-        audit_log("BACKUP_DELETE", backup['service_name'], {"filename": filename})
+        try:
+            await loop.run_in_executor(None, lambda: ats_api.backup_delete(sys.modules[__name__], {'id': backup['id']}))
+            print_status("Backup deleted successfully", "success")
+        except Exception as error:
+            print_status(f"Backup not deleted: {error}", "error")
         await asyncio.sleep(1)
 
 async def restore_backup(backup: Dict):
-    """Automatically restore database files from a backup zip"""
-    name = backup['service_name']
-    filename = backup['filename']
-    backup_path = os.path.join(BACKUP_DIR, filename)
-
+    """Restore a backup picked in the backup explorer (kept on this server, or on Google Drive)"""
+    import ats_api
     loop = asyncio.get_running_loop()
-    if not os.path.exists(backup_path):
-        print_status(f"Backup file missing: {filename}", "error")
-        return
-
-    svc = db.query("SELECT * FROM services WHERE name=?", (name,), fetch_one=True)
-    if not svc:
-        print_status(f"Service '{name}' no longer exists in database.", "error")
-        return
-
+    backup = dict(backup)
+    name = backup['service_name']
     print(f"\n{C_RED}{C_BOLD}═══ RESTORE DATABASE: {name} ═══{C_RESET}")
     print(f"{C_YELLOW}WARNING: This will overwrite current database files with backup from {backup['timestamp']}{C_RESET}\n")
-    
     confirm = (await loop.run_in_executor(None, lambda: input(f"  Type 'RESTORE' to confirm: "))).strip()
     if confirm != "RESTORE":
         print_status("Restore cancelled", "warning")
         return
-
-    temp_old = None
-    lock_handle = None
     try:
-        db_path = os.path.join(svc['storage_path'], "database", name)
-
-        # Reject unsafe archives before the service is stopped.
-        with zipfile.ZipFile(backup_path, 'r') as zf:
-            _plan_zip_extraction(zf, db_path)
-
-        lock_handle = acquire_service_lock(name)   # busy -> ServiceBusyError, nothing touched
-        print_status(f"Stopping service {name}...", "info")
-        run_root(["systemctl", "stop", name])
-
-        # Backup current files just in case
-        if os.path.exists(db_path) and os.listdir(db_path):
-            temp_old = db_path + "_pre_restore_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            shutil.move(db_path, temp_old)
-            os.makedirs(db_path, exist_ok=True)
-            print_status("Current database archived to temporary folder", "info")
-        else:
-            os.makedirs(db_path, exist_ok=True)
-
-        print_status("Extracting backup files...", "info")
-        _safe_extract_zip(backup_path, db_path)
-
-        # Set permissions
-        for root, dirs, files in os.walk(db_path):
-            for d in dirs:
-                shutil.chown(os.path.join(root, d), user=SERVICE_USER, group=SERVICE_GROUP)
-            for f in files:
-                filepath = os.path.join(root, f)
-                shutil.chown(filepath, user=SERVICE_USER, group=SERVICE_GROUP)
-                os.chmod(filepath, 0o660)
-
-        print_status("Restarting service...", "info")
-        run_root(["systemctl", "start", name])
-        release_service_lock(lock_handle)   # never hold the lock across the prompt below
-        lock_handle = None
-
-        print_status("Restore successful", "success")
-        audit_log("BACKUP_RESTORE", name, {"filename": filename})
-        await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
-
+        done = await loop.run_in_executor(None, lambda: ats_api.backup_restore(
+            sys.modules[__name__], {'name': name, 'id': backup['id'], 'source': backup.get('location') or 'local'}, keep_previous=True))
+        print_status("Restore successful. The files from before are kept next to the database folder (…_pre_restore_…).", "success")
+        if done['kept']:
+            print_status("Folders the backup does not hold were kept: " + ", ".join(done['kept']), "info")
     except ServiceBusyError as e:
         print_status(str(e), "warning")
-        await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
     except Exception as e:
         logger.error(f"Restore failed: {e}")
-        print_status(f"Restore failed: {e}", "error")
-        _rollback_restore(os.path.join(svc['storage_path'], "database", name), temp_old)
-        try:
-            run_root(["systemctl", "start", name])
-        except Exception:
-            pass
-        await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
-    finally:
-        release_service_lock(lock_handle)
+        print_status(f"Restore failed, nothing was changed: {e}", "error")
+    await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}"))
 
 async def global_operations():
     """Perform actions on all deployed services at once"""
@@ -7302,10 +7224,9 @@ async def _midnight_backup_run(done):
                 # including when that schedule has been disabled by the administrator.
                 import ats_operations
                 ats_operations.init(sys.modules[__name__])
-                with ats_operations.connection(sys.modules[__name__]) as conn:
-                    if conn.execute('SELECT name FROM ops_config WHERE name=?', (svc['name'],)).fetchone():
-                        done.add(svc['name'])
-                        continue
+                if not ats_operations.config(sys.modules[__name__], svc['name'])['nightly'] or (dict(svc).get('database_mode') or 'local') == 'remote':
+                    done.add(svc['name'])
+                    continue
                 backup_file = await loop.run_in_executor(None, create_local_backup, svc)
                 if backup_file:
                     done.add(svc['name'])
@@ -7328,8 +7249,12 @@ async def _midnight_backup_run(done):
         audit_log("SCHEDULED_BACKUP_SKIP", "SYSTEM", {"reason": "no_services"})
 
     # --- Google Drive backup at midnight ---
-    logger.info("Triggering scheduled Google Drive backup...")
     loop = asyncio.get_running_loop()
+    problem = await loop.run_in_executor(None, drive_problem)
+    if problem:
+        logger.info(f"Google Drive backup skipped: {problem}")
+        return
+    logger.info("Triggering scheduled Google Drive backup...")
     success, result = await loop.run_in_executor(None, backup_gdrive_now)
     if success:
         logger.info(f"Google Drive backup successful: {result}")

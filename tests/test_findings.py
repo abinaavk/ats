@@ -652,7 +652,7 @@ class BackupEncryptionTests(AppTestCase):
         self.assert_nothing_uploaded()
         calls = self.env.calls().splitlines()
         self.assertEqual([c for c in calls if c.startswith("systemctl") and " svc" in c],
-                         ["systemctl stop svc", "systemctl start svc"])  # service is back up
+                         [])                                             # the service was never touched
         for d in self.mkdtemps:
             self.assertFalse(os.path.exists(d))                          # plaintext zip removed
         self.assertIn("refusing to upload", slurp(self.app.BACKUP_LOG))
@@ -948,7 +948,7 @@ class RestoreTests(AppTestCase):
         self.assertIn("Restore successful", out)
         self.assertEqual(slurp(os.path.join(self.db_dir, "data.db"), "rb"), b"restored")
         self.assertTrue([d for d in os.listdir(os.path.dirname(self.db_dir)) if d.startswith("svc_pre_restore_")])
-        self.assertEqual(len(modes), 1)
+        self.assertEqual({mode for _d, _prefix, mode in modes}, {0o700})      # the download folder and the staging folder
         d, prefix, mode = modes[0]
         self.assertEqual(prefix, "ats-restore-")
         self.assertEqual(mode, 0o700)

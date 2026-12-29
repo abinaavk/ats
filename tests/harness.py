@@ -135,6 +135,8 @@ elif cmd == "lsf":
     for extra in os.environ.get("FAKE_RCLONE_LSF_EXTRA", "").split(","):
         if extra:
             print(extra)
+elif cmd == "listremotes":
+    print(os.environ.get("FAKE_RCLONE_REMOTES", "gdrive:"))
 elif cmd == "size":
     print('{"count": 1, "bytes": 1024}')
 sys.exit(0)
