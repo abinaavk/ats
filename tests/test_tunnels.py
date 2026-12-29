@@ -390,6 +390,19 @@ exit 0
         self.api('tunnels.adopt', {'config': str(Path(self.env.root) / 'nothing.yml'), 'service': 'cloudflared'}, ok=False)
 
     # ── interactive first run ───────────────────────────────────────────────
+    def test_the_command_line_offers_to_install_cloudflared_and_asks_for_a_missing_account_id(self):
+        import ats_manage_runtime
+        import ats_tunnels
+        installed = []
+        with mock.patch.object(ats_tunnels, 'cloudflared_binary', lambda: '/x' if installed else None), \
+                mock.patch.object(ats_manage_runtime, 'install_dependency', lambda a, args: installed.append(args['name'])):
+            self.assertFalse(ats_tunnels.ensure_cloudflared(self.a, lambda q: 'n', lambda *a: None))
+            self.assertTrue(ats_tunnels.ensure_cloudflared(self.a, lambda q: '', lambda *a: None))
+        self.assertEqual(installed, ['cloudflared'])
+        self.cf.allow_accounts, self.cf.zone_account = False, {}
+        with mock.patch('getpass.getpass', lambda q: TOKEN), mock.patch.object(ats_dns, 'API', self.cf.url):
+            self.assertEqual(ats_tunnels.ask_token(lambda q: ACCOUNT, lambda *a: None), (TOKEN, [{'id': ACCOUNT, 'name': ''}]))
+
     def test_the_interactive_first_run_asks_once_when_there_is_no_tunnel(self):
         import ats_tunnels
         said = []

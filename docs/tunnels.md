@@ -28,7 +28,8 @@ Create a custom token at https://dash.cloudflare.com/profile/api-tokens with:
 | Zone → DNS → Edit | create and remove the service's DNS record |
 
 Add one account per token (Tunnels → Add account). If a token can see several accounts, you choose one. The same account added
-again replaces its token. Tokens are kept in ATS's root-only `config.yml` (mode 0600), never returned by any operation, logged or
+again replaces its token. If a token shows no account at all (it may not list accounts and has no domain), give the account ID too:
+the 32 characters after `dash.cloudflare.com/` in your browser. Tokens are kept in ATS's root-only `config.yml` (mode 0600), never returned by any operation, logged or
 put on a command line; only their last four characters are shown.
 
 A tunnel's DNS records are made with its own account's token, in that account's zones, because Cloudflare only routes a tunnel
@@ -44,7 +45,8 @@ A locally managed tunnel, created through the API with a fresh 32-byte secret (n
 - `/etc/systemd/system/cloudflared-ats-<first 8 of the id>.service`: `cloudflared --no-autoupdate --config … tunnel run`,
   `Restart=always`, enabled at boot
 
-`cloudflared` must be installed (from https://pkg.cloudflare.com). If any step fails, everything made so far is removed again,
+`cloudflared` must be installed: the Monitor's Tunnels page and the command line offer to do it (from Cloudflare's signed package
+repository, https://pkg.cloudflare.com). The unit reports success only once the tunnel is connected to Cloudflare. If any step fails, everything made so far is removed again,
 including the tunnel in Cloudflare.
 
 ## Operations
@@ -66,6 +68,9 @@ including the tunnel in Cloudflare.
 Moving a service to another tunnel adds its route to the new tunnel, points its DNS record there (only a record that pointed at
 one of this server's own tunnels is changed), then removes the old route. The app is not restarted. If any step fails, both
 configs and the record are put back.
+
+When ATS cannot change the DNS record (the domain is in another Cloudflare account, or no token is stored), the old tunnel keeps the
+route, so the site stays up; the answer's `warnings` say where to point the record. Both tunnels follow a later port change.
 
 Deleting a tunnel ATS created stops it, removes its unit, config and credentials and the DNS records that point at it, and deletes
 it in Cloudflare. Deleting one ATS did not create only removes it from the list.

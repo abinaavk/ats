@@ -522,8 +522,8 @@ def create(a, args):
     name = _name(args.get('name'))
     binary = cloudflared_binary()
     if not binary:
-        raise TunnelError('cloudflared is not installed on this server. Install it from Cloudflare\'s package repository '
-                          '(https://pkg.cloudflare.com), then try again.', 'unsupported')
+        raise TunnelError('cloudflared is not installed on this server. Install it first (Monitor: Tunnels > Install cloudflared, or from '
+                          'https://pkg.cloudflare.com), then try again.', 'unsupported')
     cfg = a._ats_load_config_file()
     listed_accounts, listed = materialized(a, cfg)
     if any(t['name'].lower() == name.lower() for t in listed):
@@ -795,6 +795,32 @@ def run(a, op, args):
 
 
 # ── first run (interactive ATS) ───────────────────────────────────────────
+def ensure_cloudflared(a, ask, say):
+    """Before creating a tunnel on the command line: offer to install cloudflared when it is missing. True when it is there."""
+    if cloudflared_binary():
+        return True
+    say('  cloudflared, the program that runs a tunnel, is not installed on this server.')
+    if (ask("  Install it now from Cloudflare's package repository? [Y/n]: ").strip().lower() or 'y') not in ('y', 'yes'):
+        return False
+    import ats_manage_runtime
+    ats_manage_runtime.install_dependency(a, {'name': 'cloudflared'})
+    return bool(cloudflared_binary())
+
+
+def ask_token(ask, say):
+    """(token, accounts it can manage). A token that does not show its account needs the account ID typed as well."""
+    import getpass
+    say('  Create a token at https://dash.cloudflare.com/profile/api-tokens with ' + TUNNEL_NEED + '.')
+    token = getpass.getpass('  Cloudflare API token (hidden): ').strip()
+    try:
+        return token, check_token(token)[1]
+    except TunnelError as error:
+        if error.code != 'denied':
+            raise
+        say('  The token does not show which account it belongs to.')
+        return token, check_token(token, ask('  Cloudflare account ID (32 characters, in your dashboard\'s address): ').strip().lower())[1]
+
+
 def first_run_prompt(a, ask=input, say=print):
     """Ask once, on an interactive start, when this server has no tunnel: create one now, use one that is already here, or later."""
     cfg = a._ats_load_config_file()
@@ -811,10 +837,9 @@ def first_run_prompt(a, ask=input, say=print):
         return None
     try:
         if choice == '1':
-            say('  Create a token at https://dash.cloudflare.com/profile/api-tokens with ' + TUNNEL_NEED + '.')
-            import getpass
-            token = getpass.getpass('  Cloudflare API token (hidden): ').strip()
-            found = check_token(token)[1]
+            if not ensure_cloudflared(a, ask, say):
+                raise TunnelError('cloudflared is not installed')
+            token, found = ask_token(ask, say)
             account_id = found[0]['id']
             if len(found) > 1:
                 for i, x in enumerate(found, 1):
@@ -839,8 +864,6 @@ def first_run_prompt(a, ask=input, say=print):
 
 def menu(a, ask=input, say=print):
     """Option T of the interactive ATS: the same operations as the Monitor's Tunnels page."""
-    import getpass
-
     def pick(items, what, show):
         if not items:
             say('  No %s yet.' % what)
@@ -868,19 +891,17 @@ def menu(a, ask=input, say=print):
             if choice in ('0', ''):
                 return
             if choice == '1':
-                say('  Create a token at https://dash.cloudflare.com/profile/api-tokens with ' + TUNNEL_NEED + '.')
-                token = getpass.getpass('  Cloudflare API token (hidden): ').strip()
-                found = check_token(token)[1]
-                chosen = found[0] if len(found) == 1 else pick(found, 'account', lambda x: x['name'])
+                token, found = ask_token(ask, say)
+                chosen = found[0] if len(found) == 1 else pick(found, 'account', lambda x: x['name'] or x['id'])
                 if chosen:
-                    label = ask('  Label [%s]: ' % chosen['name']).strip() or chosen['name']
+                    label = ask('  Label [%s]: ' % (chosen['name'] or 'Cloudflare account')).strip() or chosen['name'] or 'Cloudflare account'
                     added = run(a, 'cloudflare.accounts.add', {'token': token, 'account_id': chosen['id'], 'label': label})
                     say('  Added %s.' % added['label'])
                     for warning in added.get('warnings', []):
                         say('  Note: ' + warning)
             elif choice == '2':
                 account = pick(data['accounts'], 'account', lambda x: x['label'])
-                if account:
+                if account and ensure_cloudflared(a, ask, say):
                     name = ask('  Tunnel name: ').strip()
                     default = ask('  Make it the default for new services? (y/N): ').strip().lower() == 'y'
                     made = run(a, 'tunnels.create', {'name': name, 'account': account['id'], 'default': default})
