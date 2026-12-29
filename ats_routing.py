@@ -204,6 +204,7 @@ async def follow_remote_job(server, job_id, call=None, sleep=None, clock=time.mo
     return 'dispatched', 'Forwarded to ' + server['name'] + '; still running after 45 minutes (check its webhook history)'
 
 
+_TASKS = set()
 RETRY_LIMIT = 3600                   # how long a push waits for a busy service or a server that cannot be reached
 BUSY_INTERVAL, OFFLINE_INTERVAL = 10, 30
 OFFLINE = {'unavailable', 'refused', 'dns', 'network', 'timeout'}        # the destination runs a delivery once, however often it arrives
@@ -313,6 +314,8 @@ async def recover(a):
                            (json.dumps({'error': 'could not be recovered after a restart: ' + type(exc).__name__}), nonce))
 
     tasks = getattr(a, '_WEBHOOK_TASKS', None)
+    if tasks is None:
+        tasks = _TASKS                              # asyncio itself keeps only a weak reference to a running task
     for row in rows:
         try:
             data = json.loads(row['result'])
@@ -325,6 +328,5 @@ async def recover(a):
                            (json.dumps({'error': 'could not be recovered after a restart: ' + type(exc).__name__}), row['nonce']))
             continue
         task = asyncio.create_task(one(row['nonce']))
-        if tasks is not None:
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
