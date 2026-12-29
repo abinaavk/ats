@@ -56,6 +56,13 @@ A server can join a Monitor with a one-time code and reach it by an outbound HTT
 of its own: `server join --monitor URL --code CODE`. The old primary Local becomes a normal server with
 `server convert-to-global`. See [docs/global-only.md](docs/global-only.md).
 
+## Cloudflare tunnels
+
+A server can run any number of Cloudflare tunnels, from different Cloudflare accounts, and each service picks the one it is served by.
+On first run ATS offers to create a tunnel with a Cloudflare API token, or to use one already on the server; option **T** and the
+Monitor's Tunnels tab create, rename, start, stop, restart and delete them. An existing tunnel keeps working as the `default` one.
+See [docs/tunnels.md](docs/tunnels.md).
+
 ## AI access
 
 AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).

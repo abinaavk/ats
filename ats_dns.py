@@ -46,9 +46,13 @@ def _scrub(text, token):
 
 
 class Client:
-    def __init__(self, token, config_path):
+    NEED = 'Zone > Zone > Read and Zone > DNS > Edit for the domain\'s zone'
+
+    def __init__(self, token, config_path, need=None, zone_filter=None):
         self.token = token
         self.config_path = config_path
+        self.need = need or self.NEED
+        self.zone_filter = zone_filter          # a Cloudflare account ID: only that account's zones (a tunnel serves only its own account's zones)
         self._zones = None
 
     # ── HTTP ────────────────────────────────────────────────────────────────
@@ -82,7 +86,7 @@ class Client:
         detail = _scrub('; '.join(messages)[:240], self.token)
         if status in (401, 403):
             raise DnsError('Cloudflare rejected the API token' + (': ' + detail if detail else '') +
-                           '. It needs Zone > Zone > Read and Zone > DNS > Edit for the domain\'s zone.')
+                           '. It needs ' + self.need + '.')
         if status == 429:
             raise DnsError('Cloudflare is rate limiting this token; try again in a minute')
         raise DnsError('Cloudflare returned an error (HTTP %d)%s' % (status, ': ' + detail if detail else ''))
@@ -104,7 +108,10 @@ class Client:
         if self._zones is None:
             found, page = [], 1
             while page <= 20:
-                result = self.call('GET', '/zones', {'per_page': 50, 'page': page})
+                params = {'per_page': 50, 'page': page}
+                if self.zone_filter:
+                    params['account.id'] = self.zone_filter
+                result = self.call('GET', '/zones', params)
                 found += [{'id': z['id'], 'name': str(z['name']).lower()} for z in result.get('result') or [] if isinstance(z, dict) and z.get('id') and z.get('name')]
                 if page >= int((result.get('result_info') or {}).get('total_pages') or 1):
                     break
@@ -136,13 +143,22 @@ class Client:
         return record.get('type') in ('A', 'AAAA', 'CNAME') and not Client._ours(record, target)
 
     # ── operations ──────────────────────────────────────────────────────────
-    def ensure(self, domain):
-        """Make `domain` resolve to the tunnel. Returns 'created', 'fixed', 'exists' or 'unmanaged'; raises DnsError on a conflict."""
+    def ensure(self, domain, replace=()):
+        """Make `domain` resolve to the tunnel. Returns 'created', 'fixed', 'moved', 'exists' or 'unmanaged'; raises DnsError on a conflict.
+        `replace` holds other tunnel targets of this same ATS server: a CNAME to one of them is repointed (a service moving
+        between this server's tunnels), never any other record."""
         zone = self.zone_for(domain)
         if zone is None:
             return 'unmanaged'
         target = self.target()
         existing = self.records(zone, domain)
+        replace = {str(t).lower().rstrip('.') for t in replace or ()} - {target}
+        movable = [r for r in existing if r.get('type') == 'CNAME' and str(r.get('content', '')).lower().rstrip('.') in replace]
+        if movable and not any(self._ours(r, target) for r in existing):
+            others = [r for r in existing if self._blocking(r, target) and r not in movable]
+            if not others:
+                self.call('PATCH', '/zones/%s/dns_records/%s' % (zone['id'], movable[0]['id']), body={'content': target, 'proxied': True, 'comment': MARKER})
+                return 'moved'
         for record in existing:
             if self._blocking(record, target):
                 raise DnsError('%s already has a %s record pointing at %s. ATS will not overwrite it; remove or change that record in Cloudflare first.'
@@ -201,12 +217,15 @@ class Client:
             return 'error', str(error)
 
 
-def client(config, tunnel_config_path):
-    """A Client when a token is stored, else None (the feature is off)."""
-    token = (config or {}).get('cloudflare_api_token')
+def client(config, tunnel_config_path, token=None, account_id=None):
+    """A Client when a token is stored, else None (the feature is off). `token` is the tunnel's own Cloudflare account token,
+    when the tunnel belongs to an account added in Tunnels; otherwise the DNS token from Settings > Cloudflare is used."""
+    if token is None:
+        token = (config or {}).get('cloudflare_api_token')
+        account_id = None
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         return None
-    return Client(token, tunnel_config_path)
+    return Client(token, tunnel_config_path, zone_filter=account_id)
 
 
 def validate_token(token):

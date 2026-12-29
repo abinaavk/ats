@@ -282,6 +282,8 @@ def validate(a, args, current=None):
         if clash:
             raise ValueError(f"{', '.join(clash)} is set by ATS for Node services (it is always the service's port, {s['port']}). "
                              "Remove it from the environment variables; change the port in the configuration instead.")
+    if not current or 'tunnel' in args:
+        s['tunnel'] = tunnel_choice(a, s.get('tunnel'))
     s['database_mode'] = s.get('database_mode') or 'local'
     if s['database_mode'] not in ('local', 'remote'):
         raise ValueError('database_mode must be local (files on this server, backed up) or remote (another host)')
@@ -289,6 +291,40 @@ def validate(a, args, current=None):
         raise ValueError('auto_update must be boolean')
     s['auto_update'] = bool(s.get('auto_update', True))
     return s
+
+
+def tunnel_choice(a, wanted):
+    """The registry ID of the tunnel a service should use (the default when none is asked for); None when this server has no
+    tunnel registry and no tunnel config (the deploy then fails at the route, as it always has)."""
+    import ats_tunnels
+    if wanted is not None and (not isinstance(wanted, str) or not ats_tunnels.KEY_RE.fullmatch(wanted)):
+        raise ValueError('tunnel must be the ID or name of one of this server\'s tunnels')
+    try:
+        return ats_tunnels.get(a, wanted or None)['id']
+    except ats_tunnels.TunnelError as error:
+        if wanted or error.code != 'not_configured':
+            raise ValueError(str(error)) from None
+        return None
+
+
+def cf_for(a, s):
+    """The Cloudflare manager of the tunnel that serves service `s`."""
+    import ats_tunnels
+    try:
+        return ats_tunnels.for_service(a, s)
+    except ats_tunnels.TunnelError as error:
+        raise a.ServiceOpError(str(error), error.code) from None
+
+
+def hostname_free(a, s, cf, port=None):
+    """Refuse a hostname this tunnel or another tunnel on this server already routes elsewhere."""
+    import ats_tunnels
+    try:
+        if hasattr(cf, 'ensure_hostname_free'):
+            cf.ensure_hostname_free(s['domain'], port) if port is not None else cf.ensure_hostname_free(s['domain'])
+        ats_tunnels.ensure_hostname_free(a, s['domain'], (cf.tunnel or {}).get('id') if getattr(cf, 'tunnel', None) else s.get('tunnel'))
+    except ValueError as exc:
+        raise a.ServiceOpError(str(exc), 'conflict') from None
 
 
 def deploy(a, args):
@@ -303,11 +339,8 @@ def deploy(a, args):
                 a.ensure_unit_name_free(name)
             except ValueError as exc:
                 raise a.ServiceOpError(str(exc), 'conflict') from None
-        if hasattr(a.cloudflare, 'ensure_hostname_free'):
-            try:
-                a.cloudflare.ensure_hostname_free(s['domain'])
-            except ValueError as exc:
-                raise a.ServiceOpError(str(exc), 'conflict') from None
+        cf = cf_for(a, s)
+        hostname_free(a, s, cf)
         directory, database = paths(a, s)
         log_path = os.path.join(getattr(a, 'LOGROTATE_DIR', '/etc/logrotate.d'), 'ats-' + name)
         locations = [directory, database, a._unit_path(name), log_path]
@@ -337,7 +370,12 @@ def deploy(a, args):
             step(a, 'unit', lambda: atomic(a._unit_path(name), unit(a, s), 0o644))
             logrotate(a, s)
             a.run_root(['systemctl', 'daemon-reload'])
-            step(a, 'cloudflare', lambda: a.cloudflare.add_route(s['domain'], s['port']))
+            def route():
+                outcome = cf.add_route(s['domain'], s['port'])
+                if outcome == 'unmanaged' and getattr(cf, 'tunnel', None) and cf.tunnel.get('account'):
+                    log(a, f"No DNS record was made for {s['domain']}: its domain is not in this tunnel's Cloudflare account. "
+                           "Add the DNS record yourself, or use a tunnel from the account that holds the domain.", 'warn')
+            step(a, 'cloudflare', route)
             route_created = True
             def start():
                 a.run_root(['systemctl', 'enable', name])
@@ -348,12 +386,12 @@ def deploy(a, args):
                     raise a.ServiceOpError('Service failed health checks')
             step(a, 'health', health)
             secret = a.generate_webhook_secret()
-            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode']))
+            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel')))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
-            return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'webhook': {'url': a.webhook_url(name), 'secret': secret},
+            return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'tunnel': s.get('tunnel'), 'webhook': {'url': a.webhook_url(name), 'secret': secret},
                     'database': {'mode': s['database_mode'], 'path': database if s['database_mode'] == 'local' else None}}
         except Exception as error:
             # The rollback below deletes the service folder and with it the app's own logs, which hold the real reason
@@ -366,7 +404,7 @@ def deploy(a, args):
                 try: a.run_root(command)
                 except Exception: pass
             if route_created:
-                try: a.cloudflare.remove_route(s['domain'])
+                try: cf.remove_route(s['domain'])
                 except Exception: pass
             for path in locations:
                 if os.path.isdir(path) and not os.path.islink(path): shutil.rmtree(path)
@@ -650,17 +688,32 @@ def configure(a, args):
     with global_lock(a), a.service_lock(name):
         old = row(a, name)
         if 'runtime' in args: raise a.ServiceOpError('Runtime cannot be changed in place', 'unsupported')
-        allowed = {'name','domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','env','auto_update'}
+        allowed = {'name','domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','env','auto_update','tunnel'}
         if set(args)-allowed: raise ValueError('Unknown configuration field')
         new = validate(a, args, old)
         directory, _ = paths(a, new)
         files = [a._unit_path(name), os.path.join(directory,'.ats.env'), os.path.join(directory,'.ats.docker.env')]
         snapshots = {p: open(p,'rb').read() if os.path.isfile(p) else None for p in files}
-        with open(a.CLOUDFLARE_CONFIG,'rb') as stream: routes = stream.read()
-        if new['domain'] != old['domain'] and hasattr(a.cloudflare, 'ensure_hostname_free'):
-            a.cloudflare.ensure_hostname_free(new['domain'])     # never repoint another app's hostname
+        old_cf = cf_for(a, old)
+        if not new.get('tunnel'): new['tunnel'] = old.get('tunnel')
+        new_cf = cf_for(a, new)
+        moving = os.path.realpath(new_cf.config_path) != os.path.realpath(old_cf.config_path)
+        saved_routes = {}
+        for cf in (old_cf, new_cf):
+            with open(cf.config_path,'rb') as stream: saved_routes[cf.config_path] = (cf, stream.read())
+        if moving:
+            try:
+                if hasattr(new_cf, 'ensure_hostname_free'): new_cf.ensure_hostname_free(new['domain'], new['port'])
+                import ats_tunnels
+                for t, target in ats_tunnels.routed_by(a, new['domain']):
+                    if t['config'] not in (old_cf.config_path, new_cf.config_path):
+                        raise ValueError(f"{new['domain']} is already routed by the tunnel {t['name']} on this server (to {target or 'an unnamed service'}).")
+            except ValueError as exc:
+                raise a.ServiceOpError(str(exc), 'conflict') from None
+        elif new['domain'] != old['domain']:
+            hostname_free(a, new, new_cf)                          # never repoint another app's hostname
         restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env'))
-        columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update')
+        columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update','tunnel')
         try:
             with open(a._unit_path(name)) as stream:
                 before_unit = stream.read()
@@ -682,7 +735,7 @@ def configure(a, args):
         # Restarting the service this very process runs in would end it before the change is saved (and could not be checked):
         # save everything first and let systemd restart it afterwards.
         deferred = restart and active and inside_unit(name)
-        created_dns = False
+        created_dns = moved_dns = False
         try:
             if new['repo_url'] != old['repo_url']: user(a,['git','remote','set-url','origin',new['repo_url']],directory)
             if 'env' in args: write_env(a, new, args['env'])
@@ -690,19 +743,31 @@ def configure(a, args):
                 if before_unit is not None:
                     backup_unit(a, name, before_unit)
                 atomic(a._unit_path(name), wanted_unit, 0o644)
-            if new['domain'] != old['domain']: a.cloudflare.remove_route(old['domain'], dns=False)      # old DNS record stays until success
-            if new['domain'] != old['domain'] or new['port'] != old['port']:
-                created_dns = a.cloudflare.add_route(new['domain'],new['port'], dns=new['domain'] != old['domain']) == 'created'    # a port change never depends on DNS
+            if moving:
+                # Into the new tunnel first (its DNS record is repointed there), then out of the old one.
+                outcome = new_cf.add_route(new['domain'], new['port'], dns=True, move=True)
+                created_dns, moved_dns = outcome == 'created', outcome == 'moved'
+                if outcome == 'unmanaged' and getattr(new_cf, 'tunnel', None) and new_cf.tunnel.get('account'):
+                    log(a, f"The DNS record for {new['domain']} was not moved: its domain is not in the new tunnel's Cloudflare account. "
+                           "Point it at the new tunnel yourself.", 'warn')
+                old_cf.remove_route(old['domain'], dns=False)
+            else:
+                if new['domain'] != old['domain']: old_cf.remove_route(old['domain'], dns=False)      # old DNS record stays until success
+                if new['domain'] != old['domain'] or new['port'] != old['port']:
+                    created_dns = new_cf.add_route(new['domain'],new['port'], dns=new['domain'] != old['domain']) == 'created'    # a port change never depends on DNS
             a.run_root(['systemctl','daemon-reload'])
             if restart and active and not deferred: a._systemctl_and_verify('restart',name)
             sql(a, 'UPDATE services SET '+','.join(k+'=?' for k in columns)+',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(new[k] for k in columns)+(name,))
             a.audit_log('CONFIG_UPDATE', name, {'fields': sorted(set(args)-{'name'})})
             if new['domain'] != old['domain']:
-                warning = a.cloudflare.remove_dns(old['domain'])        # the rename worked: the old name's record is now dead weight
+                warning = old_cf.remove_dns(old['domain'])        # the rename worked: the old name's record is now dead weight
                 if warning: getattr(a, 'api_log', lambda *x: None)(warning, 'warning')
         except Exception:
             if created_dns:
-                a.cloudflare.remove_dns(new['domain'])                  # undo the record this change created
+                new_cf.remove_dns(new['domain'])                  # undo the record this change created
+            if moved_dns:
+                try: old_cf.ensure_dns(old['domain'], move=True)  # point the record back at the old tunnel
+                except Exception: pass
             if new['repo_url'] != old['repo_url']:
                 try: user(a,['git','remote','set-url','origin',old['repo_url']],directory)
                 except Exception: pass
@@ -712,9 +777,11 @@ def configure(a, args):
                 else:
                     atomic(path, data.decode(), 0o644 if path.endswith('.service') else 0o600)
                     if not path.endswith('.service'): shutil.chown(path,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
-            atomic(a.CLOUDFLARE_CONFIG, routes.decode())
+            for path, (cf, data) in saved_routes.items():
+                atomic(path, data.decode())
             try:
-                a.restart_cloudflared_resilient()
+                for cf, _ in {id(v[0]): v for v in saved_routes.values()}.values():
+                    cf.restart() if hasattr(cf, 'restart') else a.restart_cloudflared_resilient()
                 a.run_root(['systemctl','daemon-reload'])
                 if active: a._systemctl_and_verify('restart',name)
             except Exception: pass
@@ -770,21 +837,45 @@ def dns_ops(a, op, args):
         return {'configured': True, 'zones': sorted(z['name'] for z in zones)[:50], 'edit_checked': False}
 
 
+def tunnel_arg(a, args):
+    """(manager, services served by it) for the tunnel an operation names in `tunnel` (the default tunnel without one)."""
+    import ats_tunnels
+    ident = args.get('tunnel')
+    if ident is not None and (not isinstance(ident, str) or not ats_tunnels.KEY_RE.fullmatch(ident)):
+        raise ValueError('tunnel must be the ID or name of one of this server\'s tunnels')
+    try:
+        cf = ats_tunnels.manager(a, ident) if ident or ats_tunnels.tunnels(a) else a.cloudflare
+    except ats_tunnels.TunnelError as error:
+        raise a.ServiceOpError(str(error), error.code) from None
+    services = [dict(s) for s in a.db.query('SELECT * FROM services', fetch_all=True)]
+    if getattr(cf, 'tunnel', None):
+        default = ats_tunnels.default_id(a)
+        services = [s for s in services if (s.get('tunnel') or default) == cf.tunnel['id']]
+    return cf, services
+
+
+def _unit_of(a, cf):
+    return getattr(cf, 'service_name', None) or a.CLOUDFLARED_SERVICE
+
+
 def cloudflare(a, op, args):
     with global_lock(a):
-        with open(a.CLOUDFLARE_CONFIG) as stream: config = a.yaml.safe_load(stream)
+        cf, services = tunnel_arg(a, args)
+        with open(cf.config_path) as stream: config = a.yaml.safe_load(stream)
         if not isinstance(config, dict) or not isinstance(config.get('ingress'), list): raise ValueError('Invalid Cloudflare ingress config')
-        services = [dict(s) for s in a.db.query('SELECT * FROM services',fetch_all=True)]
         owners = {s['domain']:s for s in services}
         routes = []
         for entry in config['ingress']:
             owner = owners.get(entry.get('hostname'))
             routes.append(dict(entry, owner=owner['name'] if owner else None, ok=bool(owner and entry.get('service') in (f'http://localhost:{owner["port"]}',f'http://127.0.0.1:{owner["port"]}'))))
         if op == 'cloudflare.status':
-            return {'service':a.CLOUDFLARED_SERVICE,'active':a.check_systemd_active(a.CLOUDFLARED_SERVICE),'config_path':a.CLOUDFLARE_CONFIG,'routes':routes,'missing':[s['name'] for s in services if not any(r.get('hostname')==s['domain'] for r in routes)],'orphans':[],'dns':{'configured':a.cloudflare.dns_client() is not None}}
+            t = getattr(cf, 'tunnel', None) or {}
+            return {'service':_unit_of(a, cf),'active':a.check_systemd_active(_unit_of(a, cf)),'config_path':cf.config_path,'routes':routes,'missing':[s['name'] for s in services if not any(r.get('hostname')==s['domain'] for r in routes)],'orphans':[],'dns':{'configured':cf.dns_client() is not None},
+                    'tunnel':{'id':t.get('id'),'name':t.get('name')} if t else None}
         if op == 'cloudflare.restart':
-            a.restart_cloudflared_resilient(); a.audit_log('CLOUDFLARE_RESTART','SYSTEM')
-            return {'active':a.check_systemd_active(a.CLOUDFLARED_SERVICE)}
+            cf.restart() if hasattr(cf, 'restart') else a.restart_cloudflared_resilient()
+            a.audit_log('CLOUDFLARE_RESTART','SYSTEM',{'tunnel':(getattr(cf, 'tunnel', None) or {}).get('id')})
+            return {'active':a.check_systemd_active(_unit_of(a, cf))}
         if args.get('remove_orphans'):
             # Unowned routes cannot be distinguished from unrelated applications.
             raise a.ServiceOpError('Unowned routes need manual review; automatic removal is unavailable','unsupported')
@@ -792,14 +883,14 @@ def cloudflare(a, op, args):
         for s in services:
             found = next((r for r in routes if r.get('hostname')==s['domain']),None)
             if not found or not found['ok']:
-                a.cloudflare.add_route(s['domain'],s['port'],dns=False)
+                cf.add_route(s['domain'],s['port'],dns=False)
                 (fixed if found else added).append(s['domain'])
         dns = None
-        if a.cloudflare.dns_client() is not None:
+        if cf.dns_client() is not None:
             dns = {'created': [], 'fixed': [], 'problems': []}
             for s in services:      # one bad record must not stop the others
                 try:
-                    outcome = a.cloudflare.ensure_dns(s['domain'])
+                    outcome = cf.ensure_dns(s['domain'])
                     if outcome in ('created','fixed'): dns[outcome].append(s['domain'])
                 except Exception as exc:
                     dns['problems'].append({'domain': s['domain'], 'error': str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__})
@@ -868,7 +959,7 @@ def delete(a, args):
 
         def route():
             try:
-                dns_warning = a.cloudflare.remove_route(s['domain'])
+                dns_warning = cf_for(a, s).remove_route(s['domain'])
                 if dns_warning: warn(dns_warning)
             except Exception as exc:
                 warn(f"The Cloudflare route for {s['domain']} was not removed ({str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__}). "
@@ -979,9 +1070,10 @@ def cloudflare_file(a, op, args):
     kept as a timestamped backup, the write is atomic and keeps owner and mode, and if cloudflared will not
     start with the new file the previous one is put back.
     """
-    path = os.path.realpath(a.CLOUDFLARE_CONFIG)
     warnings = []
     with global_lock(a):
+        cf, services = tunnel_arg(a, args)
+        path = os.path.realpath(cf.config_path)
         try:
             with open(path, 'rb') as stream: raw = stream.read(CF_MAX + 1)
         except FileNotFoundError:
@@ -990,13 +1082,12 @@ def cloudflare_file(a, op, args):
             raise a.ServiceOpError(f'Cannot read {path}: {exc.strerror}')
         if raw is not None and len(raw) > CF_MAX: raise ValueError('The Cloudflare config is larger than 512 KiB')
         digest = hashlib.sha256(raw or b'').hexdigest()
-        services = [dict(x) for x in a.db.query('SELECT * FROM services', fetch_all=True)]
         if op == 'cloudflare.config.get':
-            return {'path': a.CLOUDFLARE_CONFIG, 'exists': raw is not None, 'content': (raw or b'').decode('utf-8', 'replace'),
-                    'sha256': digest, 'service': a.CLOUDFLARED_SERVICE, 'active': a.check_systemd_active(a.CLOUDFLARED_SERVICE),
-                    'validator': bool(shutil.which('cloudflared'))}
+            return {'path': cf.config_path, 'exists': raw is not None, 'content': (raw or b'').decode('utf-8', 'replace'),
+                    'sha256': digest, 'service': _unit_of(a, cf), 'active': a.check_systemd_active(_unit_of(a, cf)),
+                    'validator': bool(shutil.which('cloudflared')), 'tunnel': (getattr(cf, 'tunnel', None) or {}).get('id')}
         if op == 'cloudflare.config.backups':
-            return {'path': a.CLOUDFLARE_CONFIG, 'backups': cloudflare_backups(path, a.yaml)}
+            return {'path': cf.config_path, 'backups': cloudflare_backups(path, a.yaml)}
         content, base, restart = args.get('content'), args.get('base_sha256'), args.get('restart', True)
         restored = None
         if op == 'cloudflare.config.restore':
@@ -1086,13 +1177,14 @@ def cloudflare_file(a, op, args):
         restarted = False
         if restart:
             def bring_up():
+                restart_tunnel = cf.restart if hasattr(cf, 'restart') else a.restart_cloudflared_resilient
                 try:
-                    a.restart_cloudflared_resilient()
+                    restart_tunnel()
                 except Exception as exc:
                     try:
                         if raw is None: os.unlink(path)
                         else: replace(raw)
-                        a.restart_cloudflared_resilient(max_attempts=1, poll_timeout=15)
+                        restart_tunnel(max_attempts=1, poll_timeout=15)
                     except Exception:
                         pass
                     first = (str(exc).splitlines() or [type(exc).__name__])[0][:200]
@@ -1213,6 +1305,8 @@ def install_dependency(a, args):
 
 
 def run(a, op, args):
+    import ats_tunnels
+    if op in ats_tunnels.OPS: return ats_tunnels.run(a, op, args)
     if op in DNS_OPS: return dns_ops(a, op, args)
     if op not in {'cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore','system.install','cloudflare.status','cloudflare.sync','cloudflare.restart','services.deploy','services.delete','services.config.set','services.resources','services.action','webhook.test','webhook.deliver','services.redeploy'}:
         raise a.ServiceOpError('Unsupported operation','unsupported')
