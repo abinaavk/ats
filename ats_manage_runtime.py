@@ -80,7 +80,7 @@ def unit(a, s, own_config=True):
     logs = os.path.join(directory, 'logs')
     cfg = a.ServiceConfig(name=s['name'], port=s['port'], domain=s['domain'], storage_path=s['storage_path'],
                           repo_url=s['repo_url'], workers=s['workers'], max_memory_mb=s['max_memory_mb'],
-                          cpu_quota=s['cpu_quota'], runtime=s['runtime'])
+                          cpu_quota=s['cpu_quota'], runtime=s['runtime'], entrypoint=s.get('entrypoint') or 'app:app')
     if s['runtime'] != 'docker':
         content = a.generate_systemd_service(cfg, directory, logs, database, own_config=own_config)
         return content.replace('# Environment\n', f'# Environment\nEnvironmentFile=-{directory}/.ats.env\n')
@@ -272,6 +272,13 @@ def validate(a, args, current=None):
     if not current:
         s['storage_path'] = a.validate_storage(s.get('storage_root') or settings['storage_root'])
     safe_path(s['storage_path'])
+    if s.get('entrypoint'):
+        if s['runtime'] != 'python':
+            raise ValueError('An app entry point only applies to Python services')
+        s['entrypoint'] = a.validate_entrypoint(s['entrypoint'])
+        if s['entrypoint'] == 'app:app': s['entrypoint'] = None        # the default
+    else:
+        s['entrypoint'] = None
     if 'env' in s:
         environment(s['env'])
         # Variables from the service's environment file override the unit's own Environment= lines in systemd, whatever
@@ -386,8 +393,8 @@ def deploy(a, args):
                     raise a.ServiceOpError('Service failed health checks')
             step(a, 'health', health)
             secret = a.generate_webhook_secret()
-            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel')))
+            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
@@ -510,6 +517,7 @@ def _unit_edits(old, new):
         'max_memory_mb': [(r'(?m)^MemoryMax=.*$', f'MemoryMax={mem}M'), (r'(?m)^MemoryHigh=.*$', f'MemoryHigh={int(mem * 0.9)}M')],
         'cpu_quota': [(r'(?m)^CPUQuota=.*$', f'CPUQuota={cpu}%')],
         'workers': [(r'--workers \d+', f'--workers {new["workers"]}')],
+        'entrypoint': [(r'(?m)^(\s+)[A-Za-z_][\w.]*:\w+(?:\(\))?[ \t]*$', lambda m: m.group(1) + (new.get('entrypoint') or 'app:app'))],
     }
     edits['port'] = ([(r'(?m)^Environment="PORT=\d+"$', f'Environment="PORT={port}"')] if new['runtime'] == 'node'
                      else [(r'--bind 127\.0\.0\.1:\d+', f'--bind 127.0.0.1:{port}')])
@@ -766,7 +774,7 @@ def configure(a, args):
     with global_lock(a), a.service_lock(name):
         old = row(a, name)
         if 'runtime' in args: raise a.ServiceOpError('Runtime cannot be changed in place', 'unsupported')
-        allowed = {'name','domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','env','auto_update','tunnel'}
+        allowed = {'name','domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','env','auto_update','tunnel','entrypoint'}
         if set(args)-allowed: raise ValueError('Unknown configuration field')
         new = validate(a, args, old)
         directory, _ = paths(a, new)
@@ -792,15 +800,15 @@ def configure(a, args):
                 raise a.ServiceOpError(str(exc), 'conflict') from None
         elif new['domain'] != old['domain']:
             hostname_free(a, new, new_cf)                          # never repoint another app's hostname
-        restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env'))
-        columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update','tunnel')
+        restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env')) or new['entrypoint'] != (old.get('entrypoint') or None)
+        columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update','tunnel','entrypoint')
         try:
             with open(a._unit_path(name)) as stream:
                 before_unit = stream.read()
         except OSError:
             before_unit = None
         new_unit = unit(a, new)
-        changed = [k for k in sorted(set(args) - {'name'}) if args[k] != old.get(k)]
+        changed = [k for k in sorted(set(args) - {'name'}) if new.get(k) != old.get(k)]
         if before_unit is None or ats_written(a, old, before_unit):
             wanted_unit = new_unit                       # ATS's own unit (or none yet): write the current template
         else:
@@ -1316,7 +1324,54 @@ SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 INSTALLABLE = {
     'docker': {'binary': 'docker', 'apt': ['docker.io'], 'dnf': ['docker'], 'label': 'Docker'},
     'rclone': {'binary': 'rclone', 'apt': ['rclone'], 'dnf': ['rclone'], 'label': 'rclone'},
+    'git': {'binary': 'git', 'apt': ['git'], 'dnf': ['git'], 'label': 'git'},
+    'node': {'binary': 'node', 'apt': ['nodejs', 'npm'], 'dnf': ['nodejs', 'npm'], 'label': 'Node.js'},
+    'npm': {'binary': 'npm', 'apt': ['nodejs', 'npm'], 'dnf': ['nodejs', 'npm'], 'label': 'npm'},
+    # Not in the distributions: from Cloudflare's own package repository, added first (see cloudflare_repository).
+    'cloudflared': {'binary': 'cloudflared', 'apt': ['cloudflared'], 'dnf': ['cloudflared'], 'label': 'cloudflared'},
 }
+CLOUDFLARE_PACKAGES = 'https://pkg.cloudflare.com'
+APT_KEYRING, APT_SOURCE = '/usr/share/keyrings/cloudflare-main.gpg', '/etc/apt/sources.list.d/cloudflared.list'
+YUM_SOURCE = '/etc/yum.repos.d/cloudflared.repo'
+
+
+def fetch_package_file(name):
+    """A small file (the signing key, the repository definition) of Cloudflare's package repository, over verified HTTPS."""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(CLOUDFLARE_PACKAGES + '/' + name, headers={'User-Agent': 'ats'}), timeout=30) as response:
+            data = response.read(65537)
+    except (urllib.error.URLError, OSError) as error:
+        raise ValueError(f"Cloudflare's package repository could not be reached ({getattr(error, 'reason', error)})") from None
+    if not data or len(data) > 65536:
+        raise ValueError(f"Cloudflare's package repository sent an unusable {name}")
+    return data
+
+
+def cloudflare_repository(manager):
+    """Add Cloudflare's signed package repository, as its own instructions do. Returns the files written (none when present)."""
+    made = []
+
+    def put(path, data):
+        if os.path.lexists(path): return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, 'wb') as out: out.write(data)
+        os.chmod(path, 0o644)
+        made.append(path)
+    try:
+        if manager == 'apt':
+            if not os.path.lexists(APT_KEYRING): put(APT_KEYRING, fetch_package_file('cloudflare-main.gpg'))
+            put(APT_SOURCE, f'deb [signed-by={APT_KEYRING}] {CLOUDFLARE_PACKAGES}/cloudflared any main\n'.encode())
+        elif not os.path.lexists(YUM_SOURCE):
+            definition = fetch_package_file('cloudflared.repo')
+            if b'pkg.cloudflare.com' not in definition or b'[' not in definition: raise ValueError("Cloudflare's package repository sent an unusable cloudflared.repo")
+            put(YUM_SOURCE, definition)
+    except Exception:
+        for path in made: os.unlink(path)
+        raise
+    return made
 
 
 def package_manager():
@@ -1326,9 +1381,10 @@ def package_manager():
 
 
 def install_dependency(a, args):
-    """Install Docker or rclone from the distribution's own packages. Nothing is downloaded or run from the internet."""
+    """Install a tool ATS needs from the distribution's own packages; cloudflared from Cloudflare's signed package repository.
+    Only the names in INSTALLABLE, with fixed package names; no script from the internet is ever run."""
     name = args.get('name')
-    if not isinstance(name, str) or name not in INSTALLABLE: raise ValueError('Only docker and rclone can be installed from here')
+    if not isinstance(name, str) or name not in INSTALLABLE: raise ValueError('Only ' + ', '.join(sorted(INSTALLABLE)) + ' can be installed from here')
     spec = INSTALLABLE[name]
     log = getattr(a, 'api_log', lambda message, level='info': None)
     warnings = []
@@ -1374,7 +1430,14 @@ def install_dependency(a, args):
                     raise a.ServiceOpError('The package manager is busy (another update is running). Try again in a few minutes.', 'busy')
                 raise a.ServiceOpError(f'{argv[0]} failed (exit {code}): ' + ' | '.join(list(tail)[-3:]))
 
+        repository = []
+
         def prepare():
+            if name == 'cloudflared':
+                log("Adding Cloudflare's package repository (pkg.cloudflare.com)")
+                try: repository.extend(cloudflare_repository(manager))
+                except (ValueError, OSError) as error: raise a.ServiceOpError(str(error)) from None
+            if manager != 'apt': return
             # A broken third-party repository (expired key, offline mirror) makes `apt-get update` exit non-zero even though
             # the package lists we need are fine; that must not block the install, only be reported.
             try:
@@ -1383,15 +1446,18 @@ def install_dependency(a, args):
                 if getattr(error, 'code', '') == 'busy':
                     raise
                 warnings.append('The package lists could not be fully refreshed (' + str(error)[:160] + '); installing from the lists already on this server.')
-        if manager == 'apt':
-            step(a, 'prepare', prepare)
-        else:
-            step(a, 'prepare', lambda: None)
+        step(a, 'prepare', prepare)
         # Wait for another apt/dpkg run (unattended-upgrades often holds the lock for minutes) instead of failing at once,
         # and never stop to ask about a changed config file.
         install = (['apt-get', 'install', '-y', '--no-install-recommends', '-o', 'DPkg::Lock::Timeout=300',
                     '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold'] if manager == 'apt' else ['dnf', 'install', '-y'])
-        step(a, 'install', lambda: stream(install + packages, 1500))
+        try:
+            step(a, 'install', lambda: stream(install + packages, 1500))
+        except Exception:
+            for path in repository:                        # a repository that did not work must not break the server's next apt run
+                try: os.unlink(path)
+                except OSError: pass
+            raise
         if name == 'docker':
             def enable():
                 problem = tolerant(['systemctl', 'enable', '--now', 'docker'], 'Starting the Docker service', 120)
@@ -1409,8 +1475,9 @@ def install_dependency(a, args):
             return (result.stdout or result.stderr).strip().splitlines()[0][:200] if (result.stdout or result.stderr).strip() else ''
         version = step(a, 'verify', verify)
         a.audit_log('DEPENDENCY_INSTALL', 'SYSTEM', {'name': name, 'version': version})
-        next_step = ("Configure the Google Drive remote on this server with `rclone config` (name it the remote ATS expects)."
-                     if name == 'rclone' else f"Docker is running and {a.SERVICE_USER} was added to the docker group.")
+        next_step = {'rclone': "Configure the Google Drive remote on this server with `rclone config` (name it the remote ATS expects).",
+                     'docker': f"Docker is running and {a.SERVICE_USER} was added to the docker group.",
+                     'cloudflared': 'Create a tunnel for this server next.'}.get(name, f"{spec['label']} is ready to use.")
         return {'installed': True, 'name': name, 'version': version, 'next': next_step, 'warnings': warnings}
 
 

@@ -528,6 +528,7 @@ class ServiceConfig:
     max_memory_mb: int = 512
     cpu_quota: int = 50
     runtime: str = "python"   # ✅ "python" or "node"
+    entrypoint: str = "app:app"   # what gunicorn loads (Python services): module:object
 
 
     def __post_init__(self):
@@ -757,6 +758,7 @@ class DatabaseManager:
             ("webhook_secret", "TEXT"),
             ("database_mode", "TEXT DEFAULT 'local'"),   # 'local': files in database/<name>, backed up; 'remote': elsewhere
             ("tunnel", "TEXT"),                          # the tunnel (ats_tunnels.py) that serves it; NULL: the default tunnel
+            ("entrypoint", "TEXT"),                      # Python: the module:object gunicorn loads; NULL: app:app
         ):
             if col in existing_cols:
                 continue
@@ -1324,6 +1326,15 @@ def validate_workers(value) -> int:
     """Validate gunicorn worker count (1-32)."""
     return _validate_int_range(value, "Workers", *WORKERS_RANGE)
 
+def validate_entrypoint(value) -> str:
+    """Validate what gunicorn loads: module:object, for example app:app, wsgi:application or shop.main:create_app()."""
+    text = value.strip() if isinstance(value, str) else ""
+    module, colon, name = text.partition(":")
+    text = module.removeprefix("./").removesuffix(".py").replace("/", ".") + colon + name      # "shop/main.py:app" is how people think of it
+    if len(text) > 200 or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*(?:\(\))?", text, re.ASCII):
+        raise ValueError("The app entry point must look like app:app (the Python file without .py, a colon, and the app object in it)")
+    return text
+
 def validate_memory(value) -> int:
     """Validate memory limit in MB (64-65536)."""
     return _validate_int_range(value, "Max memory (MB)", *MEMORY_RANGE_MB)
@@ -1610,7 +1621,7 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
             f"    --access-logfile {log_dir}/access.log \\\n"
             f"    --error-logfile {log_dir}/error.log \\\n"
             f"    --log-level info \\\n"
-            f"    app:app"
+            f"    {config.entrypoint}"
         )
         env_block = (
             f'Environment="PATH={api_dir}/venv/bin:/usr/local/bin:/usr/bin"\n'
@@ -1629,7 +1640,7 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
             f"    --access-logfile {log_dir}/access.log \\\n"
             f"    --error-logfile {log_dir}/error.log \\\n"
             f"    --log-level info \\\n"
-            f"    app:app"
+            f"    {config.entrypoint}"
         )
         env_block = (
             f'Environment="PATH={api_dir}/venv/bin:/usr/local/bin:/usr/bin"\n'

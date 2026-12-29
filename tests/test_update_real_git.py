@@ -274,6 +274,24 @@ class RealGitUpdateTests(base.AppTestCase):
         cgroup.write_text('0::/system.slice/ats.service\n')
         self.assertFalse(ats_manage_runtime.inside_unit('svc', str(cgroup)))
 
+    def test_the_app_entry_point_can_be_chosen(self):
+        self.assertIn('\n    app:app\n', self.unit())
+        change = lambda value: self.configure(entrypoint=value)
+        change('shop.main:create_app()')
+        self.assertIn('\n    shop.main:create_app()\n', self.unit())
+        self.assertEqual(self.restarts(), 1)
+        self.assertEqual(self.app.db.query("SELECT entrypoint FROM services WHERE name='svc'", fetch_one=True)['entrypoint'], 'shop.main:create_app()')
+        with open(Path(self.systemd_dir, 'svc.service'), 'a') as unit:
+            unit.write('# mine\n')                                             # a hand-edited unit changes only its own line
+        change('wsgi:application')
+        self.assertIn('\n    wsgi:application\n', self.unit())
+        self.assertIn('# mine', self.unit())
+        change('./app.py:app')                                                  # the same as app:app, the default
+        self.assertIsNone(self.app.db.query("SELECT entrypoint FROM services WHERE name='svc'", fetch_one=True)['entrypoint'])
+        for bad in ('app', 'a b:app', 'a:b; rm -rf /', 'a:b\nExecStart=x', '-c:evil', 'a:b(1)'):
+            with self.assertRaises(ValueError):
+                change(bad)
+
     # ── redeploy: what an app keeps in its own folder ──
     def redeploy(self, healthy=True):
         import ats_manage_runtime as runtime
