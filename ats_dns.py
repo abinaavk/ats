@@ -40,6 +40,28 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
+def tunnel_uuid(config):
+    """The UUID of the tunnel a cloudflared config runs, or None. `tunnel:` may hold the tunnel's name instead; the credentials
+    file (named after the UUID, with it inside) then says which tunnel that is."""
+    if not isinstance(config, dict):
+        return None
+    value = str(config.get('tunnel') or '')
+    if UUID_RE.fullmatch(value):
+        return value.lower()
+    path = config.get('credentials-file')
+    if not value or not isinstance(path, str):
+        return None
+    try:
+        with open(path) as stream:
+            inside = str((json.load(stream) or {}).get('TunnelID') or '')
+        if UUID_RE.fullmatch(inside):
+            return inside.lower()
+    except (OSError, ValueError, AttributeError):
+        pass
+    stem = os.path.basename(path).removesuffix('.json')
+    return stem.lower() if UUID_RE.fullmatch(stem) else None
+
+
 def _scrub(text, token):
     text = str(text)
     return text.replace(token, '***') if token else text
@@ -99,10 +121,10 @@ class Client:
                 config = yaml.safe_load(stream)
         except (OSError, yaml.YAMLError):
             raise DnsError('The tunnel config could not be read, so ATS cannot tell where the DNS record should point') from None
-        tunnel = str(config.get('tunnel') or '') if isinstance(config, dict) else ''
-        if not UUID_RE.fullmatch(tunnel):
+        tunnel = tunnel_uuid(config)
+        if not tunnel:
             raise DnsError("The tunnel config has no 'tunnel: <id>' line with the tunnel's ID, so ATS cannot tell where the DNS record should point")
-        return tunnel.lower() + '.cfargotunnel.com'
+        return tunnel + '.cfargotunnel.com'
 
     def zones(self):
         if self._zones is None:

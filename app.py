@@ -1363,26 +1363,83 @@ class CloudflareManager:
     def restart(self, **kwargs):
         restart_cloudflared_resilient(service_name=self.service_name, **kwargs)
 
-    def _backup_config(self):
-        """Create backup of current configuration"""
-        if os.path.exists(self.config_path):
-            shutil.copy(self.config_path, self.backup_path)
+    @contextlib.contextmanager
+    def locked(self, wait: float = 120):
+        """One writer at a time for this tunnel's config, whichever process it is (daemon, API, command line menu). Without it two
+        changes made together would each write back the file they had read, and one route would be lost."""
+        folder = os.path.join(ATS_HOME, 'locks')
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        key = hashlib.sha256(os.path.realpath(self.config_path).encode()).hexdigest()[:16]
+        with open(os.path.join(folder, f'tunnel-{key}.lock'), 'a') as lock:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ServiceBusyError("Another change to this Cloudflare tunnel is still running") from None
+                    time.sleep(0.2)
+            yield
 
-    def _restore_config(self):
-        """Restore configuration from backup"""
-        if os.path.exists(self.backup_path):
-            shutil.copy(self.backup_path, self.config_path)
-            try:
-                # Single fast attempt only: the caller (add_route/remove_route)
-                # already exhausted its own full retry budget before reaching
-                # here, so doubling that wait would just delay surfacing the
-                # real error. This call is best-effort (failure is swallowed
-                # below) -- if cloudflared genuinely can't come up right now,
-                # it'll pick the restored config back up on its own once
-                # connectivity returns, via Restart=on-failure.
-                self.restart(max_attempts=1, poll_timeout=15)
-            except Exception:
-                pass
+    def _change(self, change: Callable):
+        """Apply change(ingress) -> bool to the config and restart the tunnel once. Call it inside locked().
+        Returns the previous file's text, or None when nothing had to change. A failure puts exactly the previous file back;
+        when nothing was written, nothing is touched or restarted."""
+        with open(self.config_path, 'r') as f:
+            previous = f.read()
+        config = yaml.safe_load(previous)
+        if not isinstance(config, dict) or not isinstance(config.get('ingress'), list):
+            raise ValueError("Invalid Cloudflare config YAML")
+        if not change(config['ingress']):
+            return None
+        shutil.copy(self.config_path, self.backup_path)
+        _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
+        try:
+            self.restart()
+        except Exception:
+            self._put_back(previous)
+            raise
+        return previous
+
+    def _put_back(self, previous: str):
+        _atomic_write_text(self.config_path, previous)
+        try:
+            # Single fast attempt only: the caller already exhausted its own full retry budget before reaching here, so doubling
+            # that wait would just delay surfacing the real error. If cloudflared genuinely can't come up right now, it'll pick
+            # the restored config back up on its own once connectivity returns, via Restart=on-failure.
+            self.restart(max_attempts=1, poll_timeout=15)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _host(rule) -> str:
+        return str(rule.get('hostname') or '').strip().lower() if isinstance(rule, dict) else ''
+
+    @classmethod
+    def _set_rule(cls, ingress: List, domain: str, port: int) -> bool:
+        """Send `domain` to a local port. True when the rules changed."""
+        domain, service = domain.strip().lower(), f'http://localhost:{port}'
+        existing = next((rule for rule in ingress if cls._host(rule) == domain), None)
+        if existing is not None:
+            if existing.get('service') == service:
+                return False
+            existing['service'] = service
+            return True
+
+        def covers(rule):
+            """cloudflared uses the first rule that matches, so the new one goes before any that would already catch this name:
+            the catch-all at the end (whatever it answers with) and wildcards."""
+            if not isinstance(rule, dict) or rule.get('path'):
+                return False
+            host = cls._host(rule)
+            return not host or host == '*' or (host.startswith('*.') and domain.endswith(host[1:]))
+        at = next((i for i, rule in enumerate(ingress) if covers(rule)), None)
+        if at is None:
+            ingress += [{'hostname': domain, 'service': service}, {'service': 'http_status:404'}]     # cloudflared needs a last rule for everything else
+        else:
+            ingress.insert(at, {'hostname': domain, 'service': service})
+        return True
 
     def route_for(self, domain: str) -> Optional[str]:
         """The service an existing tunnel rule sends `domain` to, or None when the hostname is not routed."""
@@ -1458,83 +1515,50 @@ class CloudflareManager:
     def add_route(self, domain: str, port: int, dns: bool = True, move: bool = False):
         """Add the tunnel route and, when a Cloudflare token is stored, its DNS record.
         Returns the DNS outcome ('created', ...) or None. If DNS fails the route change is rolled back and the error raised."""
-        changed = False
-        try:
-            self._backup_config()
+        with self.locked():
+            try:
+                previous = self._change(lambda ingress: self._set_rule(ingress, domain, port))
+            except Exception as e:
+                logger.error(f"Cloudflare add route failed: {e}")
+                raise
+            logger.info(f"Route {domain} already exists and is correct" if previous is None else f"Cloudflare route added: {domain} -> {port}")
+            if not dns:
+                return None
+            try:
+                return self.ensure_dns(domain, move=move)
+            except Exception as e:
+                logger.error(f"Cloudflare DNS failed for {domain}: {e}")
+                if previous is not None:
+                    self._put_back(previous)      # no half-configured service: the route goes back to how it was
+                raise
 
-            with open(self.config_path, 'r') as f:
-                config = yaml.safe_load(f)
-
-            if not config or 'ingress' not in config:
-                raise ValueError("Invalid Cloudflare config YAML")
-
-            ingress = config['ingress']
-
-            existing_route = next((r for r in ingress if r.get('hostname') == domain), None)
-            if existing_route and existing_route.get('service') == f'http://localhost:{port}':
-                logger.info(f"Route {domain} already exists and is correct")
-            else:
-                if existing_route:
-                    logger.info(f"Updating existing route {domain} to port {port}")
-                    existing_route['service'] = f'http://localhost:{port}'
-                else:
-                    new_rule = {'hostname': domain, 'service': f'http://localhost:{port}'}
-                    catch_all_idx = next((i for i, r in enumerate(ingress) if r.get('service') == 'http_status:404'), -1)
-
-                    if catch_all_idx != -1:
-                        ingress.insert(catch_all_idx, new_rule)
-                    else:
-                        ingress.append(new_rule)
-
-                _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
-
-                changed = True
-                self.restart()
-                logger.info(f"Cloudflare route added: {domain} -> {port}")
-
-        except Exception as e:
-            logger.error(f"Cloudflare add route failed: {e}")
-            self._restore_config()
-            raise
-
-        if not dns:
-            return None
-        try:
-            return self.ensure_dns(domain, move=move)
-        except Exception as e:
-            logger.error(f"Cloudflare DNS failed for {domain}: {e}")
-            if changed:
-                self._restore_config()      # no half-configured service: the route goes back to how it was
-            raise
+    def set_routes(self, wanted: Dict[str, int]) -> bool:
+        """Add or correct several routes with one restart of the tunnel (every restart drops the visitors of all its sites)."""
+        def change(ingress):
+            return any([self._set_rule(ingress, domain, port) for domain, port in wanted.items()])
+        with self.locked():
+            return self._change(change) is not None
 
     def remove_route(self, domain: str, dns: bool = True):
         """Remove the route from the tunnel and, unless dns=False, its DNS record.
         Returns a warning about the DNS record (to show the operator) or None. Pass dns=False when the same name is about to be
         added again (port change) or when the record must survive until a larger change succeeds (domain change)."""
         route_error = None
+
+        def change(ingress):
+            left = [rule for rule in ingress if self._host(rule) != domain.strip().lower()]
+            found = len(left) != len(ingress)
+            ingress[:] = left
+            return found
         try:
-            self._backup_config()
-
-            with open(self.config_path, 'r') as f:
-                config = yaml.safe_load(f)
-
-            if not config or 'ingress' not in config:
-                raise ValueError("Invalid Cloudflare config YAML")
-
-            original_count = len(config['ingress'])
-            config['ingress'] = [r for r in config['ingress'] if r.get('hostname') != domain]
-
-            if len(config['ingress']) == original_count:
-                logger.warning(f"Route {domain} not found")
-            else:
-                _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
-
-                self.restart()
+            with self.locked():
+                removed = self._change(change) is not None
+            if removed:
                 logger.info(f"Cloudflare route removed: {domain}")
-
+            else:
+                logger.warning(f"Route {domain} not found")
         except Exception as e:
             logger.error(f"Cloudflare remove route failed: {e}")
-            self._restore_config()
             route_error = e
 
         warning = self.remove_dns(domain) if dns else None
@@ -3286,6 +3310,8 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
     changed: List[str] = []
     restarted = False
     with service_lock(name):
+        import ats_manage_runtime
+        cf = ats_manage_runtime.cf_for(sys.modules[__name__], cur)      # the tunnel that serves it, not always the default one
         # ---- port migration ----
         if new_port is not None:
             log(f"Migrating {name} from {cur['port']} to {new_port}...")
@@ -3296,8 +3322,7 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
             except OSError:
                 unit_before = None
             try:
-                cloudflare.remove_route(cur['domain'], dns=False)      # the same name is added again below; its DNS record stays
-                cloudflare.add_route(cur['domain'], new_port, dns=False)     # a port change never depends on DNS
+                cf.add_route(cur['domain'], new_port, dns=False)     # repoints the route; a port change never depends on DNS
 
                 _rewrite_unit(name, lambda c: c
                               .replace(f"--bind 127.0.0.1:{cur['port']}", f"--bind 127.0.0.1:{new_port}")
@@ -3306,7 +3331,7 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
             except Exception:
                 # Undo whatever part of the migration happened: the route and the unit go back to the old port.
                 try:
-                    cloudflare.add_route(cur['domain'], cur['port'], dns=False)
+                    cf.add_route(cur['domain'], cur['port'], dns=False)
                 except Exception as route_err:
                     log(f"The route for {cur['domain']} could not be put back on port {cur['port']}: {route_err}", "error")
                 if unit_before is not None:
@@ -3332,14 +3357,16 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
         if new_domain is not None:
             log(f"Swapping domain for {name} from {cur['domain']} to {new_domain}...")
             if new_domain != cur['domain']:
-                cloudflare.ensure_hostname_free(new_domain, cur['port'])     # never repoint another app's hostname
-            cloudflare.remove_route(cur['domain'], dns=False)          # keep the old DNS record until the swap has succeeded
+                import ats_tunnels
+                cf.ensure_hostname_free(new_domain, cur['port'])           # never repoint another app's hostname, in any tunnel here
+                ats_tunnels.ensure_hostname_free(sys.modules[__name__], new_domain, (cf.tunnel or {}).get('id') or ats_tunnels.default_id(sys.modules[__name__]))
+            cf.remove_route(cur['domain'], dns=False)          # keep the old DNS record until the swap has succeeded
             try:
-                cloudflare.add_route(new_domain, cur['port'])
+                cf.add_route(new_domain, cur['port'])
             except Exception:
                 # Put the old route back: a failed swap must not leave the service with no route at all.
                 try:
-                    cloudflare.add_route(cur['domain'], cur['port'], dns=False)
+                    cf.add_route(cur['domain'], cur['port'], dns=False)
                 except Exception as restore_err:
                     log(f"The old route for {cur['domain']} could not be restored: {restore_err}", "error")
                 raise
@@ -3424,7 +3451,10 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
         staging_name = f".{name}.redeploy-{token}"
         staging = os.path.join(api_parent, staging_name)
         saved = os.path.join(api_parent, f".{name}.previous-{token}")
-        swapped = False
+        swapped = stopped = False
+        kept = []
+        was_active = check_systemd_active(name)
+        import ats_manage_runtime
         try:
             # Clone first, beside the running code: a wrong URL, a missing branch or no access changes nothing.
             log("[1/6] Cloning new repository...")
@@ -3441,6 +3471,7 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
             log("Repository cloned", "success")
 
             log("[2/6] Stopping service...")
+            stopped = True
             try:
                 _systemctl("stop", name)
                 time.sleep(1)
@@ -3473,6 +3504,8 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                 shutil.copytree(previous_logs, log_dir, dirs_exist_ok=True, symlinks=True)
             shutil.chown(log_dir, user=SERVICE_USER, group=SERVICE_GROUP)
             os.chmod(log_dir, 0o750)
+            if swapped:                             # uploads, a local database, .env: files of the app that are in no repository
+                kept = ats_manage_runtime.carry_over(sys.modules[__name__], saved, service_path, lambda message, level="info": log(message, level))
 
             # Reinstall dependencies
             if runtime == "docker":
@@ -3566,6 +3599,7 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                         _systemctl("stop", name)
                     except Exception:
                         pass
+                    ats_manage_runtime.put_back(kept)
                     if os.path.isdir(service_path) and not os.path.islink(service_path):
                         shutil.rmtree(service_path)
                     elif os.path.lexists(service_path):
@@ -3580,6 +3614,12 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                 except Exception as restore_err:
                     restored = f"; putting the previous code back failed too ({restore_err}): check {service_path}"
                     logger.error(f"[{name}] Redeploy restore failed: {restore_err}")
+            elif stopped and was_active and os.path.isdir(service_path):
+                try:
+                    _systemctl("start", name)
+                    restored = "; the service was started again"
+                except Exception as start_err:
+                    restored = f"; the service could not be started again ({start_err})"
             logger.error(f"[{name}] Redeployment failed: {e}")
             audit_log("REDEPLOY_FAILED", name, {
                 "new_repo": redact_repo_url(repo_url),
@@ -4131,23 +4171,6 @@ async def _read_webhook_request(reader) -> Tuple[str, str, Dict[str, str], bytes
     return method, target, headers, body
 
 
-async def _run_webhook_update(name: str, svc: dict, event_id: Optional[int]) -> None:
-    """Background: run the update under the per-service lock and record the outcome."""
-    loop = asyncio.get_running_loop()
-    started = time.time()
-    try:
-        res = await loop.run_in_executor(None, functools.partial(service_git_update, name, svc, _logger_log))
-        result, message = "updated", res.get("message", "")
-    except ServiceBusyError as e:
-        result, message = "busy", str(e)
-        logger.warning(f"[{name}] Webhook update skipped: {e}")
-    except Exception as e:
-        result, message = "failed", str(e)[:300]
-        logger.error(f"[{name}] Webhook update failed: {e}")
-    update_webhook_event(event_id, result, message)
-    audit_log("WEBHOOK_UPDATE", name, {"result": result})
-
-
 async def handle_webhook(reader, writer):
     """
     Handle one webhook delivery (see MANAGE_SPEC 2.6):
@@ -4210,8 +4233,21 @@ async def start_webhook_server(bind: Optional[str] = None, port: int = WEBHOOK_P
     if not node or node["role"] != "local":
         raise ValueError("Only a configured primary Local can start a webhook receiver")
     bind = bind or webhook_bind_address()
-    try:
-        server = await asyncio.start_server(handle_webhook, bind, port)
+    failures = 0
+    while True:
+        try:
+            server = await asyncio.start_server(handle_webhook, bind, port)
+        except OSError as e:
+            # Usually another process on the port (an older ATS still stopping). This used to end the whole daemon - quietly, so
+            # systemd did not start it again - and with it the backups and the monitoring.
+            failures += 1
+            if failures == 1:
+                print_status(f"Webhook listener cannot use {bind}:{port}: {e.strerror or e}. Trying again every {WEBHOOK_BIND_RETRY} seconds.", "error")
+                _webhook_alert(f"Webhooks are not received: port {port} is in use or not available ({e.strerror or e})", True)
+            logger.error(f"Webhook listener cannot use {bind}:{port} (attempt {failures}): {e}")
+            await asyncio.sleep(WEBHOOK_BIND_RETRY)
+            continue
+        _webhook_alert("", False)
         print_status(f"Webhook Listener active on {bind}:{port}", "success")
         logger.info(f"Webhook Listener active on {bind}:{port}")
         if bind not in ("127.0.0.1", "::1", "localhost"):
@@ -4219,9 +4255,18 @@ async def start_webhook_server(bind: Optional[str] = None, port: int = WEBHOOK_P
                            f"requests are still HMAC-authenticated per service")
         async with server:
             await server.serve_forever()
+
+WEBHOOK_BIND_RETRY = 15
+
+
+def _webhook_alert(message: str, active: bool) -> None:
+    try:
+        import ats_operations
+        ats_operations.init(sys.modules[__name__])
+        ats_operations.alert(sys.modules[__name__], 'host:webhook', 'SYSTEM', 'webhook', message, active)
     except Exception as e:
-        logger.error(f"Could not start webhook server: {e}")
-        print_status(f"Webhook server failed: {e}", "error")
+        logger.debug(f"Webhook alert not recorded: {e}")
+
 
 def print_webhook_setup(name: str) -> None:
     """Print what the owner must enter on GitHub for this service (URL + secret)."""
@@ -4306,7 +4351,7 @@ async def run_webhook_listener():
     print(f"\n{C_YELLOW}Listener is now running in the background.{C_RESET}")
 
     if not hasattr(run_webhook_listener, "started"):
-        asyncio.create_task(start_webhook_server())
+        _daemon_task(start_webhook_server())
         run_webhook_listener.started = True
     else:
         print_status("Listener already running.", "info")
@@ -7459,6 +7504,23 @@ async def mainmenu():
 #   ENTRY POINT
 # ==============================================================================
 
+_DAEMON_TASKS: set = set()
+
+
+def _daemon_task(coroutine):
+    """Start a background worker of the daemon. The reference keeps it alive (asyncio itself holds only a weak one), and a worker
+    that ends unexpectedly is reported in the log instead of disappearing."""
+    task = asyncio.create_task(coroutine)
+    _DAEMON_TASKS.add(task)
+
+    def ended(finished):
+        _DAEMON_TASKS.discard(finished)
+        if not finished.cancelled() and finished.exception():
+            logger.error(f"A background worker of ATS stopped ({getattr(coroutine, '__qualname__', 'worker')})", exc_info=finished.exception())
+    task.add_done_callback(ended)
+    return task
+
+
 async def run_daemon():
     """Run ATS in background mode (Scheduler + Webhook Listener)"""
     from ats_server_cli import ensure_startup_configuration
@@ -7470,15 +7532,15 @@ async def run_daemon():
     import ats_fleet
     registry = ats_cluster.Store()
     node = registry.node()
-    asyncio.create_task(ats_fleet.backup_worker(registry))      # the registry holds every key: back it up daily
+    _daemon_task(ats_fleet.backup_worker(registry))      # the registry holds every key: back it up daily
     if node and node['role'] == 'global':
         import ats_operations
         import ats_remote
-        asyncio.create_task(ats_operations.worker(sys.modules[__name__]))
-        asyncio.create_task(auto_backup_scheduler())
+        _daemon_task(ats_operations.worker(sys.modules[__name__]))
+        _daemon_task(auto_backup_scheduler())
         ats_remote.OPS_DB = DB_FILE
         import ats_ai_access
-        asyncio.create_task(ats_ai_access.serve(sys.modules[__name__], registry))   # AI sessions manage services (if allowed)
+        _daemon_task(ats_ai_access.serve(sys.modules[__name__], registry))   # AI sessions manage services (if allowed)
         import ats_agent
         agent = ats_agent.start(registry)                       # outbound connection to the Monitor this server joined
         if agent:
@@ -7492,15 +7554,15 @@ async def run_daemon():
     print(f"{C_CYAN}→ Auto-Backup Scheduler: ACTIVE{C_RESET}")
     print(f"{C_CYAN}→ Webhook Listener:     ACTIVE ({webhook_bind_address()}:{WEBHOOK_PORT}){C_RESET}")
     
-    asyncio.create_task(ats_fleet.worker(registry, DB_FILE))             # watch the Globals and alert on change
+    _daemon_task(ats_fleet.worker(registry, DB_FILE))             # watch the Globals and alert on change
     import ats_routing
     await ats_routing.recover(sys.modules[__name__])
     # Start tasks
     import ats_operations
-    asyncio.create_task(ats_operations.worker(sys.modules[__name__]))
-    asyncio.create_task(auto_backup_scheduler())
+    _daemon_task(ats_operations.worker(sys.modules[__name__]))
+    _daemon_task(auto_backup_scheduler())
     import ats_ai_access
-    asyncio.create_task(ats_ai_access.serve(sys.modules[__name__], registry))       # AI sessions manage services (if allowed)
+    _daemon_task(ats_ai_access.serve(sys.modules[__name__], registry))       # AI sessions manage services (if allowed)
     await start_webhook_server() # This runs forever
 
 async def run_backup_all():

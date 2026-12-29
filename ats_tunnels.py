@@ -89,6 +89,8 @@ def read_tunnel_id(path):
     except (OSError, yaml.YAMLError):
         return None
     value = str(config.get('tunnel') or '') if isinstance(config, dict) else ''
+    if not UUID_RE.fullmatch(value):                       # `tunnel: my-name`: its credentials file tells which one that is
+        value = ats_dns.tunnel_uuid(config) or value
     return value if KEY_RE.fullmatch(value) else None
 
 
@@ -235,6 +237,14 @@ def ensure_hostname_free(a, domain, tunnel_id, port=None):
                          "Remove it there first, or move that service to this tunnel.")
 
 
+def leftover_routes(a, s, own_config):
+    """Managers of other tunnels here that still send this service's hostname to its port: a service that changed tunnels keeps
+    its old route while the DNS record still points at the old tunnel."""
+    wanted = {'http://localhost:%s' % s['port'], 'http://127.0.0.1:%s' % s['port']}
+    return [manager(a, t['id']) for t, target in routed_by(a, s['domain'])
+            if os.path.realpath(t['config']) != os.path.realpath(own_config) and target in wanted]
+
+
 def services_on(a, ident, default):
     rows = a.db.query('SELECT name,domain,tunnel FROM services ORDER BY name', fetch_all=True) or []
     return [dict(r) for r in rows if (r['tunnel'] or default) == ident]
@@ -260,23 +270,38 @@ def _public_account(a, account, listed):
             'added_at': account.get('added_at'), 'tunnels': sum(1 for t in listed if t.get('account') == account['id'])}
 
 
-def check_token(token):
+def check_token(token, account_id=None):
     """The Cloudflare accounts a token can manage tunnels in: [{id, name}]."""
     try:
         token = ats_dns.validate_token(token)
     except ValueError as error:
         raise TunnelError(str(error)) from None
     client = _api(token)
-    found = []
-    for page in range(1, 6):
-        body = _call(client, 'GET', '/accounts', {'per_page': 50, 'page': page})
-        found += [{'id': str(x['id']), 'name': str(x.get('name') or '')[:100]} for x in body.get('result') or []
-                  if isinstance(x, dict) and ACCOUNT_RE.fullmatch(str(x.get('id', '')))]
-        if page >= int((body.get('result_info') or {}).get('total_pages') or 1):
+    found, problem = {}, None
+    # A token limited to tunnels and DNS may not be allowed to list accounts (or gets an empty list), though it works in one:
+    # the domains it can see name their account too.
+    for path, pick in (('/accounts', lambda x: x), ('/zones', lambda x: x.get('account'))):
+        try:
+            for page in range(1, 6):
+                body = client.call('GET', path, {'per_page': 50, 'page': page})
+                for item in body.get('result') or []:
+                    account = pick(item) if isinstance(item, dict) else None
+                    if isinstance(account, dict) and ACCOUNT_RE.fullmatch(str(account.get('id', ''))):
+                        found.setdefault(str(account['id']), str(account.get('name') or '')[:100])
+                if page >= int((body.get('result_info') or {}).get('total_pages') or 1):
+                    break
+        except ats_dns.DnsError as error:
+            problem = problem or error
+        if found:
             break
+    if not found and isinstance(account_id, str) and ACCOUNT_RE.fullmatch(account_id):
+        return token, [{'id': account_id, 'name': ''}]     # the caller proves it by listing that account's tunnels
+    if not found and problem:
+        raise TunnelError(str(problem), 'failed')
     if not found:
-        raise TunnelError('The token works but cannot see any Cloudflare account. Create it with ' + TUNNEL_NEED + '.', 'denied')
-    return token, found
+        raise TunnelError('The token works but does not show which Cloudflare account it belongs to. Create it with ' + TUNNEL_NEED +
+                          ', or give the account ID as well (the 32 characters after dash.cloudflare.com/ in your browser).', 'denied')
+    return token, [{'id': key, 'name': name} for key, name in found.items()]
 
 
 def _zones(client, account_id):
@@ -363,11 +388,11 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
 ExecStart={binary} --no-autoupdate --config {config} tunnel run
 Restart=always
 RestartSec=5s
-TimeoutStartSec=30s
+TimeoutStartSec=45s
 TimeoutStopSec=15s
 LimitNOFILE=65536
 
@@ -412,8 +437,8 @@ def _name(value):
 
 
 def add_account(a, args):
-    token, found = check_token(args.get('token'))
     wanted = args.get('account_id')
+    token, found = check_token(args.get('token'), wanted)
     if wanted:
         chosen = next((x for x in found if x['id'] == wanted), None)
         if chosen is None:
@@ -428,7 +453,7 @@ def add_account(a, args):
     listed_accounts, listed = materialized(a, cfg)
     existing = next((x for x in listed_accounts if x.get('account_id') == chosen['id']), None)
     if existing:
-        existing.update(token=token, account_name=chosen['name'], zones=zones, label=_label(args.get('label'), existing.get('label') or chosen['name']))
+        existing.update(token=token, account_name=chosen['name'] or existing.get('account_name'), zones=zones, label=_label(args.get('label'), existing.get('label') or chosen['name']))
         record = existing
     else:
         record = {'id': secrets.token_hex(4), 'label': _label(args.get('label'), chosen['name'] or 'Cloudflare account'),
@@ -449,7 +474,7 @@ def update_account(a, args):
         raise TunnelError('There is no such Cloudflare account here', 'notfound')
     warnings = []
     if 'token' in args:
-        token, found = check_token(args.get('token'))
+        token, found = check_token(args.get('token'), record['account_id'])
         if not any(x['id'] == record['account_id'] for x in found):
             raise TunnelError('That token cannot see this account (%s)' % record.get('account_name'), 'validation')
         record['zones'], warning = _probe(token, record['account_id'])
@@ -716,7 +741,7 @@ def delete(a, args):
         else:
             warnings.append('This tunnel has no Cloudflare account here, so it is still listed in Cloudflare; delete it in the dashboard.')
         _step(a, 'files')
-        for path in (unit_path, t['config'], os.path.join(os.path.dirname(t['config']), t['id'] + '.json')):
+        for path in (unit_path, t['config'], t['config'] + '.bak', os.path.join(os.path.dirname(t['config']), t['id'] + '.json')):
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -757,7 +782,7 @@ def run(a, op, args):
         if op == 'cloudflare.accounts.list':
             return {'accounts': listing(a)['accounts']}
         if op == 'cloudflare.accounts.check':
-            return {'accounts': check_token(args.get('token'))[1]}
+            return {'accounts': check_token(args.get('token'), args.get('account_id'))[1]}
         handlers = {'cloudflare.accounts.add': add_account, 'cloudflare.accounts.update': update_account,
                     'cloudflare.accounts.remove': remove_account, 'cloudflare.accounts.refresh': refresh_account,
                     'tunnels.create': create, 'tunnels.adopt': adopt, 'tunnels.rename': rename, 'tunnels.default': set_default,

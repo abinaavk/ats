@@ -574,8 +574,11 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
         import ats_operations as ops
         if not os.path.isdir(directory):
             raise a.ServiceOpError(f'The code folder for {name} is missing ({directory}). Redeploy the service to recreate it.', 'conflict')
-        if user(a, ['git','status','--porcelain','--untracked-files=no'], directory):
-            raise a.ServiceOpError('Preserve tracked local changes before updating','conflict')
+        dirty = user(a, ['git','status','--porcelain','--untracked-files=no'], directory)
+        if dirty:
+            names = [line.strip().split(' ', 1)[-1].strip() for line in dirty.splitlines()]
+            raise a.ServiceOpError('Preserve tracked local changes before updating: ' + ', '.join(names[:5]) + (' and more' if len(names) > 5 else '') +
+                                   ' changed on this server. Redeploy keeps database files and saves other changes as a patch.','conflict')
         before = user(a, ['git', 'rev-parse', 'HEAD'], directory)
         ops.init(a)
         with ops.connection(a) as conn:
@@ -683,6 +686,81 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             raise
 
 
+REBUILT = {'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env'}
+DATA_FILE = re.compile(r'\.(db|sqlite|sqlite3|db3)(-wal|-shm|-journal)?$', re.I)
+
+
+def carry_over(a, old, new, say):
+    """Move what an app keeps in its own code folder into a new checkout: uploads, a local database, a .env file, build output.
+    A redeploy replaces the folder, and those files are in no repository, so they used to be deleted with it.
+
+    Files git does not track (ignored ones too) move over unless the new checkout has its own; database files always move,
+    because the live data is worth more than the copy in a repository. Returns [(from, to)] for put_back()."""
+    moves, kept_new = [], []
+
+    def move(relative):
+        source, target = os.path.join(old, relative), os.path.join(new, relative)
+        if REBUILT & set(relative.split(os.sep)) or not os.path.lexists(source):
+            return
+        if os.path.isdir(source) and not os.path.islink(source) and os.path.isdir(target) and not os.path.islink(target):
+            for child in sorted(os.listdir(source)):
+                move(os.path.join(relative, child))
+            return
+        if os.path.lexists(target):
+            if not DATA_FILE.search(relative) or os.path.isdir(target):
+                kept_new.append(relative)
+                return
+            os.unlink(target)
+        parent = os.path.dirname(relative)
+        if parent and not os.path.isdir(os.path.join(new, parent)):
+            os.makedirs(os.path.join(new, parent), exist_ok=True)
+            while parent:                                  # new folders belong to whoever owned the old ones
+                info = os.stat(os.path.join(old, parent))
+                os.chown(os.path.join(new, parent), info.st_uid, info.st_gid)
+                os.chmod(os.path.join(new, parent), info.st_mode & 0o7777)
+                parent = os.path.dirname(parent)
+        os.rename(source, target)
+        moves.append((source, target))
+
+    try:
+        if os.path.isdir(os.path.join(old, '.git')):
+            untracked = user(a, ['git', 'ls-files', '-z', '--others', '--directory'], old, timeout=60).split('\0')
+            changed = user(a, ['git', 'ls-files', '-z', '--modified'], old, timeout=60).split('\0')
+        else:
+            untracked, changed = sorted(os.listdir(old)), []
+        for relative in untracked:
+            if relative: move(os.path.normpath(relative))
+        edited = []
+        for relative in changed:
+            if not relative or not os.path.lexists(os.path.join(old, relative)): continue
+            if DATA_FILE.search(relative): move(os.path.normpath(relative))
+            else: edited.append(relative)
+        if edited:
+            # Hand edits of tracked files do not belong in the new code, but they are not thrown away either.
+            patch = user(a, ['git', 'diff', '--binary', 'HEAD', '--'] + edited, old, timeout=60)
+            target = os.path.join(new, 'logs', time.strftime('before-redeploy-%Y%m%d-%H%M%S.patch'))
+            with open(target, 'w') as out: out.write(patch + '\n')
+            shutil.chown(target, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
+            say(f"{len(edited)} file{'s' if len(edited) != 1 else ''} changed by hand on this server {'are' if len(edited) != 1 else 'is'} "
+                f"replaced by the repository's version. The changes were saved in logs/{os.path.basename(target)}", 'warn')
+    except Exception:
+        put_back(moves)
+        raise
+    if moves:
+        names = sorted({os.path.relpath(source, old) for source, _ in moves})
+        say('Kept from the old folder (not part of the repository): ' + ', '.join(names[:12]) + (f' and {len(names) - 12} more' if len(names) > 12 else ''))
+    if kept_new:
+        say('The new code has its own version of: ' + ', '.join(sorted(kept_new)[:12]), 'warn')
+    return moves
+
+
+def put_back(moves):
+    for source, target in reversed(moves):
+        if os.path.lexists(target) and not os.path.lexists(source):
+            os.makedirs(os.path.dirname(source), exist_ok=True)
+            os.rename(target, source)
+
+
 def configure(a, args):
     name = args['name']
     with global_lock(a), a.service_lock(name):
@@ -698,15 +776,17 @@ def configure(a, args):
         if not new.get('tunnel'): new['tunnel'] = old.get('tunnel')
         new_cf = cf_for(a, new)
         moving = os.path.realpath(new_cf.config_path) != os.path.realpath(old_cf.config_path)
-        saved_routes = {}
-        for cf in (old_cf, new_cf):
-            with open(cf.config_path,'rb') as stream: saved_routes[cf.config_path] = (cf, stream.read())
+        import ats_tunnels
+        # Where it moved from may still have its route (see below): it has to follow a port or name change too.
+        leftovers = ats_tunnels.leftover_routes(a, old, old_cf.config_path) if old.get('tunnel') else []
+        saved_routes, notes = {}, []
+        for cf in ((old_cf, new_cf) if moving or new['domain'] != old['domain'] or new['port'] != old['port'] else ()):
+            with open(cf.config_path) as stream: saved_routes[cf.config_path] = (cf, stream.read())
         if moving:
             try:
                 if hasattr(new_cf, 'ensure_hostname_free'): new_cf.ensure_hostname_free(new['domain'], new['port'])
-                import ats_tunnels
                 for t, target in ats_tunnels.routed_by(a, new['domain']):
-                    if t['config'] not in (old_cf.config_path, new_cf.config_path):
+                    if t['config'] not in [old_cf.config_path, new_cf.config_path] + [x.config_path for x in leftovers]:
                         raise ValueError(f"{new['domain']} is already routed by the tunnel {t['name']} on this server (to {target or 'an unnamed service'}).")
             except ValueError as exc:
                 raise a.ServiceOpError(str(exc), 'conflict') from None
@@ -747,14 +827,29 @@ def configure(a, args):
                 # Into the new tunnel first (its DNS record is repointed there), then out of the old one.
                 outcome = new_cf.add_route(new['domain'], new['port'], dns=True, move=True)
                 created_dns, moved_dns = outcome == 'created', outcome == 'moved'
-                if outcome == 'unmanaged' and getattr(new_cf, 'tunnel', None) and new_cf.tunnel.get('account'):
-                    log(a, f"The DNS record for {new['domain']} was not moved: its domain is not in the new tunnel's Cloudflare account. "
-                           "Point it at the new tunnel yourself.", 'warn')
-                old_cf.remove_route(old['domain'], dns=False)
+                if outcome in (None, 'unmanaged') and new['domain'] == old['domain'] and new['port'] == old['port']:
+                    # ATS could not repoint the DNS record, so visitors still arrive through the old tunnel: taking the route out
+                    # of it now would take the site down. Both tunnels serve it until the record is changed.
+                    import ats_dns
+                    try: target = ats_dns.Client('', new_cf.config_path).target()
+                    except ats_dns.DnsError: target = 'the new tunnel'
+                    notes.append(f"The DNS record for {new['domain']} was not moved, because " +
+                                 ("its domain is not in the new tunnel's Cloudflare account" if outcome else 'no Cloudflare token is stored for the new tunnel') +
+                                 f". Point it at {target} in Cloudflare. Until then the old tunnel keeps serving the site.")
+                    log(a, notes[-1], 'warn')
+                else:
+                    if outcome in (None, 'unmanaged'):
+                        notes.append(f"Point the DNS record for {new['domain']} at the new tunnel yourself: ATS has no access to its domain.")
+                        log(a, notes[-1], 'warn')
+                    old_cf.remove_route(old['domain'], dns=False)
             else:
                 if new['domain'] != old['domain']: old_cf.remove_route(old['domain'], dns=False)      # old DNS record stays until success
                 if new['domain'] != old['domain'] or new['port'] != old['port']:
                     created_dns = new_cf.add_route(new['domain'],new['port'], dns=new['domain'] != old['domain']) == 'created'    # a port change never depends on DNS
+            for cf in leftovers:
+                if cf.config_path in (old_cf.config_path, new_cf.config_path): continue
+                if new['domain'] != old['domain']: cf.remove_route(old['domain'], dns=False)
+                elif new['port'] != old['port']: cf.add_route(old['domain'], new['port'], dns=False)
             a.run_root(['systemctl','daemon-reload'])
             if restart and active and not deferred: a._systemctl_and_verify('restart',name)
             sql(a, 'UPDATE services SET '+','.join(k+'=?' for k in columns)+',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(new[k] for k in columns)+(name,))
@@ -778,10 +873,13 @@ def configure(a, args):
                     atomic(path, data.decode(), 0o644 if path.endswith('.service') else 0o600)
                     if not path.endswith('.service'): shutil.chown(path,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
             for path, (cf, data) in saved_routes.items():
-                atomic(path, data.decode())
+                try:
+                    with open(path) as stream: untouched = stream.read() == data
+                    if untouched: continue                 # never restart a tunnel (and all its sites) for nothing
+                    a._atomic_write_text(path, data)       # keeps the file's owner and mode
+                    cf.restart()
+                except Exception: pass
             try:
-                for cf, _ in {id(v[0]): v for v in saved_routes.values()}.values():
-                    cf.restart() if hasattr(cf, 'restart') else a.restart_cloudflared_resilient()
                 a.run_root(['systemctl','daemon-reload'])
                 if active: a._systemctl_and_verify('restart',name)
             except Exception: pass
@@ -790,11 +888,13 @@ def configure(a, args):
         detail = ats_api.run(a,'services.get',{'name':name})
         detail['restarted'] = restart and active
         detail['restart_deferred'] = deferred
+        detail['warnings'] = notes
         if deferred:
             a.run_root(['systemctl', '--no-block', 'restart', name])      # queued: systemd restarts it after this process has finished
         return detail
 
 
+PUSH_WAIT = 20 * 60             # seconds a pushed update waits for the one already running
 DNS_OPS = {'cloudflare.dns.get', 'cloudflare.dns.set', 'cloudflare.dns.clear', 'cloudflare.dns.check'}
 
 
@@ -809,14 +909,18 @@ def dns_ops(a, op, args):
             except ats_dns.DnsError as exc: error = str(exc)
         return {'configured': client is not None, 'target': target, 'target_error': error}
     if op == 'cloudflare.dns.check':
-        client = a.cloudflare.dns_client()
-        if client is None: return {'configured': False, 'domains': []}
-        services = [dict(s) for s in a.db.query('SELECT name,domain FROM services ORDER BY name', fetch_all=True)]
-        rows = []
-        for s in services[:200]:
-            state, detail = client.check(s['domain'])
+        # Each service is checked with the account and target of the tunnel that serves it.
+        clients, rows = {}, []
+        for s in [dict(s) for s in a.db.query('SELECT name,domain,tunnel FROM services ORDER BY name', fetch_all=True)][:200]:
+            key = s.get('tunnel') or None
+            if key not in clients:
+                try: clients[key] = cf_for(a, s).dns_client()
+                except a.ServiceOpError as exc: clients[key] = str(exc)
+            client = clients[key]
+            if client is None: continue
+            state, detail = ('error', client) if isinstance(client, str) else client.check(s['domain'])
             rows.append({'name': s['name'], 'domain': s['domain'], 'state': state, 'detail': detail})
-        return {'configured': True, 'domains': rows}
+        return {'configured': bool(rows) or a.cloudflare.dns_client() is not None, 'domains': rows}
     if set(args) - {'token'}: raise ValueError('Unknown field')
     with global_lock(a):
         cfg = a._ats_load_config_file()
@@ -879,12 +983,13 @@ def cloudflare(a, op, args):
         if args.get('remove_orphans'):
             # Unowned routes cannot be distinguished from unrelated applications.
             raise a.ServiceOpError('Unowned routes need manual review; automatic removal is unavailable','unsupported')
-        added, fixed = [], []
+        added, fixed, wanted = [], [], {}
         for s in services:
             found = next((r for r in routes if r.get('hostname')==s['domain']),None)
             if not found or not found['ok']:
-                cf.add_route(s['domain'],s['port'],dns=False)
+                wanted[s['domain']] = s['port']
                 (fixed if found else added).append(s['domain'])
+        if wanted: cf.set_routes(wanted)                   # one restart for all of them
         dns = None
         if cf.dns_client() is not None:
             dns = {'created': [], 'fixed': [], 'problems': []}
@@ -959,7 +1064,12 @@ def delete(a, args):
 
         def route():
             try:
-                dns_warning = cf_for(a, s).remove_route(s['domain'])
+                import ats_tunnels
+                cf = cf_for(a, s)
+                for other in (ats_tunnels.leftover_routes(a, s, cf.config_path) if s.get('tunnel') else ()):
+                    other_warning = other.remove_route(s['domain'])
+                    if other_warning: log(a, other_warning, 'warn')
+                dns_warning = cf.remove_route(s['domain'])
                 if dns_warning: warn(dns_warning)
             except Exception as exc:
                 warn(f"The Cloudflare route for {s['domain']} was not removed ({str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__}). "
@@ -1342,8 +1452,20 @@ def run(a, op, args):
             a.update_webhook_event(event, 'skipped', 'Auto update is turned off for this service')
             log(a, 'Auto update is turned off for this service: the push was recorded, nothing was deployed', 'warn')
             return {'updated': False, 'skipped': True, 'message': 'Auto update is turned off for this service'}
+        # A push that arrives while the service is being updated (two pushes in a row) waits for that update and then runs, or the
+        # newest commit would never be deployed.
+        deadline, waiting = time.monotonic() + PUSH_WAIT, False
         try:
-            outcome = update(a, name, s, log=getattr(a, 'api_log', None))
+            while True:
+                try:
+                    outcome = update(a, name, row(a, name), log=getattr(a, 'api_log', None))
+                    break
+                except a.ServiceBusyError:
+                    if time.monotonic() >= deadline: raise
+                    if not waiting:
+                        waiting = True
+                        log(a, 'Another change to this service is running; waiting for it to finish...')
+                    time.sleep(3)
         except a.ServiceBusyError as error:
             a.update_webhook_event(event, 'busy', str(error))
             raise
@@ -1369,15 +1491,17 @@ def run(a, op, args):
             directory,_=paths(a,s)
             staging=tempfile.mkdtemp(prefix='.ats-redeploy-',dir=os.path.dirname(directory))
             saved=staging+'-previous'
-            moved=False
+            moved=stopped=False; kept=[]
+            was_active=a.check_systemd_active(name)
             import ats_operations as ops
             replacement=dict(s,repo_url=repo,branch=branch)
             record=ops.begin(a,replacement,'redeploy',ops.commit(a,s))
             try:
                 shutil.chown(staging,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
                 step(a,'clone',lambda:git_remote(a,['git','clone','--progress','--branch',branch,'--single-branch','--',repo,staging],os.path.dirname(directory),repo))
+                stopped=True
                 step(a,'stop',lambda:a._systemctl('stop',name))
-                os.rename(directory,saved); moved=True
+                if os.path.isdir(directory): os.rename(directory,saved); moved=True      # a missing folder is what a redeploy repairs
                 os.rename(staging,directory)
                 for filename in ('.ats.env','.ats.docker.env'):
                     src=os.path.join(saved,filename)
@@ -1390,6 +1514,7 @@ def run(a, op, args):
                     if os.path.islink(logs) or not os.path.isdir(logs): raise ValueError('Invalid repository logs directory')
                 else: os.mkdir(logs,0o750)
                 shutil.chown(logs,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
+                if moved: kept=carry_over(a,saved,directory,lambda message,level='info':log(a,message,level))
                 step(a,'build' if s['runtime']=='docker' else 'deps',lambda:dependencies(a,s))
                 step(a,'start',lambda:a._systemctl_and_verify('start',name))
                 def health():
@@ -1398,17 +1523,25 @@ def run(a, op, args):
                 sql(a,'UPDATE services SET repo_url=?,branch=?,updated_at=CURRENT_TIMESTAMP WHERE name=?',(repo,branch,name))
                 previous_logs = os.path.join(saved, 'logs')
                 if os.path.isdir(previous_logs): shutil.copytree(previous_logs, logs, dirs_exist_ok=True)
-                shutil.rmtree(saved); moved=False
+                moved=False
+                if os.path.isdir(saved): shutil.rmtree(saved,ignore_errors=True)
                 ops.finish(a,record,'success',ops.commit(a,replacement))
                 a.audit_log('REDEPLOY',name)
             except Exception as error:
                 ops.finish(a,record,'failed',ops.commit(a,replacement),error)
                 if moved:
                     log(a,'Redeploy failed: putting the previous code back','warn')
+                    # The new code may be running (it started but is not healthy): starting a running service changes nothing.
+                    try: a._systemctl('stop',name)
+                    except Exception: pass
+                    put_back(kept)
                     if os.path.isdir(directory): shutil.rmtree(directory)
                     os.rename(saved,directory)
                     if s['runtime']=='docker': dependencies(a,s)
                     a._systemctl_and_verify('start',name)
+                elif stopped and was_active and os.path.isdir(directory):
+                    try: a._systemctl('start',name)
+                    except Exception: log(a,f'{name} could not be started again','error')
                 raise
             finally:
                 if os.path.isdir(staging): shutil.rmtree(staging)

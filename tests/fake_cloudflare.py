@@ -23,6 +23,7 @@ class FakeCloudflare:
         self.zone_account = {name: next(iter(self.accounts)) for name in self.zones}
         self.tunnels = {}                    # tunnel id -> {id, name, account, config_src, secret, deleted, connections}
         self.allow_tunnels = True
+        self.allow_accounts = True           # False: a token without Account Settings > Read lists no accounts
         self.records = []                    # dicts with id, zone, type, name, content, proxied, comment
         self.requests = []                   # (method, path-with-query, authorization header)
         self.page_size = 50
@@ -142,6 +143,8 @@ class FakeCloudflare:
         query = {k: v[0] for k, v in parse_qs(parts.query).items()}
         path = parts.path.replace('/client/v4', '', 1)
         if method == 'GET' and path == '/accounts':
+            if not self.allow_accounts:
+                return 200, {'success': True, 'errors': [], 'result': [], 'result_info': {'page': 1, 'total_pages': 0}}, None
             found = [{'id': x, 'name': self.accounts[x]} for x in seen]
             return 200, {'success': True, 'errors': [], 'result': found, 'result_info': {'page': 1, 'total_pages': 1}}, None
         if path.startswith('/accounts/'):
@@ -154,7 +157,7 @@ class FakeCloudflare:
             page, size = int(query.get('page', 1)), min(int(query.get('per_page', 50)), self.page_size)
             chunk = names[(page - 1) * size:page * size]
             total = max(1, -(-len(names) // size))
-            return 200, {'success': True, 'errors': [], 'result': [{'id': self.zones[n], 'name': n} for n in chunk],
+            return 200, {'success': True, 'errors': [], 'result': [{'id': self.zones[n], 'name': n, 'account': {'id': self.zone_account[n], 'name': self.accounts[self.zone_account[n]]}} for n in chunk],
                          'result_info': {'page': page, 'per_page': size, 'total_pages': total}}, None
         match = re.fullmatch(r'/zones/([^/]+)/dns_records(?:/([^/]+))?', path)
         if not match:
