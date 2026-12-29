@@ -362,6 +362,36 @@ def github_line(report):
         report.add(OK, 'GitHub', f'gh is logged in for {user}{who}; github.com is cloned and pulled without tokens in URLs')
 
 
+def cloudflared_line(report):
+    """Public addresses go through cloudflared: is it installed, and does every tunnel set up here run?"""
+    import ats_tunnels
+    try:
+        settings = cli.ats_settings() or {}
+    except (OSError, ValueError, yaml.YAMLError):
+        settings = {}
+    listed = [t for t in settings.get('tunnels') or [] if isinstance(t, dict) and t.get('service')]
+    if not listed and settings.get('cloudflare_config') and os.path.exists(settings['cloudflare_config']):
+        listed = [{'name': 'default', 'service': settings.get('cloudflared_service') or 'cloudflared'}]
+    if not ats_tunnels.cloudflared_binary():
+        report.add(FAIL if listed else WARN, 'cloudflared', 'not installed (it runs the Cloudflare tunnels that make services public)',
+                   "install it from Cloudflare's repository: https://pkg.cloudflare.com")
+        return
+    if not listed:
+        report.add(WARN, 'Tunnels', 'no Cloudflare tunnel is set up yet', 'Monitor > Settings > Tunnels, or: sudo python3 app.py, then T')
+        return
+    down = []
+    for tunnel in listed:
+        try:
+            state = subprocess.run(['systemctl', 'is-active', str(tunnel['service'])], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            state = 'unknown'
+        if state != 'active': down.append(f"{tunnel.get('name') or tunnel['service']} ({state or 'unknown'})")
+    if down:
+        report.add(FAIL, 'Tunnels', 'not running: ' + ', '.join(down), 'see why with: journalctl -u <its unit> -n 50')
+    else:
+        report.add(OK, 'Tunnels', f"{len(listed)} running")
+
+
 def tool_checks(report):
     """Docker and rclone are optional, but deployments and backups need them; say what is missing and how to add it."""
     def run_quiet(argv, timeout=10):
@@ -391,6 +421,7 @@ def tool_checks(report):
             report.add(OK, 'rclone', f'{len(remotes)} remote(s) configured')
         else:
             report.add(WARN, 'rclone', 'installed but no remote is configured', 'run: rclone config')
+    cloudflared_line(report)
     github_line(report)
     import ats_terminal
     ok, reason = ats_terminal.available()

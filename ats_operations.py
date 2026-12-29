@@ -371,20 +371,30 @@ def collect(a, backups=True):
     return {'collected_at': now, 'services': len(services), 'errors': errors}
 
 
+def _audit_lines(a):
+    """The last part of the audit trace, and of the file before it when the trace was rotated a moment ago."""
+    files = [a.AUDIT_FILE]
+    try:
+        if os.path.getsize(a.AUDIT_FILE) < 65536: files.insert(0, a.AUDIT_FILE + '.1')
+    except OSError: pass
+    for path in files:
+        try:
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 1024 * 1024))
+                if f.tell(): f.readline()
+                yield from f
+        except OSError: pass
+
+
 def activity(a, name=None):
     entries = []
-    try:
-        with open(a.AUDIT_FILE, 'rb') as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 1024 * 1024))
-            if f.tell(): f.readline()
-            for raw in f:
-                try:
-                    item = json.loads(raw)
-                    if name and item.get('target') != name: continue
-                    # Return event identity only. Arbitrary old metadata may contain secrets.
-                    entries.append({k: str(item.get(k, ''))[:200] for k in ('timestamp', 'action', 'target', 'user')})
-                except (ValueError, TypeError): pass
-    except OSError: pass
+    for raw in _audit_lines(a):
+        try:
+            item = json.loads(raw)
+            if name and item.get('target') != name: continue
+            # Return event identity only. Arbitrary old metadata may contain secrets.
+            entries.append({k: str(item.get(k, ''))[:200] for k in ('timestamp', 'action', 'target', 'user')})
+        except (ValueError, TypeError, AttributeError): pass
     return entries[-100:][::-1]
 
 

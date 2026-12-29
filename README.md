@@ -4,7 +4,7 @@ Linux service manager for Python, Node and Docker apps with systemd and Cloudfla
 
 **Tech stack:** Python, SQLite, systemd, optional Docker, Cloudflare tunnels and webhooks.
 
-**Status:** TODO — owner to confirm active / finished / archived. See the existing verification notes for current implementation limits.
+**Status:** active. See the verification notes for current implementation limits.
 
 
 Root-only service manager for Python/Flask, Node and optional Docker services,

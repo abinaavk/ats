@@ -20,6 +20,7 @@ import stat
 import time
 import re
 import logging
+import logging.handlers
 import fcntl
 import socket
 import atexit
@@ -593,7 +594,7 @@ class SecurityLogger(logging.Handler):
             except Exception:
                 pass
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)-8s | %(message)s', handlers=[logging.FileHandler(LOG_FILE), logging.StreamHandler(sys.stdout)])
+logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)-8s | %(message)s', handlers=[logging.handlers.WatchedFileHandler(LOG_FILE), logging.StreamHandler(sys.stdout)])
 logger = logging.getLogger()
 logger.addHandler(SecurityLogger())
 
@@ -604,6 +605,22 @@ class _RedactCredentials(logging.Filter):
         return True
 
 logger.addFilter(_RedactCredentials())
+
+LOG_LIMIT = 20 * 1024 * 1024
+
+
+def rotate_logs() -> List[str]:
+    """Keep ATS's own logs from growing for ever: past 20 MB a file becomes <name>.1 (replacing the previous one)."""
+    rotated = []
+    for path in (LOG_FILE, AUDIT_FILE, os.path.join(ATS_HOME, "security.log"), BACKUP_LOG):
+        try:
+            if os.path.getsize(path) > LOG_LIMIT:
+                os.replace(path, path + ".1")
+                rotated.append(os.path.basename(path))
+        except OSError:
+            continue
+    return rotated
+
 
 def audit_log(action: str, target: str, metadata: Optional[Dict] = None):
     """Enhanced audit logging with structured data"""
@@ -5957,6 +5974,16 @@ async def export_metrics():
 #   SYSTEM DIAGNOSTICS
 # ==============================================================================
 
+def port_owners(port: int) -> List[int]:
+    """PIDs of the processes that LISTEN on a port (not of whoever is connected to it)."""
+    if not psutil:
+        return []
+    try:
+        return sorted({c.pid for c in psutil.net_connections(kind="tcp") if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port and c.pid})
+    except (psutil.Error, OSError):
+        return []
+
+
 async def run_diagnostics():
     """Comprehensive system diagnostics"""
     from datetime import datetime
@@ -6039,9 +6066,8 @@ async def run_diagnostics():
         ["which", "gunicorn"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     ) == 0
-    checks.append(("Gunicorn", gunicorn_ok))
-    check_line("Gunicorn Available", "pass" if gunicorn_ok else "fail",
-               "gunicorn found" if gunicorn_ok else "gunicorn not installed")
+    check_line("Gunicorn Available", "pass",
+               "gunicorn found" if gunicorn_ok else "not on the system path (each Python service has its own)")
 
     print()
 
@@ -6203,16 +6229,13 @@ async def run_diagnostics():
     # Port conflicts — check if any non-ATS process is using a registered port
     services_for_ports = db.query("SELECT name, port FROM services", fetch_all=True)
     port_conflicts = []
+    import ats_manage_runtime
     if services_for_ports:
         for svc in services_for_ports:
-            result = subprocess.run(
-                ["sudo", "lsof", "-i", f":{svc['port']}", "-t"],
-                capture_output=True, text=True
-            )
-            pids = result.stdout.strip().split("\n")
-            pids = [p for p in pids if p]
-            if len(pids) > 1:
-                port_conflicts.append(f":{svc['port']} ({svc['name']}) — {len(pids)} processes")
+            owners = port_owners(svc['port'])
+            others = [pid for pid in owners if not ats_manage_runtime.inside_unit(svc['name'], f"/proc/{pid}/cgroup")]
+            if others and check_systemd_active(svc['name']) is False:
+                port_conflicts.append(f":{svc['port']} ({svc['name']}) is used by process {', '.join(map(str, others[:3]))}, and the service is not running")
 
     if port_conflicts:
         check_line("Port Conflicts", "warn", f"{len(port_conflicts)} conflict(s) found")
@@ -7256,6 +7279,7 @@ def _next_midnight(now):
 async def _midnight_backup_run(done):
     """One pass of the nightly backups. `done` holds the services already backed up in this round, so a retry after a
     failure continues where it stopped instead of backing everything up twice."""
+    rotate_logs()
     audit_log("SCHEDULED_BACKUP_START", "SYSTEM")
     services = db.query("SELECT * FROM services", fetch_all=True)
 

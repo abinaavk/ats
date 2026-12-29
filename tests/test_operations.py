@@ -147,6 +147,22 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(len(ats_api.backup_list(self.a, {'name': 'demo'})['backups']), 2)
         self.assertTrue(any(x['kind'] == 'backup' and x['active'] for x in ops.get(self.a, {'name': 'demo'})['alerts']))
 
+    def test_old_logs_are_rotated_and_recent_activity_survives_it(self):
+        self.a.audit_log('MARKER_BEFORE', 'demo')
+        with mock.patch.object(self.a, 'LOG_LIMIT', 10):
+            self.assertIn('audit.trace', self.a.rotate_logs())
+        self.a.audit_log('MARKER_AFTER', 'demo')
+        actions = [x['action'] for x in ops.activity(self.a, 'demo')]
+        self.assertEqual((actions[0], 'MARKER_BEFORE' in actions), ('MARKER_AFTER', True))
+        self.a.logger.info('still written after the rotation')
+        self.assertIn('still written', Path(self.a.LOG_FILE).read_text())
+
+    def test_a_log_search_looks_further_back_than_the_lines_it_returns(self):
+        log = Path(runtime.paths(self.a, self.s)[0]) / 'logs' / 'stdout.log'
+        log.write_text('ERROR first\n' + 'fine\n' * 5000 + 'ERROR second\n')
+        found = ats_api.logs(self.a, {'name': 'demo', 'source': 'stdout', 'lines': 100, 'grep': 'error'})
+        self.assertEqual(found['lines'], ['ERROR first', 'ERROR second'])
+
     def test_activity_never_returns_secret_metadata(self):
         self.a.audit_log('CONFIG', 'demo', {'env': {'TOKEN': 'never-display'}, 'webhook_secret': 'hidden'})
         payload = json.dumps(ops.get(self.a, {'name': 'demo'}))
