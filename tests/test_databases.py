@@ -480,6 +480,15 @@ class Databases(DatabaseCase):
         self.op('restore', name='nights', backup_id=cloud['id'], confirm='nights')
         self.assertEqual(self.read(shown), 1)
 
+    def test_backups_on_the_monitors_schedule_do_not_pile_up_here(self):
+        self.make('planned')
+        mine = self.op('backup', name='planned')['id']
+        for _ in range(5):
+            last = self.op('backup', name='planned', scheduled=True)['id']
+        rows = self.op('backups', name='planned')['backups']
+        self.assertEqual(sorted(b['reason'] for b in rows), ['manual', 'scheduled', 'scheduled', 'scheduled'])
+        self.assertTrue({mine, last} <= {b['id'] for b in rows})
+
     def test_a_backup_can_be_read_in_parts_and_only_a_recorded_one(self):
         self.make('parts')
         made = self.op('backup', name='parts')

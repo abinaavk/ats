@@ -42,7 +42,7 @@ POSTGRES, GATEWAY = 'ats-postgres', 'ats-db-gateway'
 OS_USER, GATE_USER = 'postgres', 'ats-db'
 FIRST_PORT, FIRST_GATE_PORT = 5433, 5480
 LIMITS = {'seconds': (1, 60, 10), 'rows': (1, 10000, 1000)}
-KEEP_NIGHTLY, KEEP_BEFORE_RESTORE = 7, 3
+KEEP_NIGHTLY, KEEP_BEFORE_RESTORE, KEEP_SCHEDULED = 7, 3, 3
 OPS = {'databases.' + x for x in ('list', 'setup', 'engine', 'create', 'rename', 'secret', 'limits', 'host', 'public', 'link', 'unlink', 'used_by',
                                   'backups', 'backup', 'backup.read', 'backup.delete', 'restore', 'revive', 'delete', 'where', 'where.set')}
 
@@ -1024,12 +1024,14 @@ def nightly(a):
 
 
 def backup(a, args):
-    d, drive = find(a, args.get('name')), args.get('gdrive', False)
-    if not isinstance(drive, bool):
-        raise DatabaseError('gdrive must be true or false')
+    d, drive, scheduled = find(a, args.get('name')), args.get('gdrive', False), args.get('scheduled', False)
+    if not isinstance(drive, bool) or not isinstance(scheduled, bool):
+        raise DatabaseError('gdrive and scheduled must be true or false')
     if drive and a.drive_problem():
         raise DatabaseError('Google Drive is not set up here: ' + a.drive_problem(), 'conflict')
-    row = runtime.step(a, 'backup', lambda: dump(a, d))
+    row = runtime.step(a, 'backup', lambda: dump(a, d, 'scheduled' if scheduled else 'manual'))
+    if scheduled:                                          # the Monitor's plan keeps its copies elsewhere; here they must not pile up
+        _retain(a, d, 'scheduled', 'local', KEEP_SCHEDULED)
     out = {'id': row['id'], 'filename': row['filename'], 'size_bytes': row['size'], 'location': 'local'}
     if drive:
         copy = runtime.step(a, 'upload', lambda: upload(a, d, row))
