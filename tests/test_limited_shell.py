@@ -165,11 +165,11 @@ class RealTests(Base):
                 'echo x > /usr/x 2>/dev/null && echo WROTE-$((1+1)); echo x > /etc/x 2>/dev/null && echo WROTE-$((1+1))',
                 'ls /dev/shm; [ -e /dev/shm/ats-test ] && echo SHARED-$((1+1))',
                 'python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.connect(chr(0)+\'ats-test\')" 2>/dev/null && echo LOCAL-$((1+1))',
-                'echo "others=$(ps -eo user= | sort -u | tr "\\n" " ")"', 'tty; stty size', 'echo kept > ~/file', 'python3 -c "print(1+1)"']))
+                'echo "others=$(ps -eo user= | sort -u | tr "\\n" " ")"', 'echo "size=$(stty size)"', 'echo kept > ~/file', 'python3 -c "print(1+1)"']))
         self.assertIn(f"id={made['user']}:{made['user']}", said)
         for never in ('hunter2', 'hunter3', 'uid=0', 'WROTE-2', 'SHARED-2', 'LOCAL-2', 'REACHED-1', 'REACHED-m', 'REACHED-2'):
             self.assertNotIn(never, said.replace('echo REACHED-', 'echo '), never)
-        self.assertRegex(said, r'\n40 200')
+        self.assertRegex(said, r'size=40 200')
         self.assertEqual((Path(made['home']) / 'file').read_text(), 'kept\n')
         self.assertNotRegex(said, r'others=.*root')
 
