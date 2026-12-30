@@ -31,6 +31,9 @@ def _git(directory, *args, timeout=5):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+RELEASE = re.compile(r'v\d{1,4}\.\d{1,4}\.\d{1,4}')
+
+
 def repo_info(directory, ttl=30):
     """Commit, branch and subject of a checkout; cached briefly because git is the slow part."""
     key = str(directory)
@@ -39,7 +42,9 @@ def repo_info(directory, ttl=30):
         return cached[1]
     commit = _git(directory, 'rev-parse', 'HEAD')
     if not commit:
-        info = {'available': False}
+        # Set up by the installer: no git, each version in its own folder named after the release (see ats_update).
+        folder = Path(directory).resolve()
+        info = {'available': True, 'short': folder.name, 'release': True} if folder.parent.name == 'releases' and RELEASE.fullmatch(folder.name) else {'available': False}
     else:
         branch = _git(directory, 'rev-parse', '--abbrev-ref', 'HEAD')
         info = {'available': True, 'commit': commit, 'short': commit[:7], 'detached': branch == 'HEAD',

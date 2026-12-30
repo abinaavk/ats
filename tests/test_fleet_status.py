@@ -326,6 +326,72 @@ class AccessTests(Repos):
         self.assertIn('origin repository', result['fix'])   # git words every remote failure the same
         self.assertEqual(self.commit(self.clone, 'still local'), git(self.clone, 'rev-parse', 'HEAD'))   # nothing moved
 
+    def test_it_says_which_version_an_update_would_bring(self):
+        self.assertIsNone(ats_update.check_access(self.clone)['newer'])                       # the same commit
+        self.commit(self.clone, 'only here')
+        self.assertIsNone(ats_update.check_access(self.clone)['newer'])                       # ahead of origin
+        git(self.clone, 'reset', '-q', '--hard', 'origin/main')
+        tip = self.commit(self.origin, 'fresh')
+        self.assertEqual(ats_update.check_access(self.clone)['newer'], tip[:7])               # never fetched, still known
+        import ats_fleet
+        data = {'updates': {'ats': ats_update.check_access(self.clone), 'companion': {'ok': True, 'newer': None}}}
+        self.assertEqual(ats_fleet.compact(data, 1)['update_waiting'], {'ats': tip[:7], 'companion': None})
+        self.assertIsNone(ats_fleet.compact({'updates': {'ats': {'ok': True}}}, 1)['update_waiting'])     # an older ATS
+
+    def test_a_server_set_up_from_releases_is_checked_against_the_newest_release(self):
+        base = self.root / 'opt'
+        folder = base / 'releases' / 'v1.0.0'
+        folder.mkdir(parents=True)
+        (base / 'current').symlink_to(folder)
+        with mock.patch.object(ats_update, 'latest_tag', return_value='v1.1.0') as latest:
+            result = ats_update.check_access(folder, 'companion')
+        latest.assert_called_once_with('ats-monitor')
+        self.assertEqual((result['ok'], result['newer']), (True, 'v1.1.0'))
+        with mock.patch.object(ats_update, 'latest_tag', return_value='v1.0.0'):
+            self.assertIsNone(ats_update.check_access(folder)['newer'])
+        with mock.patch.object(ats_update, 'latest_tag', side_effect=ats_update.UpdateError('GitHub is away')):
+            self.assertEqual(ats_update.check_access(folder)['error'], 'GitHub is away')
+        import ats_status
+        self.assertEqual(ats_status.repo_info(folder)['short'], 'v1.0.0')
+
+    def test_updating_this_server_also_brings_the_monitor_it_runs(self):
+        tip = self.commit(self.origin, 'fresh')
+        for leaf in ('app.py', 'manage_api.py', 'cluster_support.py'):
+            (self.clone / leaf).write_text('')
+        shown = subprocess.CompletedProcess([], 0, str(self.clone) + '\n', '')
+        real = subprocess.run
+        fake = lambda argv, **kw: shown if 'WorkingDirectory' in argv else real(argv, **kw)
+        with mock.patch.object(ats_update.subprocess, 'run', side_effect=fake), mock.patch.object(ats_update.shutil, 'which', return_value='/bin/systemctl'):
+            self.assertEqual(ats_update.monitor_checkout(['monitor.service']), self.clone.resolve())
+        restarted = []
+        with mock.patch.object(ats_update, 'monitor_checkout', return_value=self.clone), mock.patch.object(ats_update, 'local_state', return_value={'unit': 'ats.service', 'stale': False}), \
+                mock.patch.object(ats_update, 'update_one', side_effect=lambda name, d, real=ats_update.update_one: {'changed': False} if name == 'ats' else real(name, d)):
+            result = ats_update.local_update(['monitor.service'], dirs={'ats': '/opt/ats'}, restarter=lambda units: restarted.append(units) or units)
+        self.assertEqual((result['monitor']['changed'], result['monitor']['after']), (True, tip[:7]))
+        self.assertEqual(restarted, [['monitor.service']])                                    # ATS itself did not change
+
+    def test_a_monitor_that_cannot_be_updated_never_stops_the_ats_update(self):
+        tracked = next(p for p in self.clone.iterdir() if p.is_file())
+        tracked.write_text('edited by hand')
+        result = ats_update.update_monitor(self.clone)
+        self.assertFalse(result['changed'])
+        self.assertIn('local changes', result['error'])
+
+    def test_new_python_packages_are_installed_or_the_monitor_goes_back(self):
+        before = git(self.clone, 'rev-parse', 'HEAD')
+        (self.origin / 'requirements.txt').write_text('flask\n')
+        git(self.origin, 'add', '-A')
+        self.commit(self.origin, 'packages')
+        python = self.clone / 'venv' / 'bin' / 'python'
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\necho "$@" >> "$0.calls"\nexit 1\n')
+        python.chmod(0o755)
+        self.assertIn('packages', ats_update.update_monitor(self.clone)['error'])
+        self.assertEqual(git(self.clone, 'rev-parse', 'HEAD'), before)
+        python.write_text('#!/bin/sh\necho "$@" >> "$0.calls"\n')
+        self.assertTrue(ats_update.update_monitor(self.clone)['changed'])
+        self.assertIn('-r ' + str(self.clone / 'requirements.txt'), (python.parent / 'python.calls').read_text())
+
     def test_github_access_errors_get_the_ownership_fix(self):
         fix = ats_update.access_fix('git ls-remote failed: and the repository exists.', '/opt/ats-monitor-x', 'root')
         self.assertIn('sudo chown -R <that account>: /opt/ats-monitor-x', fix)
