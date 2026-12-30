@@ -14,7 +14,7 @@ Every Global reports the commit of its ATS checkout and of its Monitor companion
 4. imports/compiles the new code; if that fails the previous commit is restored,
 5. re-executes the daemon in place (same PID, arguments and environment) once the reply is sent.
 
-A Global running an ATS from before this feature cannot update itself; update it once by hand (`git pull`, restart ATS). The Local itself is updated with `git pull` and a restart (Monitor cannot restart itself).
+A Global running an ATS from before this feature cannot update itself; update it once by hand (`git pull`, restart ATS). The Local's own Update button pulls ATS and the Monitor's git checkout (with its Python packages when `requirements.txt` changed) and restarts them through systemd. A Monitor from before this pulled ATS only: update that Monitor once by hand (`git pull`, restart) to get it.
 
 ## Pairing with a one-time code
 
