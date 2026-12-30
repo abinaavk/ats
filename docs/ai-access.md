@@ -18,7 +18,7 @@ that server's own rules and shows its waiting requests.
 - **Allow** runs at once. **Ask** shows the request in Monitor (a banner on every page, and Settings → AI access) and
   sends the alert channels a note; the command waits up to 15 minutes for Approve or Deny. **Off** refuses.
 - **What AI never does** stands above these rules, and no approval gets past it. It starts with: opening, changing, restoring, linking or
-  deleting a database, and seeing or changing passwords, tokens and environment variables. The owner edits the list on the same page: putting
+  deleting a database, and seeing or changing passwords, tokens and environment variables. The owner edits the list under Settings → API and MCP, for all servers at once: putting
   new code on a service, making one and deleting one can be added.
 - Never reachable: ATS updates, tunnel configuration, backup restores, AI session control, ATS settings.
 - `services.env.set {"name", "set": {...}, "unset": [...]}` changes some variables without reading or resending the

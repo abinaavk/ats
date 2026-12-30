@@ -11,8 +11,8 @@ The owner decides what they may do in ATS Monitor → Settings → AI access. Ea
   secrets  Allow or Off: whether what the AI reads includes environment values and webhook secrets
 
 Above those rules stands a list of what no AI session does, whatever a rule or an approval says: NEVER. It starts with opening
-databases, and seeing or changing passwords and environment values. The owner edits it on the same page (or for all servers at once
-under Settings → AI access of a Monitor that keeps one list), and this server enforces its own copy.
+databases, and seeing or changing passwords and environment values. The owner edits it in the Monitor (for all servers at once,
+under Settings → API and MCP there), and this server enforces its own copy.
 
 "Ask" puts the request in Monitor (and sends the alert channels a note); the AI's command waits until the owner
 approves or denies it, or 15 minutes pass. Nothing else is reachable: AI sessions cannot update ATS, change the
@@ -493,7 +493,7 @@ class Server:
             record(self.store, op, args, group or '', 'refused', who, 'on the list of what AI never does')
             self.log_denied(op, args, who, f'AI never does this here: {NEVER[never].lower()}')
             raise Refused(f'The owner does not let any AI do this: {NEVER[never].lower()}. Say so to the person you work for, and do not look for another way. '
-                          'Only the owner can change it, in ATS Monitor → Settings → AI access.', 'denied')
+                          'Only the owner can change it, in ATS Monitor → Settings → API and MCP.', 'denied')
         if group is None:
             record(self.store, op, args, '', 'refused', who, 'not available to AI sessions')
             self.log_denied(op, args, who, 'not available to AI sessions')
