@@ -180,11 +180,9 @@ class Site:
 
 class Host(tunnels.TunnelTests):
     """One disposable ATS server with its own environment, so a test can run two of them."""
-    def runTest(self):
-        pass
-
     def boot(self, case, remote):
         self.setUp()
+        case.addCleanup(self.env.close)       # tearDown below only steps out of this host; this gives the process its own PATH back
         case.addCleanup(self.doCleanups)
         self.fake('git', GIT)
         self.fake('systemctl', SYSTEMCTL)
