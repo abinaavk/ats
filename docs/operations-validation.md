@@ -26,9 +26,8 @@ Use a disposable service with a small repository and a test database.
 2. Deploy a commit, push a second commit and update. Check each operation's live
    stages and recorded commit and result. Roll back to the first successful
    deployment. Confirm the code changes and the database remains unchanged.
-3. Push to the configured branch through a correctly signed GitHub delivery.
-   Inspect the webhook result, then test a wrong secret and a different branch.
-   Neither rejected delivery should deploy code.
+3. Push to the configured branch. The Monitor receives it and this server updates.
+   Then push to a different branch: nothing is deployed.
 4. Configure a health path that returns success, then one that fails. Verify
    latency, repeated failure state and the resulting alert; restore the path
    and verify recovery. Check resource history after several collector cycles.

@@ -95,6 +95,13 @@ def initialize(app):
                     body = github_api.apply_to_body(body)
                 except github_api.GithubError as error:
                     return jsonify(ok=False, error=str(error), code=error.code), error.status
+            # A new site is updated by pushes from the start: the Monitor adds the webhook, unless asked not to.
+            webhook = CONTROL
+            if request.method == 'POST' and request.path == '/api/manage/services' and isinstance(body, dict) and 'webhook' in body:
+                body = dict(body)
+                webhook = body.pop('webhook') is not False and CONTROL
+            if isinstance(body, dict) and body.get('auto_update') is False:
+                webhook = False
             try:
                 result = remote(server, {'kind':'http', 'method':request.method,
                     'path':request.full_path.rstrip('?'), 'body':body})
@@ -102,6 +109,9 @@ def initialize(app):
                 if request.path != '/api/host':
                     raise
                 result = host_from_overview(server)
+            if request.method == 'POST' and request.path == '/api/manage/services' and result['status'] == 202 and webhook and g.account and g.account['admin']:
+                import push_api
+                push_api.connect_when_deployed(current_app._get_current_object(), server, body['name'], result['body']['data']['job_id'], g.account)
             return jsonify(result['body']),result['status']
         except (ValueError, OSError, sqlite3.Error) as exc:
             reason, code = explain(exc, 'Selected server is unavailable or invalid.', 'selected target')

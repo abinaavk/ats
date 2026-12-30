@@ -35,6 +35,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness  # noqa: E402
+import ats_api
+import ats_old_receiver
 
 REAL_SLEEP = time.sleep
 
@@ -159,7 +161,7 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         with self.store.db() as db:
             db.execute('DELETE FROM routes');db.execute('DELETE FROM seen');db.execute('DELETE FROM servers');db.execute('DELETE FROM node')
         self.node=self.store.configure('local','Local',webhook='webhook.example.com')
-        self.server = await asyncio.start_server(self.app.handle_webhook, "127.0.0.1", 0)
+        self.server = await asyncio.start_server(ats_old_receiver.handler(self.app), "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def asyncTearDown(self):
@@ -273,7 +275,7 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         import ats_cluster
         with self.store.db() as db:
             db.execute("UPDATE node SET role='global'")
-        with self.assertRaises(ValueError):await self.app.start_webhook_server(port=0)
+        with self.assertRaises(ValueError):await ats_old_receiver.start(self.app, port=0)
 
     async def test_missing_and_malformed_signature_headers_are_401(self):
         self.add_service()
@@ -290,7 +292,7 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_oversize_declared_body_is_413(self):
         self.add_service()
         head = (b"POST /webhook/svc HTTP/1.1\r\nHost: x\r\nX-GitHub-Event: push\r\n"
-                + f"Content-Length: {self.app.WEBHOOK_MAX_BODY + 1}\r\n\r\n".encode())
+                + f"Content-Length: {ats_old_receiver.MAX_BODY + 1}\r\n\r\n".encode())
         status, _ = await self.raw(head)
         self.assertEqual(status, 413)
 
@@ -328,7 +330,7 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_request_times_out(self):
         self.add_service()
-        with mock.patch.object(self.app, "WEBHOOK_READ_TIMEOUT", 0.3):
+        with mock.patch.object(ats_old_receiver, "READ_TIMEOUT", 0.3):
             status, _ = await self.raw(b"POST /webhook/svc HTTP/1.1\r\nContent-Length: 50\r\n\r\nshort", read_timeout=3)
         self.assertEqual(status, 408)
 
@@ -347,10 +349,10 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
     # ---- helpers / plumbing -------------------------------------------------
     def test_default_bind_is_loopback_and_overridable(self):
         os.environ.pop("ATS_WEBHOOK_BIND", None)
-        self.assertEqual(self.app.webhook_bind_address(), "127.0.0.1")
+        self.assertEqual(ats_old_receiver.bind_address(), "127.0.0.1")
         self.setenv("ATS_WEBHOOK_BIND", "10.1.2.3")
-        self.assertEqual(self.app.webhook_bind_address(), "10.1.2.3")
-        src = inspect.getsource(self.app.start_webhook_server)
+        self.assertEqual(ats_old_receiver.bind_address(), "10.1.2.3")
+        src = inspect.getsource(ats_old_receiver.start)
         self.assertNotIn("0.0.0.0", src)
 
     def test_sanitize_for_log(self):
@@ -358,15 +360,6 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s("a\nb\r\x00c\x1b[0m"), "a b  c [0m")
         self.assertEqual(len(s("x" * 1000, 50)), 53)
         self.assertEqual(s(None), "")
-
-    def test_verify_signature_unit(self):
-        v = self.app.verify_webhook_signature
-        good = sign("k", b"body")
-        self.assertTrue(v("k", b"body", good))
-        self.assertFalse(v("k", b"body2", good))
-        self.assertFalse(v("", b"body", good))
-        self.assertFalse(v("k", b"body", None))
-        self.assertFalse(v("k", b"body", good.replace("sha256=", "sha1=")))
 
     def test_event_retention_keeps_last_200_per_service(self):
         self.add_service(name="svc")
@@ -383,27 +376,27 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
 
     def test_rotate_secret_and_auto_update_helpers(self):
         self.add_service()
-        old = self.app.get_webhook_info("svc")["secret"]
-        new = self.app.rotate_webhook_secret("svc")
+        old = ats_old_receiver.info(self.app, "svc")["secret"]
+        new = ats_old_receiver.rotate_secret(self.app, "svc")
         self.assertNotEqual(old, new)
         self.assertRegex(new, r"^[0-9a-f]{64}$")
-        self.assertEqual(self.app.get_webhook_info("svc")["secret"], new)
+        self.assertEqual(ats_old_receiver.info(self.app, "svc")["secret"], new)
         self.app.set_auto_update("svc", False)
-        self.assertFalse(self.app.get_webhook_info("svc")["auto_update"])
+        self.assertFalse(ats_api.webhook(self.app, {"name": "svc"})["service"]["auto_update"])
         with self.assertRaises(ValueError):
-            self.app.rotate_webhook_secret("missing")
+            ats_old_receiver.rotate_secret(self.app, "missing")
         self.assertNotIn(new, slurp(self.app.AUDIT_FILE))          # secrets never audited
 
-    def test_webhook_menu_shows_url_and_secret_and_rotates(self):
+    def test_a_joined_server_leaves_addresses_and_secrets_to_the_monitor(self):
         self.add_service(secret="Z" * 40)
-        self.fake_input(["1", "yes", "", "0"])
-        out = io.StringIO()
-        with redirect_stdout(out):
-            self.app.manage_webhook_menu("svc")
-        text = out.getvalue()
-        self.assertIn("https://webhook.example.com/webhook/svc", text)
-        self.assertIn("Z" * 40, text)
-        self.assertNotEqual(self.app.get_webhook_info("svc")["secret"], "Z" * 40)
+        with self.store.db() as db:
+            db.execute("UPDATE node SET role='global',webhook=NULL")
+        shown = ats_api.webhook(self.app, {"name": "svc"})
+        self.assertTrue(shown["listener"]["centralized"])
+        self.assertEqual((shown["service"]["url"], shown["service"]["secret"], shown["service"]["auto_update"]), ("", "", True))
+        self.assertEqual(ats_old_receiver.info(self.app, "svc"), {})
+        with self.assertRaisesRegex(ValueError, "Monitor keeps the secret"):
+            ats_old_receiver.rotate_secret(self.app, "svc")
 
 
     # ---- webhook audit -------------------------------------------------------
@@ -499,7 +492,7 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         # Deliveries are checked against the mapping's secret in the registry; rotating only the service's own copy left GitHub (updated with
         # the new secret) failing with 401 forever.
         self.add_service()
-        old, new = self.SECRET, self.app.rotate_webhook_secret('svc')
+        old, new = self.SECRET, ats_old_receiver.rotate_secret(self.app, 'svc')
         self.assertNotEqual(old, new)
         status, _ = await self.post('/webhook/svc', self.push_body(after='b'), secret=new, headers={'X-GitHub-Delivery': 'after-rotate'})
         self.assertEqual(status, 202)
@@ -513,7 +506,7 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         self.add_service()
         with self.store.db() as db:
             db.execute('DELETE FROM routes')
-        self.assertRegex(self.app.rotate_webhook_secret('svc'), '^[0-9a-f]{64}$')
+        self.assertRegex(ats_old_receiver.rotate_secret(self.app, 'svc'), '^[0-9a-f]{64}$')
 
     async def test_the_ui_never_shows_a_secret_that_deliveries_are_not_checked_against(self):
         import ats_api
@@ -527,7 +520,7 @@ class WebhookTests(AppTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(shown['secret'], '')                                      # not the service's copy (it would be wrong) and never the registry's
         self.assertNotIn(routed, json.dumps(shown))
         # Rotating makes both copies the same one, and then it can be shown.
-        fresh = self.app.rotate_webhook_secret('other')
+        fresh = ats_old_receiver.rotate_secret(self.app, 'other')
         shown = ats_api.webhook(self.app, {'name': 'other'})['service']
         self.assertEqual((shown['secret_in_sync'], shown['secret']), (True, fresh))
 
@@ -1698,8 +1691,8 @@ class SharedOperationTests(AppTestCase):
         self.assertTrue(os.path.isdir(code))                                      # files of a running service are never deleted
         self.assertIsNotNone(self.app.db.query("SELECT 1 FROM services WHERE name='stuck'", fetch_one=True))
 
-    # ---- deploy shows the webhook secret ------------------------------------
-    def test_deploy_stores_branch_and_secret_and_prints_github_settings(self):
+    # ---- deploy and pushes ------------------------------------------------
+    def test_deploy_stores_the_branch_and_points_to_the_monitor_for_pushes(self):
         self.fake_input(["depl", "", "1", "depl", "18222", "https://github.com/o/depl.git", "dev", "2", "", "", "", ""])
         with mock.patch.object(self.app, "check_port_listening", lambda port, timeout=1.0: timeout == 2.0):
             out = io.StringIO()
@@ -1711,9 +1704,8 @@ class SharedOperationTests(AppTestCase):
         self.assertEqual(row["branch"], "dev")
         self.assertRegex(row["webhook_secret"], r"^[0-9a-f]{64}$")
         self.assertEqual(row["auto_update"], 1)
-        self.assertIn("https://webhook.example.com/webhook/depl", text)
-        self.assertIn(row["webhook_secret"], text)
-        self.assertIn("application/json", text)
+        self.assertIn("Pushes update this service once its repository is connected in the Monitor", text)
+        self.assertNotIn(row["webhook_secret"], text)
         self.assertTrue(os.path.exists(os.path.join(self.systemd_dir, "depl.service")))
         self.assertNotIn(row["webhook_secret"], slurp(self.app.AUDIT_FILE))
 

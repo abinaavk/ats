@@ -29,7 +29,6 @@ import asyncio
 import json
 import hashlib
 import getpass
-import hmac
 import secrets
 import tempfile
 import contextlib
@@ -2298,7 +2297,7 @@ async def deploy_service_async():
         print(f"  {C_BOLD}Code:{C_RESET}       {api_dir}")
         print(f"  {C_BOLD}Database:{C_RESET}   {db_dir}")
         print(f"  {C_BOLD}Logs:{C_RESET}       {log_dir}")
-        print_webhook_setup(name)
+        print(f"\n  {C_CYAN}Pushes update this service once its repository is connected in the Monitor (Git & Webhook).{C_RESET}")
         if cloudflare_route_ok:
             print(f"\n{C_GREEN}{'=' * 70}{C_RESET}\n")
         else:
@@ -3118,7 +3117,7 @@ def service_start(name: str, svc=None, log: Callable = _print_log) -> Dict:
 # ── git pull + restart ───────────────────────────────────────────────────────
 
 def service_git_update(name: str, svc, log: Callable = _print_log) -> Dict:
-    """Use the same branch-aware update path for CLI, web and signed webhooks."""
+    """Use the same branch-aware update path for CLI, web and pushes."""
     import ats_manage_runtime
     return ats_manage_runtime.update(sys.modules[__name__], name, dict(svc), log=log)
 
@@ -3771,7 +3770,10 @@ async def _service_menu_action(choice: str, name: str, svc) -> None:
         await call(update_service_config, name)
 
     elif choice == "10":
-        await call(manage_webhook_menu, name)
+        on = not _svc_field(get_service_by_name(name) or {}, 'auto_update', 1)
+        set_auto_update(name, on)
+        print_status(f"Pushes {'update' if on else 'no longer update'} {name}. The Monitor receives them and shows each one.", "success")
+        await pause()
 
     elif choice == "9":
         # REDEPLOY — stop service, delete code dir, clone new repo, reinstall deps, start
@@ -3871,14 +3873,14 @@ async def service_operations():
     print("  7. View resource usage")
     print("  8. Update configuration")
     print("  9. Redeploy service (new git)")
-    print("  10. Webhook URL / secret (view, rotate)")
+    print("  10. Automatic updates on a push: on or off")
     print("  0. Cancel")
 
     choice = (await loop.run_in_executor(None, lambda: input(f"\n{C_CYAN}Select operation:{C_RESET} "))).strip()
     await _service_menu_action(choice, name, svc)
 
 # ==============================================================================
-#   WEBHOOK LISTENER
+#   UPDATES
 # ==============================================================================
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -3919,32 +3921,11 @@ async def direct_update(name: str, svc: dict):           # FIX: added svc param
     )
 
 # ──────────────────────────────────────────────────────────────────────────────
-#   Webhook secrets, events and request helpers
+#   Pushes: what arrived here (the Monitor receives and checks them)
 # ──────────────────────────────────────────────────────────────────────────────
 
-WEBHOOK_PORT = 9999
-WEBHOOK_DEFAULT_BIND = "127.0.0.1"
-WEBHOOK_MAX_BODY = 1024 * 1024        # 1 MiB
-WEBHOOK_READ_TIMEOUT = 10             # seconds, for the whole request (line + headers + body)
-WEBHOOK_MAX_HEADERS = 100
 WEBHOOK_EVENT_RETENTION = 200         # webhook_events rows kept per service
-_WEBHOOK_REPO_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
 _WEBHOOK_TASKS: set = set()           # keeps background update tasks referenced until done
-
-
-def webhook_bind_address() -> str:
-    """Address the listener binds to: 127.0.0.1 unless ATS_WEBHOOK_BIND overrides it."""
-    return os.environ.get("ATS_WEBHOOK_BIND", "").strip() or WEBHOOK_DEFAULT_BIND
-
-
-def webhook_url(name: str) -> str:
-    """Public payload URL to configure on GitHub for this service."""
-    import ats_cluster
-    node = ats_cluster.Store().node()
-    if node and node["role"] == "global":
-        return ""
-    host = node["webhook"] if node else f"webhook.{MAIN_DOMAIN}"
-    return f"https://{host}/webhook/{name}"
 
 
 def generate_webhook_secret() -> str:
@@ -3959,58 +3940,8 @@ def sanitize_for_log(value, max_len: int = 200) -> str:
     return text if len(text) <= max_len else text[:max_len] + "..."
 
 
-def verify_webhook_signature(secret: str, body: bytes, header: Optional[str]) -> bool:
-    """Check an `X-Hub-Signature-256: sha256=<hex>` header (constant-time compare)."""
-    if not secret or not header:
-        return False
-    header = header.strip()
-    if not header.startswith("sha256="):
-        return False
-    try:
-        provided = header[len("sha256="):].encode("ascii")
-    except UnicodeEncodeError:
-        return False
-    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest().encode("ascii")
-    return hmac.compare_digest(expected, provided)
-
-
-def get_webhook_info(name: str) -> Optional[Dict]:
-    """{"name", "url", "secret", "auto_update", "branch"} for a service, or None."""
-    row = db.query("SELECT * FROM services WHERE name=?", (name,), fetch_one=True)
-    if not row:
-        return None
-    auto = _svc_field(row, 'auto_update', 1)
-    return {
-        "name": row['name'],
-        "url": webhook_url(row['name']),
-        "secret": _svc_field(row, 'webhook_secret', "") or "",
-        "auto_update": bool(auto),
-        "branch": _svc_field(row, 'branch', 'main') or 'main',
-    }
-
-
-def rotate_webhook_secret(name: str) -> str:
-    """Replace the service's webhook secret with a fresh random one and return it."""
-    if not db.query("SELECT 1 FROM services WHERE name=?", (name,), fetch_one=True):
-        raise ValueError(f"Service '{name}' not found")
-    new_secret = generate_webhook_secret()
-    # Deliveries are verified against the MAPPING's secret in the cluster registry, not the service's own copy. Change it first (and let a
-    # failure stop the rotation), otherwise GitHub, updated with the new secret, would be rejected with 401 until the mapping was fixed by hand.
-    import ats_cluster
-    try:
-        registry = ats_cluster.Store()
-        node = registry.node()
-    except Exception:
-        registry = node = None                 # no cluster registry on this install: there is no mapping to keep in step
-    if node and node['role'] == 'local':
-        registry.set_mapping_secret(node['id'], name, new_secret)
-    db.query("UPDATE services SET webhook_secret=?, updated_at=CURRENT_TIMESTAMP WHERE name=?", (new_secret, name))
-    audit_log("WEBHOOK_SECRET_ROTATED", name)
-    return new_secret
-
-
 def set_auto_update(name: str, enabled: bool) -> None:
-    """Turn webhook-triggered updates on/off for a service."""
+    """Whether a push updates the service."""
     if not db.query("SELECT 1 FROM services WHERE name=?", (name,), fetch_one=True):
         raise ValueError(f"Service '{name}' not found")
     db.query("UPDATE services SET auto_update=? WHERE name=?", (1 if enabled else 0, name))
@@ -4082,281 +4013,6 @@ def get_service_by_name(name: str) -> Optional[dict]:
 
     return None
 
-# ──────────────────────────────────────────────────────────────────────────────
-#   handle_webhook  — GitHub push-event handler (authenticated)
-# ──────────────────────────────────────────────────────────────────────────────
-
-_HTTP_REASONS = {
-    200: "OK", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
-    404: "Not Found", 405: "Method Not Allowed", 408: "Request Timeout", 411: "Length Required",
-    413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error",
-}
-
-
-class _BadWebhookRequest(Exception):
-    """Malformed/oversized request: carries the HTTP status to answer with."""
-
-    def __init__(self, status: int, detail: str = ""):
-        super().__init__(detail or _HTTP_REASONS.get(status, ""))
-        self.status = status
-
-
-async def _http_reply(writer, status: int, body: str = "") -> None:
-    """Write a minimal HTTP/1.1 response and close-delimit it. Bodies never carry detail on 4xx."""
-    reason = _HTTP_REASONS.get(status, "")
-    payload = (body or reason).encode()
-    head = (
-        f"HTTP/1.1 {status} {reason}\r\n"
-        "Content-Type: text/plain\r\n"
-        f"Content-Length: {len(payload)}\r\n"
-        "Connection: close\r\n\r\n"
-    ).encode()
-    writer.write(head + payload)
-    await writer.drain()
-
-
-_WEBHOOK_SINGLE_HEADERS = frozenset({'content-length', 'transfer-encoding', 'content-type', 'host', 'x-hub-signature-256', 'x-github-event', 'x-github-delivery'})
-
-
-async def _read_webhook_request(reader) -> Tuple[str, str, Dict[str, str], bytes]:
-    """Read request line, headers and (size-limited) body. Raises _BadWebhookRequest."""
-    try:
-        request_line = (await reader.readline()).decode("latin-1").strip()
-    except (ValueError, asyncio.LimitOverrunError):
-        raise _BadWebhookRequest(431)
-    parts = request_line.split(" ")
-    if len(parts) != 3 or not parts[2].startswith("HTTP/"):
-        raise _BadWebhookRequest(400)
-    method, target = parts[0].upper(), parts[1]
-
-    headers: Dict[str, str] = {}
-    while True:
-        try:
-            line = (await reader.readline()).decode("latin-1").strip()
-        except (ValueError, asyncio.LimitOverrunError):
-            raise _BadWebhookRequest(431)
-        if not line:
-            break                                        # blank line = end of headers
-        if len(headers) >= WEBHOOK_MAX_HEADERS:
-            raise _BadWebhookRequest(431)
-        if ":" in line:
-            key, _, val = line.partition(":")
-            key = key.strip().lower()
-            if key in headers:
-                if key in _WEBHOOK_SINGLE_HEADERS:
-                    raise _BadWebhookRequest(400, f"duplicate {key}")     # ambiguity here would be a request-smuggling or signature trick
-                continue                                                  # a harmless header repeated by a proxy: the first one wins
-            headers[key] = val.strip()
-
-    if "transfer-encoding" in headers:
-        raise _BadWebhookRequest(411)
-    raw_len = headers.get("content-length", "0")
-    if not re.fullmatch(r"[0-9]{1,12}", raw_len):        # integer, >= 0 (no sign, no spaces)
-        raise _BadWebhookRequest(400, "bad content-length")
-    content_length = int(raw_len)
-    if content_length > WEBHOOK_MAX_BODY:
-        raise _BadWebhookRequest(413)
-
-    body = b""
-    if content_length:
-        try:
-            body = await reader.readexactly(content_length)
-        except asyncio.IncompleteReadError:
-            raise _BadWebhookRequest(400, "truncated body")
-    return method, target, headers, body
-
-
-async def handle_webhook(reader, writer):
-    """
-    Handle one webhook delivery (see MANAGE_SPEC 2.6):
-
-      * POST /webhook/<service> (or /<service>); the name must match
-        ^[a-zA-Z0-9_-]{1,64}$. The repo-name fallback (payload repository.name)
-        may still locate the service, but the signature is always verified
-        against THAT service's secret.
-      * X-Hub-Signature-256 = sha256 HMAC of the raw body, constant-time compared.
-        Bad/missing -> 401, service without a secret -> 403 (no detail in the body).
-      * body <= 1 MiB (413), Content-Length validated, whole read bounded by a timeout.
-      * ping -> 200; only push events for the tracked branch update; reply 202
-        immediately and update in the background under the per-service lock.
-      * every delivery for a known service is recorded in webhook_events.
-    """
-    try:
-        try:
-            method, target, headers, body = await asyncio.wait_for(
-                _read_webhook_request(reader), timeout=WEBHOOK_READ_TIMEOUT)
-        except asyncio.TimeoutError:
-            logger.warning("Webhook: timed out reading request")
-            await _http_reply(writer, 408)
-            return
-        except _BadWebhookRequest as e:
-            logger.warning(f"Webhook: rejected malformed request ({e.status})")
-            await _http_reply(writer, e.status)
-            return
-
-        if method != "POST":
-            await _http_reply(writer, 405)
-            return
-
-        import ats_routing
-        status, message = await ats_routing.receive(sys.modules[__name__], target, headers, body)
-        await _http_reply(writer, status, message)
-
-    except ConnectionError:
-        pass                                  # client went away mid-reply
-    except Exception as e:
-        logger.error(f"Webhook error: {sanitize_for_log(e, 300)}")
-        try:
-            await _http_reply(writer, 500)
-        except Exception:
-            pass
-    finally:
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
-
-# ──────────────────────────────────────────────────────────────────────────────
-#   start_webhook_server / run_webhook_listener
-# ──────────────────────────────────────────────────────────────────────────────
-
-async def start_webhook_server(bind: Optional[str] = None, port: int = WEBHOOK_PORT):
-    """Start background webhook listener (127.0.0.1:9999 unless ATS_WEBHOOK_BIND says otherwise)"""
-    import ats_cluster
-    node = ats_cluster.Store().node()
-    if not node or node["role"] != "local":
-        raise ValueError("Only a configured primary Local can start a webhook receiver")
-    bind = bind or webhook_bind_address()
-    failures = 0
-    while True:
-        try:
-            server = await asyncio.start_server(handle_webhook, bind, port)
-        except OSError as e:
-            # Usually another process on the port (an older ATS still stopping). This used to end the whole daemon - quietly, so
-            # systemd did not start it again - and with it the backups and the monitoring.
-            failures += 1
-            if failures == 1:
-                print_status(f"Webhook listener cannot use {bind}:{port}: {e.strerror or e}. Trying again every {WEBHOOK_BIND_RETRY} seconds.", "error")
-                _webhook_alert(f"Webhooks are not received: port {port} is in use or not available ({e.strerror or e})", True)
-            logger.error(f"Webhook listener cannot use {bind}:{port} (attempt {failures}): {e}")
-            await asyncio.sleep(WEBHOOK_BIND_RETRY)
-            continue
-        _webhook_alert("", False)
-        print_status(f"Webhook Listener active on {bind}:{port}", "success")
-        logger.info(f"Webhook Listener active on {bind}:{port}")
-        if bind not in ("127.0.0.1", "::1", "localhost"):
-            logger.warning(f"Webhook listener is bound to {bind}, not loopback; "
-                           f"requests are still HMAC-authenticated per service")
-        async with server:
-            await server.serve_forever()
-
-WEBHOOK_BIND_RETRY = 15
-
-
-def _webhook_alert(message: str, active: bool) -> None:
-    try:
-        import ats_operations
-        ats_operations.init(sys.modules[__name__])
-        ats_operations.alert(sys.modules[__name__], 'host:webhook', 'SYSTEM', 'webhook', message, active)
-    except Exception as e:
-        logger.debug(f"Webhook alert not recorded: {e}")
-
-
-def print_webhook_setup(name: str) -> None:
-    """Print what the owner must enter on GitHub for this service (URL + secret)."""
-    import ats_cluster
-    node = ats_cluster.Store().node()
-    if node and node["role"] == "global":
-        print("Configure the repository mapping and GitHub webhook on the primary Local; Global has no webhook endpoint.")
-        return
-    info = get_webhook_info(name)
-    if not info:
-        return
-    print(f"\n{C_CYAN}GitHub webhook (Settings -> Webhooks -> Add webhook):{C_RESET}")
-    print(f"  {C_BOLD}Payload URL:{C_RESET}   {info['url']}")
-    print(f"  {C_BOLD}Content type:{C_RESET}  application/json")
-    print(f"  {C_BOLD}Secret:{C_RESET}        {info['secret']}")
-    print(f"  {C_BOLD}Events:{C_RESET}        Just the push event (updates run for branch '{info['branch']}')")
-    print(f"  {C_YELLOW}Keep the secret private; rotate it from Service Operations -> Webhook.{C_RESET}")
-
-def manage_webhook_menu(name: str):
-    """Interactive: show this service's webhook URL + secret, rotate the secret, toggle auto-update."""
-    while True:
-        info = get_webhook_info(name)
-        if not info:
-            print_status("Service not found", "error")
-            return
-        print_header()
-        print(f"{C_CYAN}{C_BOLD}═══ WEBHOOK: {name} ═══{C_RESET}\n")
-        print(f"  {C_BOLD}Payload URL:{C_RESET}   {info['url']}")
-        print(f"  {C_BOLD}Content type:{C_RESET}  application/json")
-        print(f"  {C_BOLD}Secret:{C_RESET}        {info['secret'] or '(none - rotate to generate one)'}")
-        print(f"  {C_BOLD}Events:{C_RESET}        Just the push event (branch '{info['branch']}')")
-        print(f"  {C_BOLD}Auto-update:{C_RESET}   {'ON' if info['auto_update'] else 'OFF'}")
-        print(f"  {C_BOLD}Listener:{C_RESET}      {webhook_bind_address()}:{WEBHOOK_PORT}")
-        events = list_webhook_events(name, 5)
-        if events:
-            print(f"\n  {C_BOLD}Recent deliveries:{C_RESET}")
-            for ev in events:
-                print(f"    {str(ev['timestamp'])[:19]}  {(ev['event'] or '-'):<8} {ev['result']:<18} {ev['message'] or ''}")
-        print(f"\n  {C_BOLD}[1]{C_RESET} Rotate secret")
-        print(f"  {C_BOLD}[2]{C_RESET} Turn auto-update {'OFF' if info['auto_update'] else 'ON'}")
-        print(f"  {C_BOLD}[0]{C_RESET} Back\n")
-
-        choice = input(f"  {C_BOLD}Select:{C_RESET} ").strip()
-        if choice == "0" or not choice:
-            return
-        try:
-            if choice == "1":
-                if input(f"  {C_RED}Rotate secret? GitHub must be updated afterwards (yes/no):{C_RESET} ").strip().lower() == "yes":
-                    rotate_webhook_secret(name)
-                    print_status("Secret rotated - update it in the GitHub webhook settings.", "success")
-                    time.sleep(1)
-            elif choice == "2":
-                set_auto_update(name, not info['auto_update'])
-        except Exception as e:
-            print_status(f"Failed: {e}", "error")
-            input(f"\n{C_CYAN}Press Enter to continue...{C_RESET}")
-
-async def run_webhook_listener():
-    """Menu wrapper to start listener with Cloudflare tunnel auto-config"""
-    print_header()
-    from ats_server_cli import ensure_startup_configuration
-    node = ensure_startup_configuration(interactive=sys.stdin.isatty(), cloudflare_config=CLOUDFLARE_CONFIG)
-    if node['role'] == 'global':
-        print_status('Global servers use the primary Local webhook receiver; no local listener is started.', 'info')
-        return
-    webhook_domain = node['webhook']
-    print_status('Configure and validate the Cloudflare route manually; ATS will not overwrite it.', 'info')
-    print(f"  → Public URL: {C_CYAN}https://{webhook_domain}{C_RESET}")
-    print(f"  → Listening:  {C_CYAN}{webhook_bind_address()}:{WEBHOOK_PORT}{C_RESET} (local; reached through the tunnel)")
-    print(f"  → Payload:    {C_CYAN}application/json{C_RESET}")
-    print(f"  → Auth:       {C_CYAN}X-Hub-Signature-256 with the per-service secret below{C_RESET}")
-
-    services = db.query("SELECT name FROM services ORDER BY name", fetch_all=True)
-    if services:
-        print(f"\n  {C_BOLD}Per-service GitHub settings (Payload URL / Secret):{C_RESET}")
-        for s in services:
-            info = get_webhook_info(s['name'])
-            if info:
-                print(f"  {C_CYAN}{info['name']}{C_RESET}")
-                print(f"    URL:    {info['url']}")
-                print(f"    Secret: {info['secret'] or '(none)'}")
-    print(f"\n{C_YELLOW}Listener is now running in the background.{C_RESET}")
-
-    if not hasattr(run_webhook_listener, "started"):
-        _daemon_task(start_webhook_server())
-        run_webhook_listener.started = True
-    else:
-        print_status("Listener already running.", "info")
-
-    loop = asyncio.get_running_loop()                    # FIX: was get_event_loop()
-    await loop.run_in_executor(
-        None,
-        lambda: input(f"\n{C_CYAN}Press Enter to return to main menu...{C_RESET}")
-    )
-
 # ==============================================================================
 #   SERVICE LISTING / MANAGEMENT
 # ==============================================================================
@@ -4373,7 +4029,7 @@ async def manage_service(name: str, svc: dict):          # FIX: was floating orp
     print("  5. Reinstall dependencies (pip install -r requirements.txt)")
     print("  6. View systemd status")
     print("  7. View resource usage")
-    print("  10. Webhook URL / secret (view, rotate)")
+    print("  10. Automatic updates on a push: on or off")
     print("  0. Cancel")
 
     loop = asyncio.get_running_loop()                    # FIX: needed for all input() calls
@@ -7555,7 +7211,7 @@ async def mainmenu():
             print(menu_row("9", "View Database", "10", "Database Cleanup"))
             print(menu_row("11", "Update Database", "", ""))
             print(menu_row("12", "Server Configuration", "D", "System Diagnostics"))
-            print(menu_row("G", "Global Operations", "W", "Webhook Listener"))
+            print(menu_row("G", "Global Operations", "", ""))
             print(menu_row("T", "Cloudflare Tunnels", "B", "Databases"))
             print(f"{C_CYAN}╠{'═' * W}╩{'═' * W}╣{C_RESET}")
             print(menu_single_row("[ 0 ]", "Exit ATS"))
@@ -7594,8 +7250,6 @@ async def mainmenu():
                 await run_diagnostics()
             elif choice == "g":
                 await global_operations()
-            elif choice == "w":
-                await run_webhook_listener()
             elif choice == "t":
                 import ats_tunnels
                 await asyncio.to_thread(ats_tunnels.menu, sys.modules[__name__])
@@ -7644,7 +7298,7 @@ def _daemon_task(coroutine):
 
 
 async def run_daemon():
-    """Run ATS in background mode (Scheduler + Webhook Listener)"""
+    """Run ATS in background mode: schedules, and the connection to the Monitor this server joined"""
     from ats_server_cli import ensure_startup_configuration
     ensure_startup_configuration(interactive=False)
     print_header()
@@ -7675,14 +7329,12 @@ async def run_daemon():
         agent = ats_agent.start(registry)                       # outbound connection to the Monitor this server joined
         if agent:
             print(f"{C_CYAN}→ Monitor connection:   {ats_agent.monitor(registry)['url']}{C_RESET}")
-        if not node.get('domain'):
-            await asyncio.Event().wait()                        # joined by outbound connection only: no inbound listener
-            return
-        await asyncio.to_thread(ats_remote.serve, ats_cluster.Store(), int(os.environ.get('ATS_REMOTE_PORT', '9997')))
+        import ats_address
+        await ats_address.serve(ats_cluster.Store(), int(os.environ.get('ATS_REMOTE_PORT', '9997')))      # runs forever
         return
     # Tunnel configuration is an explicit operator task, never a daemon side effect.
     print(f"{C_CYAN}→ Auto-Backup Scheduler: ACTIVE{C_RESET}")
-    print(f"{C_CYAN}→ Webhook Listener:     ACTIVE ({webhook_bind_address()}:{WEBHOOK_PORT}){C_RESET}")
+    print(f"{C_YELLOW}→ This server is still a primary Local and receives pushes itself. Move to a Monitor in Docker: docs/global-only.md{C_RESET}")
     
     _daemon_task(ats_fleet.worker(registry, DB_FILE))             # watch the Globals and alert on change
     import ats_routing
@@ -7695,7 +7347,8 @@ async def run_daemon():
     _daemon_task(auto_backup_scheduler())
     import ats_ai_access
     _daemon_task(ats_ai_access.serve(sys.modules[__name__], registry))       # AI sessions manage services (if allowed)
-    await start_webhook_server() # This runs forever
+    import ats_old_receiver
+    await ats_old_receiver.start(sys.modules[__name__])                      # runs forever
 
 async def run_backup_all():
     """Perform a one-off backup of all services and exit"""

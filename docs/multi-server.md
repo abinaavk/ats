@@ -1,5 +1,9 @@
 # Primary Local and Global servers
 
+> This describes the earlier setup, in which one ATS was the primary Local, ran the Monitor and received the webhooks. It keeps
+> working for a server that is one already. A new server joins a Monitor instead: see [global-only.md](global-only.md), which also
+> says how to move.
+
 The primary Local runs Monitor and the only GitHub webhook receiver. Every Global
 has a stable random identity and an independent 256-bit management key. Requests
 bind the HTTP method, path, exact body hash, destination identity, timestamp and
@@ -36,13 +40,9 @@ An operator with access to the service account or root can read them.
 
 ## Launch-time setup for existing installations
 
-Launching `sudo python3 app.py` interactively now checks Local/Global settings
-before entering the menu or starting workers, including when the older ATS
-configuration already exists. It asks for missing mode, server name and the
-role-specific endpoint. Local setup uses the configured Cloudflare file to check
-hostname conflicts and requires explicit confirmation to reuse an existing route.
-Global setup asks for an HTTPS API origin and automatically exports its private pairing file;
-it never starts a webhook receiver. Invalid input can be corrected immediately.
+Launching `sudo python3 app.py` interactively checks the server settings
+before entering the menu or starting workers. A server without an identity asks
+for the Monitor's address and a join code. Invalid input can be corrected immediately.
 Cancelling setup exits before workers start. Existing valid settings, identities
 and credentials are reused on later launches.
 
@@ -56,6 +56,8 @@ operator actions. A damaged identity/credential must be restored from the privat
 registry rather than silently replaced.
 
 ## Configure Local
+
+Only on a server that is a primary Local already; `--role local` is refused on any other.
 
 ```sh
 python3 app.py server configure --role local --name 'Primary Local' \
@@ -265,7 +267,7 @@ A delivery is checked in this order: the request is well formed, the repository 
 
 Both of GitHub's content types work (`application/json`, and the form-encoded default); the signature is always over the raw body. The payload URL may end in `/` or carry a query string. Only the headers that matter for security (`Content-Length`, `Content-Type`, `Host`, `X-Hub-Signature-256`, `X-GitHub-Event`, `X-GitHub-Delivery`, `Transfer-Encoding`) may not repeat.
 
-Rotating a Local service's secret (Manage → the service → Git and webhook, or the CLI menu) changes the mapping's secret with it, so the new secret is the one to paste into GitHub. Delivery records are kept for 30 days for duplicate protection and hold only the few fields processing needs, never the secret or the full push payload.
+Rotating a Local service's secret (Manage → the service → Git and webhook) changes the mapping's secret with it, so the new secret is the one to paste into GitHub. Delivery records are kept for 30 days for duplicate protection and hold only the few fields processing needs, never the secret or the full push payload.
 
 ## Selection and long operations
 

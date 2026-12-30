@@ -22,9 +22,10 @@ def service(a,args):
 
 
 def webhook_host(a):
-    from ats_cluster import Store
-    node = Store().node()
-    return node["webhook"] if node and node["role"] == "local" else ("" if node else "webhook."+a.MAIN_DOMAIN)
+    """The host an older setup's primary Local receives pushes at; '' everywhere else, where the Monitor receives them."""
+    import ats_old_receiver
+    node = ats_old_receiver.local()
+    return node['webhook'] if node else ''
 
 
 def settings(a):
@@ -34,7 +35,7 @@ def settings(a):
     defaults.update(cfg.get('defaults') or {})
     return dict(storage_root=cfg.get('default_storage',a.DEFAULT_STORAGE),domains=cfg.get('domains') or [main],main_domain=main,
                 defaults=defaults,cloudflare_config=cfg.get('cloudflare_config',a.CLOUDFLARE_CONFIG),cloudflared_service=cfg.get('cloudflared_service',a.CLOUDFLARED_SERVICE),
-                service_user=a.SERVICE_USER,ats_home=a.ATS_HOME,webhook={'domain':webhook_host(a),'port':a.WEBHOOK_PORT},gdrive={'remote':a.GDRIVE_REMOTE,'retention_days':a.GDRIVE_RETENTION_DAYS},limits=LIMITS)
+                service_user=a.SERVICE_USER,ats_home=a.ATS_HOME,webhook={'domain':webhook_host(a),'port':9999 if webhook_host(a) else None},gdrive={'remote':a.GDRIVE_REMOTE,'retention_days':a.GDRIVE_RETENTION_DAYS},limits=LIMITS)
 
 
 def set_settings(a,args):
@@ -116,7 +117,8 @@ def detail(a,s):
     result['backups']={'count':backup['n'],'last':backup['last']}
     mode=s.get('database_mode') or 'local'
     result['database']={'mode':mode,'path':runtime.paths(a,s)[1] if mode=='local' else None}
-    result['webhook']=dict(a.get_webhook_info(s['name']),last_events=a.list_webhook_events(s['name'],20))
+    import ats_old_receiver
+    result['webhook']={**pushes(a,s),'url':'','secret':'',**ats_old_receiver.info(a,s['name'])}
     result['env']=read_env(a,s)
     result['docker']={'image':'ats-'+s['name']+':latest','container':'ats-'+s['name'],'container_port':s.get('container_port') or 8000} if s['runtime']=='docker' else None
     cfg=settings(a);result['defaults']=cfg['defaults'];result['limits']=LIMITS
@@ -126,21 +128,26 @@ def detail(a,s):
     return result
 
 
+def pushes(a,s):
+    """What pushes did to a service here: the last ones, and whether they update it."""
+    return {'name':s['name'],'branch':s.get('branch') or 'main','auto_update':bool(s.get('auto_update',1)),'last_events':a.list_webhook_events(s['name'],20)}
+
+
 def webhook(a,args):
-    cfg=settings(a);host=cfg['webhook']['domain'];entries=routes(a)
-    if not host:
+    import ats_old_receiver as old
+    node=old.local();s=service(a,args) if args.get('name') else None
+    if not node:
+        # The Monitor receives the pushes; it knows the address, the secret and the mapping.
         result={'listener':{'url':'','port':None,'bind':'','active':False,'route_present':False,'centralized':True}}
-        if args.get('name'):
-            s=service(a,args);result['service']=dict(a.get_webhook_info(s['name']),last_events=a.list_webhook_events(s['name'],20))
-            result['service']['secret']=''
+        if s:result['service']=dict(pushes(a,s),url='',secret='')
         return result
-    result={'listener':{'url':'https://'+host,'port':a.WEBHOOK_PORT,'bind':a.webhook_bind_address(),'active':a.check_port_listening(a.WEBHOOK_PORT),'route_present':any(r.get('hostname')==host for r in entries)}}
-    if args.get('name'):
-        s=service(a,args);result['service']=dict(a.get_webhook_info(s['name']),last_events=a.list_webhook_events(s['name'],20))
+    host=node['webhook'];result={'listener':{'url':'https://'+host,'port':old.PORT,'bind':old.bind_address(),'active':a.check_port_listening(old.PORT),'route_present':any(r.get('hostname')==host for r in routes(a))}}
+    if s:
+        result['service']=dict(pushes(a,s),**old.info(a,s['name']))
         # The central receiver only accepts deliveries for an explicit mapping; say whether this service has one.
         try:
             import ats_cluster
-            store=ats_cluster.Store();node=store.node()
+            store=ats_cluster.Store()
             with store.db() as db:
                 row=db.execute('SELECT repository,secret FROM routes WHERE server_id=? AND service=?',(node['id'],s['name'])).fetchone()
             result['service'].update(mapped=bool(row),mapped_repository=row['repository'] if row else None)
@@ -515,8 +522,13 @@ def run(a,op,args):
                 for key in ('auto_update','rotate_secret'):
                     if key in args and not isinstance(args[key],bool):raise ValueError(key+' must be boolean')
                 if 'auto_update' in args:a.set_auto_update(s['name'],args['auto_update'])
-                if args.get('rotate_secret'):a.rotate_webhook_secret(s['name'])
+                if args.get('rotate_secret'):
+                    import ats_old_receiver
+                    ats_old_receiver.rotate_secret(a,s['name'])
         return webhook(a,args)
+    if op=='push.heads':
+        import ats_pushes
+        return ats_pushes.heads(a,args)
     if op=='repo.inspect':
         import ats_inspect
         name=a.validate_service_name(args['name']) if args.get('name') else None

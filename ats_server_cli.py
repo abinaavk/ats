@@ -17,7 +17,7 @@ from ats_cluster import Store
 
 def _main():
     parser = argparse.ArgumentParser(description='ATS multi-server configuration (signed HTTPS management and automatic Global setup)')
-    parser.add_argument('action', choices=['configure', 'show', 'export', 'rotate', 'serve', 'map', 'unmap', 'pair', 'disconnect', 'reconnect', 'revoke', 'tunnel', 'service', 'adapter', 'setup', 'replace-credentials', 'doctor', 'pair-code', 'rotate-global', 'backup', 'backups', 'restore', 'backup-push', 'backup-fetch', 'join', 'leave', 'monitor', 'convert-to-global'])
+    parser.add_argument('action', choices=['configure', 'show', 'export', 'rotate', 'serve', 'map', 'unmap', 'pair', 'disconnect', 'reconnect', 'revoke', 'tunnel', 'service', 'adapter', 'setup', 'replace-credentials', 'doctor', 'pair-code', 'rotate-global', 'backup', 'backups', 'restore', 'backup-push', 'backup-fetch', 'join', 'leave', 'monitor', 'convert-to-global', 'address'])
     parser.add_argument('--monitor', help='join: the Monitor\'s HTTPS address')
     parser.add_argument('--role', choices=['local', 'global'])
     parser.add_argument('--name')
@@ -44,7 +44,10 @@ def _main():
     parser.add_argument('--generate-secret', action='store_true', help='map: create a fresh webhook secret and show it once')
     parser.add_argument('--replace-mapping', action='store_true')
     parser.add_argument('--json', action='store_true', help='doctor: machine-readable output')
-    parser.add_argument('--domain', help='pair: the Global\'s HTTPS address, used with --code')
+    parser.add_argument('--domain', help='address, join: this server\'s own address, for example gaiaserver.example.com. pair: the Global\'s HTTPS address, used with --code')
+    parser.add_argument('--remove', action='store_true', help='address: this server has no address of its own')
+    parser.add_argument('--first', action='store_true', help='address: give this server <its name>.<main domain>, unless it has one')
+    parser.add_argument('--no-address', action='store_true', help='join: do not give this server an address of its own')
     parser.add_argument('--code', help='pair: a one-time pairing code made with "server pair-code" on that Global')
     parser.add_argument('--minutes', type=int, help='pair-code: how long the code works (default 10)')
     parser.add_argument('--output', help='backup: write the backup to this new file (default: the registry-backups directory)')
@@ -78,7 +81,7 @@ def _main():
     if args.action == 'join' and not args.monitor:
         parser.error('join requires --monitor, and --code unless the Monitor already has this server (make the code in the Monitor: Settings → Servers → Add a server)')
     store = Store()
-    if args.action in ('join', 'leave', 'monitor', 'convert-to-global'):
+    if args.action in ('join', 'leave', 'monitor', 'convert-to-global', 'address'):
         return monitor_command(store, args, parser)
     if args.action == 'configure':
         try:
@@ -178,6 +181,13 @@ def monitor_command(store, args, parser):
             parser.error('Join failed: ' + str(exc))
         print(f"Joined the Monitor {saved['name']} at {saved['url']}. Restart the ATS daemon to connect "
               "(sudo systemctl restart ats), then this server appears in the Monitor.")
+        if args.no_address:
+            pass
+        elif args.domain:
+            import ats_address
+            print('\n'.join([f'Its address is {args.domain}.', *ats_address.change(_runtime(), store, args.domain)]))
+        else:
+            print(first_address(store))
         problem = ats_adapter.problem() if ats_adapter.included(ats_adapter.path()) else None
         if problem:
             print('One thing is missing: ' + problem + '.')
@@ -191,6 +201,17 @@ def monitor_command(store, args, parser):
             return
         ats_agent.leave(store)
         print('Monitor forgotten. Remove this server in the Monitor too, then restart the ATS daemon.')
+    elif args.action == 'address':
+        import ats_address
+        if bool(args.domain) + bool(args.remove) + bool(args.first) > 1:
+            parser.error('Pass one of --domain, --first and --remove')
+        if args.first:
+            print(ats_address.first(_runtime(), store))
+            return
+        if args.domain or args.remove:
+            for note in ats_address.change(_runtime(), store, args.domain if args.domain else None):
+                print(note)
+        print(json.dumps(ats_address.report(store)))
     elif args.action == 'monitor':
         node = store.node() or {}
         target = ats_agent.monitor(store)
@@ -202,14 +223,34 @@ def monitor_command(store, args, parser):
             parser.error('Only the primary Local can be converted')
         if not args.yes:
             print('This turns the primary Local into a Global with the same ID, so the Monitor manages it like every other '
-                  'server. The webhook receiver on this server stops when the daemon does: have ats-webhook joined to the Monitor and '
-                  'ready to take its place. Paired servers and mappings stay in this registry for the Monitor\'s "migrate" command.')
+                  'server. It stops receiving pushes: the Monitor has to be ready to receive them. Moving the Monitor into Docker does all of '
+                  'this in the right order (docs/docker.md in ats-monitor, "sudo python3 docker/move.py join").')
             if not sys.stdin.isatty() or input('Convert now? [y/N] ').strip().lower() != 'y':
                 print('Nothing changed.')
                 return
         node = store.convert_to_global(args.api_domain)
         print(f"{node['name']} is now a Global (ID {node['id']}). Next: make a join code in the Monitor and run "
               "\"server join --monitor URL --code CODE\" here, then restart the ATS daemon.")
+
+
+def _runtime():
+    """The running ATS (its settings, database and tunnel), loaded only by the commands that need it."""
+    main = sys.modules.get('__main__')
+    if hasattr(main, 'CloudflareManager'):
+        return main                                     # called from ATS's own menu
+    if not ats_settings().get('main_domain'):           # importing app.py would start the first-run questions
+        raise ValueError('ATS is not set up here yet (sudo python3 app.py).')
+    import app
+    return app
+
+
+def first_address(store):
+    """One line about the address a server gets when it joins. Joining never fails over it."""
+    import ats_address
+    try:
+        return ats_address.first(_runtime(), store)
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        return f'It has no address of its own yet: {exc} Later: sudo python3 app.py server address --domain NAME.YOUR-DOMAIN'
 
 
 def main():
@@ -220,6 +261,22 @@ def main():
         raise SystemExit(1) from None
 
 
+NO_LOCAL = ('A server no longer becomes a primary Local. Set up a Monitor in Docker (github.com/abinaavk/ats-monitor, docs/docker.md), '
+            'then join it here: server join --monitor https://monitor.example.com --code CODE')
+
+
+def join_interactive(store):
+    """The first start of a new server: which Monitor manages it? The code is typed here and works once."""
+    import ats_agent
+    print('This server is managed from an ATS Monitor. Make a code there: Settings, Servers, Add a server.')
+    origin = input('Monitor address (https://...): ').strip()
+    code = input('Join code: ').strip()
+    label = input('Name of this server (Enter for its hostname): ').strip() or None
+    saved = ats_agent.join(store, origin, code, name=label)
+    print(f"Joined {saved['name']} at {saved['url']}.")
+    print(first_address(store))
+
+
 def configure(store, args, interactive):
     """Shared setup for explicit configuration and launch-time upgrade checks."""
     if getattr(args, 'apply', False) and args.role == 'local':
@@ -227,6 +284,8 @@ def configure(store, args, interactive):
     role = args.role or (input('Role (local/global): ').strip() if interactive else None)
     if getattr(args, 'apply', False) and role != 'global':
         raise ValueError('--apply is only supported for Global setup')
+    if role == 'local' and (store.node() or {}).get('role') != 'local':
+        raise ValueError(NO_LOCAL)
     label = args.name or (input('Server name: ').strip() if interactive else None)
     origin = args.api_domain
     host = args.webhook_host
@@ -515,7 +574,7 @@ def configuration_issues(node, outbound=False):
     from ats_cluster import domain, name, ID
     issues = []
     if not node:
-        return ['Local/Global mode, server name and endpoint']
+        return ['this server has not joined a Monitor yet']
     if not ID.fullmatch(node.get('id') or ''):
         issues.append('server identity (restore the private cluster registry)')
     if not re.fullmatch('[0-9a-f]{64}', node.get('secret') or ''):
@@ -552,10 +611,18 @@ def ensure_startup_configuration(*, interactive, cloudflare_config=None, store=N
             return node
         detail = 'ATS setup incomplete: ' + ', '.join(issues)
         if not interactive:
-            raise ValueError(detail + '. Run sudo python3 app.py interactively once, '
-                             'or use python3 app.py server configure with explicit settings; '
+            raise ValueError(detail + '. Join a Monitor: sudo python3 app.py server join --monitor https://monitor.example.com --code CODE '
+                             '(Settings, Servers, Add a server makes the code); '
                              'use the same ATS_CONFIG_FILE and ATS_CLUSTER_DB as the service.')
         print(detail)
+        if not node:
+            try:
+                join_interactive(store)
+            except (EOFError, KeyboardInterrupt):
+                raise ValueError('ATS setup cancelled; no background services were started') from None
+            except (ValueError, OSError) as exc:
+                print('This server has not joined: ' + str(exc))
+            continue
         # Do not invent a replacement for a damaged identity or credential.
         if node and (any('restore the private' in issue for issue in issues) or
                      node.get('role') not in ('local', 'global')):
@@ -855,9 +922,9 @@ def menu(store=None, ui=None):
         for label, value in (
                 ('Server', node.get('name', 'Not configured')),
                 ('Role', node.get('role', 'Not configured').title()),
-                ('Endpoint', node.get('domain') or node.get('webhook') or 'Not configured')):
+                ('Address', node.get('domain') or node.get('webhook') or 'None')):
             print(f'  {bold}{label + ":":<15}{reset} {value}')
-        if node.get('role') == 'global':
+        if node.get('role') == 'global' and not joined_monitor(store):
             print(f'  {bold}{"Pairing file:":<15}{reset} {default_pairing_path()}')
         print()
         options = (
@@ -867,9 +934,11 @@ def menu(store=None, ui=None):
                 ('7', 'Reconnect Global'), ('8', 'Revoke Global'),
                 ('9', 'Check Global API tunnel route'), ('10', 'Preview automatic startup service'),
                 ('11', 'Set up Global API service and tunnel'), ('12', 'Update saved Global ID / passkey'),
-                ('13', 'Run health check (doctor)'), ('14', 'Create a one-time pairing code'),
+                ('13', 'Run health check (doctor)'), ('14', 'Create a one-time pairing code'), ('17', 'Address of this server'),
                 ('15', 'Pair a Global with a one-time code'), ('16', "Rotate a Global's key from here"), ('0', 'Back'))
-        allowed = {'1', '10', '13', '0'} | ({'2', '3', '9', '11', '14'} if node.get('role') == 'global' else {'4', '5', '6', '7', '8', '12', '15', '16'})
+        joined = joined_monitor(store)
+        allowed = {'10', '13', '0'} | ({'17'} if joined else {'1', '17', '2', '3', '9', '11', '14'} if node.get('role') == 'global' else
+                                       {'1', '4', '5', '6', '7', '8', '12', '15', '16'})
         for number, label in options:
             if number not in allowed:
                 continue
@@ -888,6 +957,10 @@ def menu(store=None, ui=None):
                 if input('Apply this service/tunnel setup and restart affected services? [yes/NO] ') == 'yes':
                     args.apply = True
                     setup_global(store, args)
+            elif choice == '17':
+                import ats_address
+                for line in ats_address.menu(ui or _runtime(), store):
+                    status(line)
             elif choice == '14':
                 code, expires = store.make_pair_code(10)
                 print_pair_code(store, code, expires)

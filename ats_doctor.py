@@ -77,9 +77,10 @@ def registry_checks(report, store):
 def check_local(report, store, node):
     issues = cli.configuration_issues(node, outbound=cli.joined_monitor(store))
     if issues:
-        report.add(FAIL, 'Local configuration', ', '.join(issues), 'run: sudo python3 app.py server configure --role local')
+        report.add(FAIL, 'Local configuration', ', '.join(issues), 'run: sudo python3 app.py once, and answer what it asks')
         return
-    report.add(OK, 'Local identity', f"{node['name']} ({node['id'][:8]}…), webhook host {node['webhook']}")
+    report.add(WARN, 'Local identity', f"{node['name']} ({node['id'][:8]}…) is still a primary Local and receives pushes itself, at {node['webhook']}",
+               'move its Monitor into Docker, which then receives every push: docs/docker.md in ats-monitor')
     globals_ = [s for s in store.servers() if not s['local']]
     if not globals_:
         report.add(WARN, 'Global servers', 'none paired yet', 'on a Global run "server export", then pair its file in Monitor → Settings → Servers')

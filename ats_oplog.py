@@ -46,7 +46,7 @@ SYSTEM = {'kind': 'system', 'name': 'ATS', 'via': 'daemon'}
 
 # Operations that only look. The Monitor's pages ask for these all the time.
 READS = {'services.list', 'services.get', 'services.status_text', 'services.logs', 'services.resources', 'settings.get', 'system.dependencies',
-         'docker.info', 'domains.check', 'ports.suggest', 'webhook.get', 'repo.inspect', 'backups.list', 'backups.read', 'operations.get',
+         'docker.info', 'domains.check', 'ports.suggest', 'webhook.get', 'push.heads', 'repo.inspect', 'backups.list', 'backups.read', 'operations.get',
          'cloudflare.status', 'cloudflare.config.get', 'cloudflare.config.backups', 'cloudflare.dns.get', 'cloudflare.dns.check', 'tunnels.list',
          'tunnels.get', 'cloudflare.accounts.list', 'cloudflare.accounts.check', 'databases.list', 'databases.backups', 'databases.backup.read',
          'databases.where', 'balance.status', 'balance.check', 'ats.local_state', 'log.list', 'log.settings', 'log.export', 'operations.collect'}

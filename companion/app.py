@@ -71,6 +71,8 @@ import mcp_server
 app.register_blueprint(mcp_server.bp)
 import github_api
 app.register_blueprint(github_api.bp)
+import push_api          # pushes from GitHub, Forgejo and Gitea arrive here
+app.register_blueprint(push_api.bp)
 import git_hosts
 app.register_blueprint(git_hosts.bp)
 import cloudflare_central

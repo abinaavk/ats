@@ -103,6 +103,7 @@ class HostTests(base.AppTestCase):
 
     def test_the_webhook_listener_waits_for_its_port_and_says_so(self):
         import ats_cluster
+        import ats_old_receiver
         import ats_operations
         holder = socket.socket()
         holder.bind(('127.0.0.1', 0))
@@ -111,7 +112,7 @@ class HostTests(base.AppTestCase):
         alerts = lambda: [x for x in ats_operations.get(self.app, {})['alerts'] if x['kind'] == 'webhook' and x['active']]
 
         async def scenario():
-            task = asyncio.create_task(self.app.start_webhook_server('127.0.0.1', port))
+            task = asyncio.create_task(ats_old_receiver.start(self.app, '127.0.0.1', port))
             await asyncio.sleep(0.3)
             self.assertFalse(task.done())
             self.assertIn('not received', alerts()[0]['message'])
@@ -127,7 +128,7 @@ class HostTests(base.AppTestCase):
                 self.fail('the listener never started')
             self.assertEqual(alerts(), [])
             task.cancel()
-        with mock.patch.object(ats_cluster.Store, 'node', lambda *_: {'role': 'local'}), mock.patch.object(self.app, 'WEBHOOK_BIND_RETRY', 0.1):
+        with mock.patch.object(ats_cluster.Store, 'node', lambda *_: {'role': 'local'}), mock.patch.object(ats_old_receiver, 'BIND_RETRY', 0.1):
             asyncio.run(scenario())
 
 

@@ -1,6 +1,6 @@
 # Persistent ATS Local and Global startup
 
-Interactive CLI use ends when its terminal closes. The Global control listener belongs to the persistent `app.py --daemon` process, alongside its operation worker and backup scheduler. Its loopback port is `ATS_REMOTE_PORT`, default 9997. Local uses the same daemon entry for its webhook receiver.
+Interactive CLI use ends when its terminal closes. The Global control listener belongs to the persistent `app.py --daemon` process, alongside its operation worker and backup scheduler. Its loopback port is `ATS_REMOTE_PORT`, default 9997. A primary Local of an earlier setup receives pushes in the same daemon until it moves; no other server does.
 
 From the existing ATS checkout and Python environment, preserving the host's `ATS_CONFIG_FILE`, `ATS_CLUSTER_DB`, `ATS_INSTANCE`, and `ATS_MONITOR_ADAPTER`, preview a unit:
 

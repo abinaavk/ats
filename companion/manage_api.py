@@ -962,6 +962,15 @@ def webhook_set(name):
     return _sync('webhook.set', args)
 
 
+@bp.route('/pushes/heads', methods=['GET'])
+def push_heads():
+    """The newest commit on the branch each named service follows, and whether this server has it (the Monitor looks for missed pushes)."""
+    names = [_name(n) for n in request.args.get('names', '').split(',') if n]
+    if not 1 <= len(names) <= 10:
+        raise ApiError('name 1 to 10 services')
+    return _sync('push.heads', {'names': names}, timeout=60)
+
+
 @bp.route('/services/<name>/webhook/test', methods=['POST'])
 def webhook_test(name):
     name = _name(name)

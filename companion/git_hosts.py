@@ -6,9 +6,9 @@ GitHub stays the default and keeps its own connection (github_api.py, OAuth devi
     (scopes: read:user, read:repository, write:repository for webhooks and deploy keys). Several hosts can be added.
   * parse(): one place that understands every way people paste a repository: https://host/owner/name(.git),
     git@host:owner/name(.git) and ssh://git@host[:port]/owner/name(.git).
-  * add_webhook(): adds the push webhook for a service to its repository, pointing at this Monitor's ats-webhook receiver,
+  * add_webhook(): adds the push webhook for a service to its repository, pointing at this Monitor (push_api.py),
     with the per-repository secret the Monitor's routing table checks. It is idempotent: an existing hook with the same
-    URL is updated, never duplicated.
+    URL, or with an address an earlier setup used, is updated, never duplicated.
   * add_deploy_key(): adds a read-only deploy key (a server's public key) to a repository.
 
 Where tokens live and what never happens, as for GitHub (each is tested):
@@ -260,19 +260,53 @@ def _target(repo):
     return h['base_url'] + '/api/v1/repos/' + repo['repository'], h['token'], 'token', KINDS[h['kind']]
 
 
-def add_webhook(repo_url, hook_url, secret):
-    """Make sure the repository has exactly one push webhook to hook_url with this secret. Returns {created|updated, id}."""
+def _hooks(repo):
+    """The webhooks of a repository: (api base, token, auth style, label, list)."""
+    api, token, auth, label = _target(repo)
+    found = []
+    for page in range(1, 11):
+        status, chunk = _http('GET', api + '/hooks?' + urllib.parse.urlencode({'per_page': 100, 'limit': 50, 'page': page}), token, auth=auth)
+        chunk = _check(status, chunk, label)
+        found += [h for h in chunk or [] if isinstance(h, dict)]
+        if len(chunk or []) < 50:
+            break
+    return api, token, auth, label, found
+
+
+def _calls(hook, address):
+    """Whether a webhook on a repository calls this address, with or without the service's name behind it."""
+    url = str((hook.get('config') or {}).get('url') or hook.get('url') or '').rstrip('/')
+    return url == address or bool(re.fullmatch(re.escape(address) + '/[A-Za-z0-9_-]{1,64}', url))
+
+
+def _ours(hooks, addresses):
+    """The webhook that calls one of our addresses, the first address first."""
+    return next((h for a in addresses for h in hooks if _calls(h, a)), None)
+
+
+def webhook_state(repo_url, addresses):
+    """'right': an active webhook calls the first address. 'old': one calls another of them. 'off': it is there and turned off. 'missing'."""
+    *_, hooks = _hooks(parse(repo_url))
+    hook = _ours(hooks, addresses)
+    if not hook:
+        return 'missing'
+    if hook.get('active') is False:
+        return 'off'
+    return 'right' if _calls(hook, addresses[0]) else 'old'
+
+
+def add_webhook(repo_url, hook_url, secret, also=()):
+    """Make sure the repository has exactly one push webhook of ours, to hook_url, with this secret. One that calls an address in
+    `also` (an earlier setup's) is moved. Returns {created|updated, id}."""
     repo = parse(repo_url)
     u = urllib.parse.urlsplit(hook_url or '')
     if u.scheme != 'https' or not u.hostname or u.username or u.query or u.fragment:
         raise GitError('The webhook address must be https', 'validation')
     if not isinstance(secret, str) or not re.fullmatch('[0-9a-f]{64}', secret):
         raise GitError('A 32-byte hex webhook secret is required', 'validation')
-    api, token, auth, label = _target(repo)
-    status, hooks = _http('GET', api + '/hooks', token, auth=auth)
-    hooks = _check(status, hooks, label)
+    api, token, auth, label, hooks = _hooks(repo)
     config = {'url': hook_url, 'content_type': 'json', 'secret': secret}
-    existing = next((h for h in hooks or [] if isinstance(h, dict) and (h.get('config') or {}).get('url') == hook_url), None)
+    existing = _ours(hooks, [hook_url, *also])
     if auth == 'bearer':
         body = {'name': 'web', 'active': True, 'events': ['push'], 'config': dict(config, insecure_ssl='0')}
     else:
@@ -307,15 +341,13 @@ def add_deploy_key(repo_url, title, public_key):
     return {'created': True, 'id': (out or {}).get('id'), 'repository': repo['full_name']}
 
 
-def hook_address():
-    """This Monitor's public webhook address: the first ats-webhook receiver with a public host."""
+def hook_addresses():
+    """Where pushes to this Monitor arrive: its address first, then the one an earlier setup used."""
     import cluster_support
+    import push_api
     if not cluster_support.CONTROL:
-        raise GitError('Automatic webhooks need the Monitor in control mode with an ats-webhook receiver', 'unsupported', 409)
-    for r in cluster_support.registry().receivers():
-        if r.get('public_host'):
-            return 'https://%s/webhook' % r['public_host']
-    raise GitError('No ats-webhook receiver has joined yet. Install one first (see Settings → Servers).', 'not_ready', 409)
+        raise GitError('Automatic webhooks need the Monitor in control mode', 'unsupported', 409)
+    return push_api.addresses(cluster_support.registry().node())
 
 
 def connect_service(repo_url, server_id, service, branch):
@@ -324,7 +356,7 @@ def connect_service(repo_url, server_id, service, branch):
     import cluster_support
     repo = parse(repo_url)
     store = cluster_support.registry()
-    hook = hook_address()
+    hook, *also = hook_addresses()
     full = repo['repository'].lower()              # what the host calls it in a push: never with the path the host itself lives under
     with store.db() as db:
         row = db.execute('SELECT * FROM routes WHERE repository=?', (full,)).fetchone()
@@ -335,7 +367,7 @@ def connect_service(repo_url, server_id, service, branch):
         store.mapping(full, server_id, service, branch, secret, replace=bool(row))
     except (ValueError, LookupError) as e:
         raise GitError(str(e), 'validation') from None
-    result = add_webhook(repo_url, hook, secret)
+    result = add_webhook(repo_url, hook, secret, also=also)
     return dict(result, hook=hook, branch=branch, service=service)
 
 

@@ -16,6 +16,7 @@ import threading
 import time
 
 import ats_github
+import ats_old_receiver
 
 
 def row(a, name):
@@ -406,7 +407,7 @@ def deploy(a, args):
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
             note_data(a, name)
-            return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'tunnel': s.get('tunnel'), 'webhook': {'url': a.webhook_url(name), 'secret': secret},
+            return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'tunnel': s.get('tunnel'), 'webhook': ats_old_receiver.info(a, name) or None,
                     'database': {'mode': s['database_mode'], 'path': database if s['database_mode'] == 'local' else None}}
         except Exception as error:
             # The rollback below deletes the service folder and with it the app's own logs, which hold the real reason
@@ -1598,7 +1599,7 @@ def run(a, op, args):
         if not isinstance(ref, str) or len(ref) > 200 or (commit is not None and (not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40,64}', commit))) \
                 or not isinstance(delivery, str) or (delivery and not re.fullmatch('[A-Za-z0-9_-]{1,100}', delivery)):
             raise ValueError('Invalid delivery')
-        event = a.record_webhook_event(name, 'push', ref, commit, 'accepted', 'Forwarded by the Local webhook receiver', delivery=delivery, signature='verified')
+        event = a.record_webhook_event(name, 'push', ref, commit, 'accepted', 'Sent by the Monitor', delivery=delivery, signature='verified')
         if not s.get('auto_update', 1):
             a.update_webhook_event(event, 'skipped', 'Auto update is turned off for this service')
             log(a, 'Auto update is turned off for this service: the push was recorded, nothing was deployed', 'warn')
@@ -1699,5 +1700,5 @@ def run(a, op, args):
                 raise
             finally:
                 if os.path.isdir(staging): shutil.rmtree(staging)
-        return {'name':name,'url':'https://'+s['domain'],'port':s['port'],'runtime':s['runtime'],'webhook':{'url':a.webhook_url(name),'secret':s['webhook_secret']}}
+        return {'name':name,'url':'https://'+s['domain'],'port':s['port'],'runtime':s['runtime'],'webhook':ats_old_receiver.info(a,name) or None}
     raise a.ServiceOpError('Unsupported operation','unsupported')

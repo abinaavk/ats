@@ -324,6 +324,14 @@ def pair_with_code():
 
 
 # ── webhook mappings ────────────────────────────────────────────────────────
+def hook_address(node):
+    """Where Git hosts send pushes: this Monitor itself in control mode, else the primary Local's receiver (None without one)."""
+    if node['role'] == 'monitor':
+        import push_api
+        return push_api.address()
+    return f"https://{node['webhook']}/webhook" if node.get('webhook') else None
+
+
 def mapping_row(store, repository):
     with store.db() as db:
         row = db.execute('SELECT * FROM routes WHERE repository=? COLLATE NOCASE', (repository,)).fetchone()
@@ -348,9 +356,7 @@ def create_mapping(sid):
     store.mapping(repository.strip(), sid, service, branch, secret)
     server = store.server(sid)
     security.record('webhook_mapping_created', activity.describe(server['name'], f'{repository.strip().lower()} → {service}'))
-    host = node.get('webhook')
-    return jsonify(ok=True, repository=repository.strip().lower(), secret=secret,
-                   payload_url=f'https://{host}/webhook' if host else None, content_type='application/json',
+    return jsonify(ok=True, repository=repository.strip().lower(), secret=secret, payload_url=hook_address(node), content_type='application/json',
                    events='Just the push event')
 
 
@@ -370,8 +376,8 @@ def _global_service(store, sid, service):
 def _hook(store, node, sid, service):
     with store.db() as db:
         row = db.execute('SELECT repository,branch,secret FROM routes WHERE server_id=? AND service=?', (sid, service)).fetchone()
-    host = node.get('webhook')
-    return {'payload_url': f'https://{host}/webhook/{service}' if host else None, 'mapped': bool(row),
+    where = hook_address(node)
+    return {'payload_url': where and (where if node['role'] == 'monitor' else f'{where}/{service}'), 'mapped': bool(row),
             'repository': row['repository'] if row else None, 'branch': row['branch'] if row else None,
             'secret': row['secret'] if row else None}
 
@@ -474,13 +480,15 @@ def test_mapping(owner, name):
         return 'The signature, repository and destination all match the mapping.'
 
     def public():
-        if not node.get('webhook'):
+        where = hook_address(node)
+        if not where:
             raise ValueError('This Local has no webhook host configured.')
-        status = offload(deliver, f"https://{node['webhook']}/webhook", headers, payload)
+        status = offload(deliver, where, headers, payload)
         if status != 200:
-            raise ValueError(f"https://{node['webhook']}/webhook answered HTTP {status}; GitHub's deliveries would fail the same way. "
-                             'Check the tunnel route for the webhook host and that ATS is running.')
-        return f"https://{node['webhook']}/webhook answered 200."
+            raise ValueError(f"{where} answered HTTP {status}; GitHub's deliveries would fail the same way. " +
+                             ('Something in front of the Monitor (a Cloudflare Access page or bot protection) has to let /webhook through.'
+                              if node['role'] == 'monitor' else 'Check the tunnel route for the webhook host and that ATS is running.'))
+        return f'{where} answered 200.'
 
     target = store.server(row['server_id'])
 

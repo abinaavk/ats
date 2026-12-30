@@ -179,12 +179,10 @@ class MappedStatusTests(unittest.TestCase):
         mapping_secret = secrets.token_hex(32)
         store.mapping('Owner/Site', local, 'site', 'main', mapping_secret)
         a = MagicMock()
-        a.WEBHOOK_PORT = 9999
-        a.webhook_bind_address.return_value = '127.0.0.1'
         a.check_port_listening.return_value = True
-        a.get_webhook_info.return_value = {'url': 'https://hooks.example.com/webhook/x', 'secret': 's', 'branch': 'main', 'auto_update': True}
+        a.db.query.return_value = {'webhook_secret': 's'}
         a.list_webhook_events.return_value = []
-        with patch.object(ats_api, 'settings', return_value={'webhook': {'domain': 'hooks.example.com'}}), patch.object(ats_api, 'routes', return_value=[]):
+        with patch.object(ats_api, 'routes', return_value=[]):
             with patch.object(ats_api, 'service', return_value={'name': 'site'}):
                 mapped = ats_api.webhook(a, {'name': 'site'})['service']
             with patch.object(ats_api, 'service', return_value={'name': 'unmapped'}):
@@ -193,7 +191,7 @@ class MappedStatusTests(unittest.TestCase):
                 unknown = ats_api.webhook(a, {'name': 'site'})['service']
         self.assertEqual((mapped['mapped'], mapped['mapped_repository']), (True, 'owner/site'))
         self.assertEqual((unmapped['mapped'], unmapped['mapped_repository']), (False, None))
-        self.assertIsNone(unknown['mapped'])
+        self.assertIsNone(unknown.get('mapped'))
         self.assertNotIn(mapping_secret, json.dumps([mapped, unmapped, unknown]))  # the registry's secret is never reported
 
 
