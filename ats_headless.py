@@ -21,6 +21,7 @@ def main(path):
         args = json.loads(raw) if raw.strip() else {}
         if not isinstance(args, dict):
             raise ValueError('request must be a JSON object')
+        actor = args.pop('_actor', None)        # who asked, for the log (ats_oplog.py); never an argument of the operation
         with contextlib.redirect_stdout(sys.stderr):
             spec = importlib.util.spec_from_file_location('ats_headless_app', path)
             app = importlib.util.module_from_spec(spec)
@@ -31,7 +32,9 @@ def main(path):
             app.api_emit = emit
             app.api_log = log
             import ats_api
-            data = ats_api.run(app, sys.argv[2], args)
+            import ats_oplog
+            with ats_oplog.operation(app, sys.argv[2], args=args, actor=actor):
+                data = ats_api.run(app, sys.argv[2], args)
         emit({'t': 'result', 'ok': True, 'data': data})
         return 0
     except (Exception, SystemExit) as error:

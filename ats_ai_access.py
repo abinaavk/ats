@@ -28,6 +28,7 @@ server with "server": "<name>" ({"op": ..., "args": ..., "server": "web-2"}; ats
   → {"t": "log", "m": "..."} ... {"t": "pending", "id": "...", "m": "..."} ... {"t": "result", "ok": true, "data": {...}}
 """
 import asyncio
+import contextvars
 import json
 import os
 import re
@@ -290,13 +291,21 @@ async def run_op(app_path, op, args, emit, timeout=RUN_TIMEOUT):
     return result
 
 
+ASKING = contextvars.ContextVar('ats_ai_asking', default=None)        # the AI session whose request is being run
+
+
+def actor_of(who):
+    return {'kind': 'ai', 'name': who or 'AI session', 'via': 'ats-ai'}
+
+
 class Server:
     """The daemon side. `runner(op, args, emit)` runs an ATS operation and returns its result event."""
 
-    def __init__(self, store, runner, allowed_uids, read_env=None, notify=None, ask_timeout=ASK_TIMEOUT, poll=1.0, relay=None):
+    def __init__(self, store, runner, allowed_uids, read_env=None, notify=None, ask_timeout=ASK_TIMEOUT, poll=1.0, relay=None, denied=None):
         self.store, self.runner, self.allowed = store, runner, set(allowed_uids)
         self.read_env, self.notify = read_env, notify
         self.ask_timeout, self.poll = ask_timeout, poll
+        self.denied = denied            # denied(op, args, actor, reason): writes a refused request to the ATS log
         # relay(op, args, server, who, emit) -> result event: sends the request through the Monitor. None: local only.
         self.relay = relay
 
@@ -370,15 +379,18 @@ class Server:
         return dict(result, log=[e.get('m') for e in events if e.get('m')][-50:])
 
     async def local(self, op, args, who, emit, policy):
+        args = {k: v for k, v in args.items() if k != '_actor'}         # an AI session never says in whose name it asks
         group = group_of(op)
         if group == 'policy':
             return {'t': 'result', 'ok': True, 'data': describe(policy)}
         if group is None:
             record(self.store, op, args, '', 'refused', who, 'not available to AI sessions')
+            self.log_denied(op, args, who, 'not available to AI sessions')
             raise Refused(f'{op[:60]} is not available to AI sessions. Run "ats-ai ai.policy" to see what is.', 'unsupported')
         rule = policy['rules'][group]
         if rule == 'off':
             record(self.store, op, args, group, 'refused', who, f'{group} is off')
+            self.log_denied(op, args, who, f'{group} is off for AI sessions')
             raise Refused(f'The owner has turned "{GROUPS[group][0]}" off for AI sessions.', 'denied')
         if rule == 'ask':
             entry = record(self.store, op, args, group, 'pending', who)
@@ -391,6 +403,7 @@ class Server:
                     pass
             decision = await self.wait(entry['id'])
             if decision != 'approved':
+                self.log_denied(op, args, who, {'denied': 'the owner denied it', 'expired': 'nobody approved it in time'}.get(decision, 'not approved'))
                 raise Refused({'denied': 'The owner denied this request.', 'expired': 'Nobody approved this request in time.'}.get(decision, 'The request was not approved.'), 'denied')
             rid = entry['id']
         else:
@@ -406,12 +419,17 @@ class Server:
             except (ValueError, LookupError) as e:
                 update(self.store, rid, status='failed', error=str(e)[:500], decided=time.time())
                 raise Refused(str(e), 'validation')
+        ASKING.set(actor_of(who))
         result = await self.runner(call_op, call_args, emit)
         update(self.store, rid, status='done' if result.get('ok') else 'failed', error=str(result.get('error') or '')[:500],
                finished=time.time())
         if result.get('ok'):
             result = dict(result, data=redact(result.get('data'), policy['rules'][SECRETS] == 'allow'))
         return result
+
+    def log_denied(self, op, args, who, reason):
+        if self.denied:
+            self.denied(op, args, actor_of(who), reason)
 
     async def wait(self, rid):
         end = time.monotonic() + self.ask_timeout
@@ -488,7 +506,7 @@ async def serve(app, store):
         ats_notify.send(ats_notify.load(store), title, message, 'warn')
 
     async def runner(op, args, emit):
-        return await run_op(app_path, op, args, emit)
+        return await run_op(app_path, op, dict(args, _actor=ASKING.get()), emit)      # who asked, for the log (ats_oplog.py)
 
     async def relay(op, args, target, who, emit):
         import ats_agent
@@ -500,7 +518,11 @@ async def serve(app, store):
         except ats_agent.AgentError as e:
             raise Refused(f'Cannot reach the Monitor: {e}', 'unreachable')
 
-    server = Server(store, runner, {0} | ({entry.pw_uid} if entry else set()), read_env=read_env,
+    def denied(op, args, actor, reason):
+        import ats_oplog
+        ats_oplog.denied(app, op, args, actor, reason)
+
+    server = Server(store, runner, {0} | ({entry.pw_uid} if entry else set()), read_env=read_env, denied=denied,
                     notify=lambda t, m: asyncio.get_running_loop().run_in_executor(None, notify, t, m), relay=relay)
     REMOTE.update(server=server, loop=asyncio.get_running_loop())
     if entry is None:

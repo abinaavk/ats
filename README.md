@@ -69,6 +69,8 @@ One site can run on several servers, with visitors sent to the healthy copies: s
 
 AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).
 
+Everything ATS does is written down with who asked, on what, how it ended and how long it took. See [docs/log.md](docs/log.md).
+
 ## Databases
 
 ATS makes and looks after PostgreSQL databases: one user and secret each, links to services, HTTPS access from outside when you turn

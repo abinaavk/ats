@@ -246,12 +246,15 @@ async def process(a, store, delivery, sleep=None, clock=time.monotonic):
                     raise ValueError('Local service/branch no longer matches mapping')
                 if not service.get('auto_update', 1):
                     raise Skipped('auto update is turned off for this service')
-                await asyncio.to_thread(a.service_git_update, mapping['service'], service, a._logger_log)
+                import ats_oplog
+                with ats_oplog.operation(a, 'webhook.deliver', mapping['service'], {'ref': ref, 'commit': commit, 'delivery': delivery, 'branch': mapping['branch']},
+                                         dict(ats_oplog.WEBHOOK, name='Push to ' + mapping['repository'])):
+                    await asyncio.to_thread(a.service_git_update, mapping['service'], service, a._logger_log)
                 result = {'updated': True}
             else:
                 result = await asyncio.to_thread(remote, server, {'kind': 'http', 'method': 'POST',
                     'path': '/api/manage/services/'+mapping['service']+'/action',
-                    'body': {'action': 'update'}, 'delivery': delivery,
+                    'body': {'action': 'update'}, 'delivery': delivery, 'actor': {'kind': 'webhook', 'name': 'Push to ' + mapping['repository'], 'via': 'webhook'},
                     'repository': mapping['repository'], 'branch': mapping['branch'],
                     'ref': ref, 'commit': commit})
                 if result.get('status', 500) >= 400:

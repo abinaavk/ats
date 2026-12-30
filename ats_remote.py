@@ -20,6 +20,8 @@ SLOTS = threading.BoundedSemaphore(8)
 MISSING_MODULE = re.compile(r"No module named '([A-Za-z0-9_.]+)'")
 
 
+LOG_APP = None     # the daemon sets this to ATS itself so requests from the Monitor are written to the log (ats_oplog.py)
+LOGGED = {'update', 'rotate', 'revoke', 'ai.start', 'ai.stop', 'ai.send', 'ai.adopt', 'term.open', 'term.close', 'backup.put', 'backup.get'}
 OPS_DB = None      # the daemon sets this to ATS's own database so `status` can report collector alerts
 
 
@@ -66,6 +68,18 @@ def execute(argv, value, timeout=60):
 
 
 def dispatch(store, data, authenticated=None):
+    """Run one signed request. Those that do something are written to the log here; 'http' and 'ai.op' run an operation of
+    their own, which is written with the person, key or AI session the Monitor names."""
+    if LOG_APP is None or not isinstance(data, dict) or data.get('kind') not in LOGGED:
+        return _dispatch(store, data, authenticated)
+    import ats_oplog
+    args = {key: data.get(key) for key in ('tool', 'targets', 'name') if data.get(key)}
+    with ats_oplog.operation(LOG_APP, 'monitor.' + data['kind'], 'SYSTEM', args,
+                             ats_oplog.actor(data.get('actor'), {'kind': 'system', 'name': 'Monitor', 'via': 'monitor'})):
+        return _dispatch(store, data, authenticated)
+
+
+def _dispatch(store, data, authenticated=None):
     if not isinstance(data, dict):
         raise ValueError('JSON object required')
     kind = data.get('kind')

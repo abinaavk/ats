@@ -195,6 +195,9 @@ def alert(a, key, name, kind, message, active):
             c.execute('UPDATE ops_alerts SET message=?,active=1,acknowledged=CASE WHEN active=0 THEN 0 ELSE acknowledged END,started=CASE WHEN active=0 THEN ? ELSE started END,last_seen=? WHERE alert_key=?', (message, now, now, key))
         else:
             c.execute('INSERT INTO ops_alerts(alert_key,name,kind,message,active,acknowledged,started,last_seen) VALUES (?,?,?,?,1,0,?,?)', (key, name, kind, message, now, now))
+    if bool(active) != bool(old and old['active']):
+        import ats_oplog
+        ats_oplog.event(a, 'ALERT_RAISED' if active else 'ALERT_CLEARED', name, {'kind': kind, 'message': message if active else ''}, ats_oplog.SYSTEM)
 
 
 def verify_backup(a, args):
@@ -328,7 +331,9 @@ def scheduled_backups(a):
             # Advance before execution: a crash cannot cause rapid repeated backups.
             with connection(a) as c: c.execute('UPDATE ops_config SET next_backup=? WHERE name=?', (now + cfg['interval_hours'] * 3600, name))
             try:
-                b = ats_api.backup_create(a, {'name': name}, scheduled=True)
+                import ats_oplog
+                with ats_oplog.operation(a, 'backups.scheduled', name, actor=ats_oplog.SCHEDULE):
+                    b = ats_api.backup_create(a, {'name': name}, scheduled=True)
                 record = a.db.query("SELECT id FROM backups WHERE service_name=? AND filename=? AND location='local' ORDER BY id DESC LIMIT 1", (name, b['filename']), fetch_one=True)
                 with connection(a) as c:
                     c.execute('INSERT INTO ops_backups(name,backup_id,created) VALUES (?,?,?)', (name, record['id'], now))

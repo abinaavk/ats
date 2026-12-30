@@ -638,6 +638,8 @@ def audit_log(action: str, target: str, metadata: Optional[Dict] = None):
             f.write(json.dumps(entry) + "\n")
     except Exception as e:
         logger.error(f"Audit log failed: {e}")
+    import ats_oplog
+    ats_oplog.event(sys.modules[__name__], action, target, metadata)      # the same fact in the searchable log
 
 # ==============================================================================
 #   DATABASE ENGINE
@@ -4023,6 +4025,10 @@ def record_webhook_event(service_name: str, event: Optional[str], ref: Optional[
         (service_name, sanitize_for_log(event, 40), sanitize_for_log(ref, 200),
          sanitize_for_log(commit_sha, 64), result, sanitize_for_log(message, 300), sanitize_for_log(delivery, 100), signature)
     )
+    if event != 'test':
+        import ats_oplog
+        ats_oplog.event(sys.modules[__name__], 'WEBHOOK_' + str(result).upper(), service_name,
+                        {'event': event, 'ref': ref, 'commit': commit_sha, 'message': message, 'delivery': delivery, 'signature': signature}, ats_oplog.WEBHOOK)
     db.query(
         "DELETE FROM webhook_events WHERE service_name=? AND id NOT IN "
         "(SELECT id FROM webhook_events WHERE service_name=? ORDER BY id DESC LIMIT ?)",
@@ -7404,7 +7410,9 @@ async def _nightly_with_retries():
     done = set()
     for attempt in range(1, SCHEDULED_BACKUP_ATTEMPTS + 1):
         try:
-            await _midnight_backup_run(done)
+            import ats_oplog
+            with ats_oplog.operation(sys.modules[__name__], 'backups.nightly', 'SYSTEM', actor=ats_oplog.SCHEDULE):
+                await _midnight_backup_run(done)
             return
         except Exception as run_err:
             # A transient failure (a locked database, a brief I/O error) must not cost the whole day's backups.
@@ -7641,6 +7649,9 @@ async def run_daemon():
     ensure_startup_configuration(interactive=False)
     print_header()
     print(f"{C_GREEN}Starting ATS Daemon v7.0...{C_RESET}")
+    import ats_oplog
+    ats_oplog.set_process_actor(ats_oplog.SYSTEM)             # what the daemon does by itself is written down as ATS's own
+    ats_oplog.event(sys.modules[__name__], 'ATS_STARTED')
     
     import ats_cluster
     import ats_fleet
@@ -7657,6 +7668,7 @@ async def run_daemon():
         _daemon_task(ats_databases.worker(sys.modules[__name__]))
         _daemon_task(auto_backup_scheduler())
         ats_remote.OPS_DB = DB_FILE
+        ats_remote.LOG_APP = sys.modules[__name__]                           # requests from the Monitor go into the log too
         import ats_ai_access
         _daemon_task(ats_ai_access.serve(sys.modules[__name__], registry))   # AI sessions manage services (if allowed)
         import ats_agent
