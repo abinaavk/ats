@@ -2,7 +2,8 @@
 
 AI sessions on this server (Claude Code, Codex and others, running as the `ai_user` from `/etc/ats/config.yml`) can
 create, change and run services with the `ats-ai` command. The owner decides what they may do in ATS Monitor →
-Settings → AI access. It is **off** until the owner turns it on.
+Settings → AI access. It is **off** until the owner turns it on. On a server that joined a Monitor, the Monitor reads and changes
+that server's own rules and shows its waiting requests.
 
 | Kind | Operations | Default rule |
 | --- | --- | --- |

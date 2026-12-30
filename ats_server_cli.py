@@ -11,6 +11,7 @@ import sys
 import sqlite3
 from urllib.parse import urlsplit
 import yaml
+import ats_adapter
 from ats_cluster import Store
 
 
@@ -28,12 +29,11 @@ def _main():
     parser.add_argument('--pairing-file')
     parser.add_argument('--apply', action='store_true', help='Install and start the Global service and add its API tunnel route')
     parser.add_argument('--unit', help='Existing ATS daemon systemd unit (auto-detected by default)')
-    parser.add_argument('--monitor-adapter', help='Installed Monitor remote_host.py')
+    parser.add_argument('--monitor-adapter', help='Use this separate copy of remote_host.py instead of the one that comes with ATS')
     parser.add_argument('--install-monitor', action='store_true',
-                        help='With --apply: clone the Monitor companion into a new root-owned directory if none is installed')
-    parser.add_argument('--monitor-repo', help='HTTPS git URL of the Monitor companion (default: the ats-monitor repository)')
-    parser.add_argument('--monitor-ref', default='origin/main', help='Git ref to check out for --install-monitor')
-    parser.add_argument('--monitor-dir', help='New directory for --install-monitor (default /opt/ats-monitor)')
+                        help='No longer needed and does nothing: what the Monitor uses on this server comes with ATS')
+    for gone in ('--monitor-repo', '--monitor-ref', '--monitor-dir'):
+        parser.add_argument(gone, help=argparse.SUPPRESS)          # went with --install-monitor; accepted so an old command still runs
     parser.add_argument('--adapter-state-dir', help='Private absolute directory for adapter security/job state')
     parser.add_argument('--server-id', help='Saved Global ID (replace-credentials: detected from the pairing file when omitted)')
     parser.add_argument('--repository')
@@ -178,6 +178,9 @@ def monitor_command(store, args, parser):
             parser.error('Join failed: ' + str(exc))
         print(f"Joined the Monitor {saved['name']} at {saved['url']}. Restart the ATS daemon to connect "
               "(sudo systemctl restart ats), then this server appears in the Monitor.")
+        problem = ats_adapter.problem() if ats_adapter.included(ats_adapter.path()) else None
+        if problem:
+            print('One thing is missing: ' + problem + '.')
     elif args.action == 'leave':
         target = ats_agent.monitor(store)
         if not target:
@@ -199,8 +202,8 @@ def monitor_command(store, args, parser):
             parser.error('Only the primary Local can be converted')
         if not args.yes:
             print('This turns the primary Local into a Global with the same ID, so the Monitor manages it like every other '
-                  'server. The webhook receiver on this server stops after the daemon restarts: move webhooks to ats-webhook '
-                  'first. Paired servers and mappings stay in this registry for the Monitor\'s "migrate" command.')
+                  'server. The webhook receiver on this server stops when the daemon does: have ats-webhook joined to the Monitor and '
+                  'ready to take its place. Paired servers and mappings stay in this registry for the Monitor\'s "migrate" command.')
             if not sys.stdin.isatty() or input('Convert now? [y/N] ').strip().lower() != 'y':
                 print('Nothing changed.')
                 return
@@ -430,14 +433,9 @@ def setup_global(store, args):
                    monitor_adapter=getattr(args, 'monitor_adapter', None), state_dir=getattr(args, 'adapter_state_dir', None),
                    unit=getattr(args, 'unit', None))
     if getattr(args, 'apply', False):
-        install = dict(install=bool(getattr(args, 'install_monitor', False)))
-        if getattr(args, 'monitor_repo', None):
-            install['monitor_repo'] = args.monitor_repo
-        if getattr(args, 'monitor_ref', None):
-            install['monitor_ref'] = args.monitor_ref
-        if getattr(args, 'monitor_dir', None):
-            install['monitor_dir'] = args.monitor_dir
-        result = gs.apply(store, **options, **install)
+        if getattr(args, 'install_monitor', False):
+            print('--install-monitor is no longer needed: what the Monitor uses on this server comes with ATS.', file=sys.stderr)
+        result = gs.apply(store, **options)
         print(json.dumps(result, indent=2))
         print_setup_summary(store, result)
         return result
@@ -736,7 +734,7 @@ def adapter_environment(store, monitor_adapter=None, state_dir=None):
         unit_quote(value)
         return str(Path(value).resolve())
 
-    adapter = absolute(monitor_adapter or os.environ.get('ATS_MONITOR_ADAPTER'),
+    adapter = absolute(monitor_adapter or ats_adapter.path(),
                        '--monitor-adapter')
     if not Path(adapter).is_file():
         raise ValueError('Install the reviewed Monitor remote_host.py before previewing the adapter')
@@ -823,7 +821,7 @@ def service_unit(store, port=None, *, monitor_adapter=None, adapter_state_dir=No
     lines = ['[Unit]', 'Description=ATS persistent '+node['role'].title()+' daemon',
              'Wants=network-online.target', 'After=network-online.target', 'StartLimitIntervalSec=0',
              '', '[Service]', 'Type=simple', 'User=root', 'WorkingDirectory='+unit_path(checkout)]
-    if node['role'] == 'global' and not Path(env.get('ATS_MONITOR_ADAPTER', '')).is_file():
+    if node['role'] == 'global' and ats_adapter.path(env.get('ATS_MONITOR_ADAPTER')) is None:
         lines += ['# Global management adapter is not configured; health alone can still pass.',
                   '# Preview its settings with server adapter --monitor-adapter /absolute/path/to/remote_host.py --adapter-state-dir /private/state/path']
     lines += ['Environment='+unit_quote(k+'='+v) for k, v in env.items()]
@@ -885,16 +883,9 @@ def menu(store=None, ui=None):
                 status('This action is unavailable for this server role', 'warning')
             elif choice == '11':
                 import ats_global_setup as gs
-                args = argparse.Namespace(apply=False, install_monitor=False)
-                try:
-                    setup_global(store, args)
-                    proceed = input('Apply this service/tunnel setup and restart affected services? [yes/NO] ') == 'yes'
-                except gs.MonitorMissing as exc:
-                    status(str(exc), 'warning')
-                    args.install_monitor = proceed = input(
-                        f'Install the Monitor companion from {gs.DEFAULT_MONITOR_REPO} into {gs.DEFAULT_MONITOR_DIR} '
-                        'and apply setup now? [yes/NO] ') == 'yes'
-                if proceed:
+                args = argparse.Namespace(apply=False)
+                setup_global(store, args)
+                if input('Apply this service/tunnel setup and restart affected services? [yes/NO] ') == 'yes':
                     args.apply = True
                     setup_global(store, args)
             elif choice == '14':

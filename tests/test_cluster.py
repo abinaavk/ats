@@ -194,7 +194,9 @@ class TLSIntegrationTests(unittest.TestCase):
     def test_health_reports_missing_management_adapter(self):
         from unittest.mock import patch
         with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER':'/missing/remote_host.py'}):
-            self.assertFalse(c.remote(self.server, {'kind':'health'})['management_ready'])
+            self.assertTrue(c.remote(self.server, {'kind':'health'})['management_ready'])       # the one that comes with ATS
+            with patch('ats_adapter.INCLUDED', Path('/missing')):
+                self.assertFalse(c.remote(self.server, {'kind':'health'})['management_ready'])
 
     def test_unconfirmed_revoke_disables_requests_without_claiming_success(self):
         from unittest.mock import patch

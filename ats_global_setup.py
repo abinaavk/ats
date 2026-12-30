@@ -20,14 +20,11 @@ import time
 from urllib.parse import urlsplit
 
 import yaml
+import ats_adapter
 import ats_cluster
 import ats_server_cli as cli
 
 UNIT = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@-]*\.service\Z')
-DEFAULT_MONITOR_DIR = '/opt/ats-monitor'
-DEFAULT_MONITOR_REPO = 'https://github.com/abinaavk/ats-monitor.git'
-REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z')
-SSH_REPO = re.compile(r'git@([A-Za-z0-9.-]+):([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\Z')   # scp-style, as `git clone git@github.com:o/r.git`
 MANAGED = '# ATS managed Global setup\n'
 
 
@@ -162,7 +159,7 @@ def check_tunnel_config(tunnel_props, cf):
 
 
 class MonitorMissing(ValueError):
-    """No Monitor companion could be located; --install-monitor can supply one."""
+    """This ATS has lost its companion folder and no other copy was named."""
 
 
 def build_plan(store, *, port=None, config_path=None, monitor_adapter=None,
@@ -234,20 +231,12 @@ def build_plan(store, *, port=None, config_path=None, monitor_adapter=None,
     configured_cf = yaml.safe_load(before_cf[0])
     updated_cf = api_route(configured_cf, origin.hostname, port)
     adapter = monitor_adapter or os.environ.get('ATS_MONITOR_ADAPTER') or saved_env.get('ATS_MONITOR_ADAPTER') or settings.get('monitor_adapter')
+    if not monitor_adapter:
+        # A separate copy this server already uses stays; otherwise the one that comes with ATS. Nothing has to be installed.
+        adapter = ats_adapter.path(adapter)
     if not adapter:
-        # Where a Monitor normally is: next to this checkout, the default install folder, deployed as an ATS service under
-        # this server's storage root, or any /opt/ats-monitor* copy. Nothing machine-specific is listed.
-        storage = Path(str(settings.get('default_storage') or '/opt'))
-        known = [checkout.parent/'ats-monitor'/'remote_host.py', Path(DEFAULT_MONITOR_DIR)/'remote_host.py',
-                 *sorted(storage.glob('api/*/remote_host.py')), *sorted(Path('/opt').glob('ats-monitor*/remote_host.py'))]
-        found = list(dict.fromkeys(str(p.resolve()) for p in known if p.is_file()))
-        if len(found) > 1:
-            raise MonitorMissing('Several Monitor companions were found (' + ', '.join(found) + '); choose one with '
-                                 '--monitor-adapter /absolute/path/remote_host.py')
-        if len(found) != 1:
-            raise MonitorMissing('Monitor companion not found. Re-run with --install-monitor to install it into '+DEFAULT_MONITOR_DIR+
-                             ', or select an existing copy with --monitor-adapter /absolute/path/remote_host.py')
-        adapter = found[0]
+        raise MonitorMissing('This ATS is incomplete: its companion folder is missing. Update ATS, or name another copy with '
+                             '--monitor-adapter /absolute/path/remote_host.py')
     absolute(adapter, 'Monitor adapter')
     state = state_dir or settings.get('global_state_dir') or str(registry.parent/('global-'+node['id']))
     interpreter = sys.executable
@@ -405,70 +394,6 @@ def adapter_check(plan, runner=run):
     return report
 
 
-def companion_source(repo=DEFAULT_MONITOR_REPO):
-    """Who should own a new Monitor companion, and the URL to clone it from.
-
-    The owner is the account that owns ATS's own checkout: its GitHub credentials are the ones that reach the (often
-    private) repositories, and Update later fetches as the checkout's owner (ats_update). When ATS itself was cloned over
-    SSH and the default Monitor repository is asked for, the SSH form of that repository is used for the same reason.
-    Root runs the companion either way, just as it runs ATS's own operator-owned checkout."""
-    import ats_update
-    checkout = Path(__file__).resolve().parent
-    owner = ats_update.checkout_owner(checkout)
-    if repo == DEFAULT_MONITOR_REPO:
-        try:
-            origin = ats_update.git(checkout, 'remote', 'get-url', 'origin', check=False)
-        except ats_update.UpdateError:
-            origin = ''
-        found = SSH_REPO.fullmatch(origin or '')
-        default = urlsplit(DEFAULT_MONITOR_REPO)
-        if found and found.group(1) == default.hostname:
-            repo = f'git@{default.hostname}:{default.path.lstrip("/")}'
-    return owner, repo
-
-
-def install_monitor(runner=run, repo=DEFAULT_MONITOR_REPO, ref='origin/main', destination=DEFAULT_MONITOR_DIR, owner=None):
-    """Opt-in install of the Monitor companion into a new directory, root-owned or owned by `owner`
-    (a pwd entry, normally from companion_source) and cloned as that account with its credentials.
-
-    The destination must not exist, hooks are disabled, and the resulting revision
-    is reported so the operator can verify it. Python packages are never installed.
-    """
-    dest = absolute(destination, 'Monitor install directory')
-    if os.path.lexists(dest):
-        raise ValueError(str(dest)+' already exists; select it with --monitor-adapter '+str(dest/'remote_host.py')+' or choose another --monitor-dir')
-    if not isinstance(repo, str) or not ((urlsplit(repo).scheme == 'https' and urlsplit(repo).hostname) or SSH_REPO.fullmatch(repo)):
-        raise ValueError('The Monitor repository must be an https:// URL or git@host:owner/repo.git')
-    if not REF.fullmatch(ref or '') or '..' in ref:
-        raise ValueError('Invalid Monitor git ref')
-    parent = dest.parent
-    info = parent.stat()
-    if info.st_uid != 0 or info.st_mode & 0o022:
-        raise ValueError('The parent of the Monitor directory must be root-owned and not group/world-writable: '+str(parent))
-    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
-    git = ['git']
-    if owner:
-        # Root makes the empty directory theirs, then git runs as them (their HOME, so their SSH key and git config).
-        env.update(HOME=owner.pw_dir, USER=owner.pw_name, LOGNAME=owner.pw_name)
-        git = ['runuser', '-u', owner.pw_name, '--', 'git']
-    try:
-        if owner:
-            os.mkdir(dest, 0o700)
-            os.chown(dest, owner.pw_uid, owner.pw_gid)
-        runner([*git, 'clone', '--no-checkout', repo, str(dest)], env=env, timeout=180)
-        runner([*git, '-c', 'core.hooksPath=/dev/null', '-C', str(dest), 'checkout', '--detach', ref], env=env, timeout=60)
-        head = runner([*git, '-C', str(dest), 'rev-parse', 'HEAD'], env=env).stdout.strip()
-        if not (dest/'remote_host.py').is_file():
-            raise ValueError('The checked-out repository has no remote_host.py')
-    except (ValueError, OSError) as exc:
-        import shutil
-        shutil.rmtree(dest, ignore_errors=True)
-        who = owner.pw_name if owner else 'root'
-        raise ValueError(str(exc)+f'. If the repository is private, give {who} read access first '
-                         '(an SSH key, deploy key or gh auth login) or copy it manually and use --monitor-adapter') from None
-    return str(dest/'remote_host.py'), head
-
-
 TUNNEL_RETRIES = 3
 TUNNEL_BACKOFF = (5, 10)
 
@@ -498,28 +423,15 @@ def require_root():
         raise ValueError('Run Global setup as root using the existing ATS environment')
 
 
-def apply(store, *, runner=run, health=verify_health, install=False, monitor_repo=DEFAULT_MONITOR_REPO,
-          monitor_ref='origin/main', monitor_dir=DEFAULT_MONITOR_DIR, **options):
+def apply(store, *, runner=run, health=verify_health, **options):
     require_root()
     lock_path = absolute(str(Path(store.path).absolute())+'.setup.lock', 'Setup lock')
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as lock:
         try:fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:raise ValueError('Another Global setup is running') from None
-        installed = None
-        try:
-            plan = build_plan(store, runner=runner, **options)
-        except MonitorMissing:
-            if not install:
-                raise
-            owner, repo = companion_source(monitor_repo)
-            adapter, head = install_monitor(runner, repo, monitor_ref, monitor_dir, owner)
-            installed = {'path': adapter, 'revision': head, 'owner': owner.pw_name if owner else 'root', 'repository': repo}
-            options['monitor_adapter'] = adapter
-            plan = build_plan(store, runner=runner, **options)
+        plan = build_plan(store, runner=runner, **options)
         summary = public_plan(plan)
-        if installed:
-            summary['monitor_installed'] = installed
         # Never compete with a terminal daemon or another listener.
         if not plan['active']:
             with socket.socket() as listener:

@@ -3,6 +3,7 @@
 Everything talks to tests/fake_cloudflare.py on 127.0.0.1; the real Cloudflare API is never contacted.
 """
 import os
+import socket
 os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login must not change what these tests see
 import json
 import os
@@ -330,6 +331,17 @@ class DnsHostTests(base.HostAPI):
         self.assertIn('demo.example.com was not removed', deleted['warnings'][0].replace('The DNS record for ', ''))
         self.assertIn('Delete it in the Cloudflare dashboard', deleted['warnings'][0])
         self.assertEqual(len(self.cf.named('demo.example.com')), 1)      # still there, and the operator was told
+
+    def test_delete_keeps_the_address_when_another_program_took_over_the_port(self):
+        self.enable()
+        self.deploy()
+        with socket.create_server(('127.0.0.1', self.api('services.get', {'name': 'demo'})['port'])):      # e.g. it runs in a container of its own now
+            deleted = self.api('services.delete', {'name': 'demo', 'confirm': 'demo', 'delete_files': True, 'delete_backups': False})
+        self.assertEqual(self.api('services.list')['services'], [])
+        self.assertIn('keeps its Cloudflare route', deleted['warnings'][0])
+        self.assertEqual((self.hostnames(), len(self.cf.named('demo.example.com'))), (['demo.example.com'], 1))
+        self.api('cloudflare.sync')
+        self.assertEqual(self.hostnames(), ['demo.example.com'])         # and nothing removes it later
 
     def test_delete_leaves_a_record_pointing_elsewhere_alone_and_says_so(self):
         self.enable()
