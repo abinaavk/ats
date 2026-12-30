@@ -347,6 +347,10 @@ def deploy(a, args):
             except ValueError as exc:
                 raise a.ServiceOpError(str(exc), 'conflict') from None
         cf = cf_for(a, s)
+        if not s['tunnel'] and not os.path.isfile(cf.config_path):
+            # Without this the clone and the install would run for minutes first, only to fail at the route.
+            raise a.ServiceOpError('This server has no Cloudflare tunnel yet, so the site could not be reached. Set one up first (Monitor: Settings > '
+                                   'This server > Tunnels, or run sudo python3 app.py and choose T).', 'conflict')
         hostname_free(a, s, cf)
         directory, database = paths(a, s)
         log_path = os.path.join(getattr(a, 'LOGROTATE_DIR', '/etc/logrotate.d'), 'ats-' + name)
@@ -380,7 +384,7 @@ def deploy(a, args):
             def route():
                 outcome = cf.add_route(s['domain'], s['port'])
                 if outcome == 'unmanaged' and getattr(cf, 'tunnel', None) and cf.tunnel.get('account'):
-                    log(a, f"No DNS record was made for {s['domain']}: its domain is not in this tunnel's Cloudflare account. "
+                    log(a, f"No DNS record was made for {s['domain']}: its domain is not in this tunnel's Cloudflare account, or the account's token may not see it. "
                            "Add the DNS record yourself, or use a tunnel from the account that holds the domain.", 'warn')
             step(a, 'cloudflare', route)
             route_created = True
@@ -769,6 +773,18 @@ def put_back(moves):
             os.rename(target, source)
 
 
+def leave_tunnel(a, cf, domain):
+    """Take `domain` out of the tunnel a service just moved away from. That tunnel may be the reason it moved (stopped, or deleted
+    in Cloudflare), so its trouble never undoes the move, and a tunnel that is not running is not started. Returns a note or None."""
+    if not os.path.isfile(cf.config_path): return None
+    try:
+        cf.remove_route(domain, dns=False, restart=a.check_systemd_active(_unit_of(a, cf)))
+        return None
+    except Exception as exc:
+        return (f"{domain} now uses the new tunnel, but its old route is still in {cf.config_path} "
+                f"({str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__}). It does no harm; it goes away when the service is deleted.")
+
+
 def configure(a, args):
     name = args['name']
     with global_lock(a), a.service_lock(name):
@@ -789,6 +805,7 @@ def configure(a, args):
         leftovers = ats_tunnels.leftover_routes(a, old, old_cf.config_path) if old.get('tunnel') else []
         saved_routes, notes = {}, []
         for cf in ((old_cf, new_cf) if moving or new['domain'] != old['domain'] or new['port'] != old['port'] else ()):
+            if moving and cf is old_cf and not os.path.isfile(cf.config_path): continue      # that tunnel's file is gone: nothing to keep
             with open(cf.config_path) as stream: saved_routes[cf.config_path] = (cf, stream.read())
         if moving:
             try:
@@ -842,14 +859,17 @@ def configure(a, args):
                     try: target = ats_dns.Client('', new_cf.config_path).target()
                     except ats_dns.DnsError: target = 'the new tunnel'
                     notes.append(f"The DNS record for {new['domain']} was not moved, because " +
-                                 ("its domain is not in the new tunnel's Cloudflare account" if outcome else 'no Cloudflare token is stored for the new tunnel') +
+                                 ("its domain is not in the new tunnel's Cloudflare account (or its token may not see it)" if outcome else 'no Cloudflare token is stored for the new tunnel') +
                                  f". Point it at {target} in Cloudflare. Until then the old tunnel keeps serving the site.")
                     log(a, notes[-1], 'warn')
                 else:
                     if outcome in (None, 'unmanaged'):
                         notes.append(f"Point the DNS record for {new['domain']} at the new tunnel yourself: ATS has no access to its domain.")
                         log(a, notes[-1], 'warn')
-                    old_cf.remove_route(old['domain'], dns=False)
+                    left = leave_tunnel(a, old_cf, old['domain'])
+                    if left:
+                        notes.append(left)
+                        log(a, left, 'warn')
             else:
                 if new['domain'] != old['domain']: old_cf.remove_route(old['domain'], dns=False)      # old DNS record stays until success
                 if new['domain'] != old['domain'] or new['port'] != old['port']:

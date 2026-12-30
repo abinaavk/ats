@@ -1410,7 +1410,7 @@ class CloudflareManager:
                     time.sleep(0.2)
             yield
 
-    def _change(self, change: Callable):
+    def _change(self, change: Callable, restart: bool = True):
         """Apply change(ingress) -> bool to the config and restart the tunnel once. Call it inside locked().
         Returns the previous file's text, or None when nothing had to change. A failure puts exactly the previous file back;
         when nothing was written, nothing is touched or restarted."""
@@ -1423,6 +1423,8 @@ class CloudflareManager:
             return None
         shutil.copy(self.config_path, self.backup_path)
         _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
+        if not restart:
+            return previous
         try:
             self.restart()
         except Exception:
@@ -1567,10 +1569,11 @@ class CloudflareManager:
         with self.locked():
             return self._change(change) is not None
 
-    def remove_route(self, domain: str, dns: bool = True):
+    def remove_route(self, domain: str, dns: bool = True, restart: bool = True):
         """Remove the route from the tunnel and, unless dns=False, its DNS record.
         Returns a warning about the DNS record (to show the operator) or None. Pass dns=False when the same name is about to be
-        added again (port change) or when the record must survive until a larger change succeeds (domain change)."""
+        added again (port change) or when the record must survive until a larger change succeeds (domain change).
+        restart=False only edits the file, for a tunnel that is not running: restarting would start it."""
         route_error = None
 
         def change(ingress):
@@ -1580,7 +1583,7 @@ class CloudflareManager:
             return found
         try:
             with self.locked():
-                removed = self._change(change) is not None
+                removed = self._change(change, restart) is not None
             if removed:
                 logger.info(f"Cloudflare route removed: {domain}")
             else:

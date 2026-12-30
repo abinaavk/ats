@@ -34,7 +34,8 @@ put on a command line; only their last four characters are shown.
 
 A tunnel's DNS records are made with its own account's token, in that account's zones, because Cloudflare only routes a tunnel
 hostname from a zone in the tunnel's account. A domain from another account still deploys: you get a warning and add its record
-yourself. A tunnel with no account uses the DNS token from Settings → Cloudflare, as before.
+yourself. A token that may only manage tunnels works the same way. A tunnel with no account uses the DNS token from Settings →
+Cloudflare, as before; set its account (Tunnels → Set account) to use that account's token and see its status in Cloudflare.
 
 ## What a created tunnel is
 
@@ -58,6 +59,7 @@ including the tunnel in Cloudflare.
 | `tunnels.create {name, account, default?}` | create one more tunnel |
 | `tunnels.adopt {config, service, name?, account?}` | add a tunnel that already runs here, unchanged |
 | `tunnels.rename {id, name}` | rename it here and, with an account, in Cloudflare |
+| `tunnels.account {id, account}` | say which added account a tunnel belongs to (checked with Cloudflare first); `null` takes it off one ATS did not create |
 | `tunnels.default {id}` | the tunnel new services use; existing services stay where they are |
 | `tunnels.action {id, action}` | start, stop or restart its unit |
 | `tunnels.delete {id, confirm}` | refused while a service uses it or while it is the default of several |
@@ -66,8 +68,9 @@ including the tunnel in Cloudflare.
 | `cloudflare.status/sync/restart/config.*  {tunnel}` | the existing route panel and config editor, for one tunnel |
 
 Moving a service to another tunnel adds its route to the new tunnel, points its DNS record there (only a record that pointed at
-one of this server's own tunnels is changed), then removes the old route. The app is not restarted. If any step fails, both
-configs and the record are put back.
+one of this server's own tunnels is changed), then removes the old route. The app is not restarted. If a step fails, both
+configs and the record are put back. Only trouble with the old tunnel does not stop the move, because a broken tunnel is a reason to leave it; one that is
+stopped is not started for it.
 
 When ATS cannot change the DNS record (the domain is in another Cloudflare account, or no token is stored), the old tunnel keeps the
 route, so the site stays up; the answer's `warnings` say where to point the record. Both tunnels follow a later port change.

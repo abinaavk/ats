@@ -23,6 +23,7 @@ class FakeCloudflare:
         self.zone_account = {name: next(iter(self.accounts)) for name in self.zones}
         self.tunnels = {}                    # tunnel id -> {id, name, account, config_src, secret, deleted, connections}
         self.allow_tunnels = True
+        self.refuse_accounts = False         # True: listing accounts is refused outright instead of answered with an empty list
         self.allow_accounts = True           # False: a token without Account Settings > Read lists no accounts
         self.records = []                    # dicts with id, zone, type, name, content, proxied, comment
         self.requests = []                   # (method, path-with-query, authorization header)
@@ -115,6 +116,8 @@ class FakeCloudflare:
                 return 200, {'success': True, 'errors': [], 'result': {k: new[k] for k in ('id', 'name', 'status')}}, None
             return self._fail(405, 'Method not allowed', 7001)
         tunnel = self.tunnels.get(tunnel_id)
+        if tunnel and tunnel['account'] == account and tunnel['deleted'] and method == 'GET' and not connections:
+            return 200, {'success': True, 'errors': [], 'result': dict(tunnel, deleted_at='2026-01-01T00:00:00Z', status='down')}, None
         if tunnel is None or tunnel['account'] != account or tunnel['deleted']:
             return self._fail(404, 'Tunnel not found', 1003)
         if connections:
@@ -143,6 +146,8 @@ class FakeCloudflare:
         query = {k: v[0] for k, v in parse_qs(parts.query).items()}
         path = parts.path.replace('/client/v4', '', 1)
         if method == 'GET' and path == '/accounts':
+            if self.refuse_accounts:
+                return self._fail(403, 'Unauthorized to access requested resource', 9109)
             if not self.allow_accounts:
                 return 200, {'success': True, 'errors': [], 'result': [], 'result_info': {'page': 1, 'total_pages': 0}}, None
             found = [{'id': x, 'name': self.accounts[x]} for x in seen]
