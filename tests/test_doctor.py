@@ -52,6 +52,28 @@ def levels(report):
     return {item['title']: item['level'] for item in report.items}
 
 
+class TunnelLineTests(unittest.TestCase):
+    def line(self, settings, binary='/usr/bin/cloudflared', active=()):
+        def run(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, 'active\n' if argv[-1] in active else 'failed\n', '')
+        report = doctor.Report()
+        with patch.object(cli, 'ats_settings', return_value=settings), patch('ats_tunnels.cloudflared_binary', return_value=binary), \
+                patch.object(doctor.subprocess, 'run', run):
+            doctor.cloudflared_line(report)
+        (item,) = report.items
+        return item
+
+    def test_missing_cloudflared_and_stopped_tunnels_are_reported(self):
+        two = {'tunnels': [{'name': 'home', 'service': 'a'}, {'name': 'work', 'service': 'b'}]}
+        self.assertEqual(self.line({}, None)['level'], doctor.WARN)
+        self.assertEqual(self.line(two, None)['level'], doctor.FAIL)
+        self.assertEqual(self.line({})['level'], doctor.WARN)
+        self.assertEqual(self.line(two, active=('a', 'b'))['level'], doctor.OK)
+        stopped = self.line(two, active=('a',))
+        self.assertEqual(stopped['level'], doctor.FAIL)
+        self.assertIn('work (failed)', stopped['detail'])
+
+
 class LocalDoctorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

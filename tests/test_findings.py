@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -652,7 +653,7 @@ class BackupEncryptionTests(AppTestCase):
         self.assert_nothing_uploaded()
         calls = self.env.calls().splitlines()
         self.assertEqual([c for c in calls if c.startswith("systemctl") and " svc" in c],
-                         ["systemctl stop svc", "systemctl start svc"])  # service is back up
+                         [])                                             # the service was never touched
         for d in self.mkdtemps:
             self.assertFalse(os.path.exists(d))                          # plaintext zip removed
         self.assertIn("refusing to upload", slurp(self.app.BACKUP_LOG))
@@ -948,7 +949,7 @@ class RestoreTests(AppTestCase):
         self.assertIn("Restore successful", out)
         self.assertEqual(slurp(os.path.join(self.db_dir, "data.db"), "rb"), b"restored")
         self.assertTrue([d for d in os.listdir(os.path.dirname(self.db_dir)) if d.startswith("svc_pre_restore_")])
-        self.assertEqual(len(modes), 1)
+        self.assertEqual({mode for _d, _prefix, mode in modes}, {0o700})      # the download folder and the staging folder
         d, prefix, mode = modes[0]
         self.assertEqual(prefix, "ats-restore-")
         self.assertEqual(mode, 0o700)
@@ -1398,6 +1399,43 @@ class SharedOperationTests(AppTestCase):
         self.assertIn("http://localhost:18001", cf)
         self.assertEqual(self.app.db.query("SELECT domain FROM services WHERE name='svc'", fetch_one=True)["domain"], "svc.example.com")
 
+    def cf_rules(self, text=None):
+        import yaml
+        if text is not None:
+            with open(self.env.cf_config, "w") as f:
+                f.write(text)
+            self.addCleanup(spit, self.env.cf_config, "ingress:\n  - service: http_status:404\n")      # shared by all tests
+        with open(self.env.cf_config) as f:
+            return [(rule.get("hostname"), rule.get("service")) for rule in yaml.safe_load(f)["ingress"]]
+
+    def test_a_new_route_goes_before_every_rule_that_would_catch_it(self):
+        self.cf_rules("ingress:\n  - hostname: '*.example.com'\n    service: http://localhost:1\n  - service: http://localhost:2\n")
+        self.app.cloudflare.add_route("New.example.com", 18001)
+        self.assertEqual(self.cf_rules()[0], ("new.example.com", "http://localhost:18001"))
+        self.app.cloudflare.add_route("other.org", 18002)
+        self.assertEqual(self.cf_rules()[-2:], [("other.org", "http://localhost:18002"), (None, "http://localhost:2")])
+        self.cf_rules("ingress: []\n")
+        self.app.cloudflare.add_route("a.org", 18001)
+        self.assertEqual(self.cf_rules()[-1], (None, "http_status:404"))                   # cloudflared refuses a config without one
+
+    def test_a_change_that_never_wrote_anything_does_not_bring_back_an_old_backup(self):
+        with open(self.env.cf_config + ".bak", "w") as f:
+            f.write("ingress: [{service: 'http_status:500'}]\n")
+        self.cf_rules("ingress: []\n")
+        spit(self.env.cf_config, "not: a tunnel\n")
+        with self.assertRaises(ValueError):
+            self.app.cloudflare.add_route("a.org", 18001)
+        self.assertEqual(slurp(self.env.cf_config), "not: a tunnel\n")
+        self.assertNotIn("restart cloudflared", self.env.calls())
+
+    def test_routes_added_at_the_same_time_are_all_kept(self):
+        import threading
+        self.cf_rules("ingress:\n  - service: http_status:404\n")
+        threads = [threading.Thread(target=self.app.cloudflare.add_route, args=(f"s{i}.example.com", 18000 + i)) for i in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(len(self.cf_rules()), 7)
+
     def test_a_domain_swap_never_takes_over_another_apps_hostname(self):
         svc = self.add_service()
         self.app.cloudflare.add_route("svc.example.com", 18001)
@@ -1441,6 +1479,7 @@ class SharedOperationTests(AppTestCase):
     def test_redeploy_replaces_code_and_updates_db(self):
         svc = self.add_service()
         spit(os.path.join(self.env.storage, "api", "svc", "OLD"), "x")
+        os.makedirs(os.path.join(self.env.storage, "api", "svc", ".git"), exist_ok=True)     # a checkout; the fake git reports OLD as tracked
         msgs, log = self.collect()
         res = self.app.service_redeploy("svc", svc, "https://tok123@github.com/o/new.git", "dev", log)
         self.assertTrue(res["ok"] and res["started"])
@@ -1486,6 +1525,7 @@ class SharedOperationTests(AppTestCase):
         svc = self.add_service()
         code = os.path.join(self.env.storage, "api", "svc")
         spit(os.path.join(code, "OLD"), "x")
+        os.makedirs(os.path.join(code, ".git"), exist_ok=True)
         spit(os.path.join(code, ".ats.env"), "TOKEN=kept\n")
         # The service is active only while the old code (the OLD marker) is in place.
         self._fake("systemctl", '#!/bin/sh\necho "systemctl $*" >> "$FAKE_STATE/calls.log"\n'
@@ -1517,6 +1557,21 @@ class SharedOperationTests(AppTestCase):
                 self.app.service_redeploy("svc", svc, "https://github.com/o/new.git", "main", log)
         self.assertTrue(os.path.exists(os.path.join(code, "OLD")))
         self.assertEqual([d for d in os.listdir(os.path.join(self.env.storage, "api")) if d.startswith(".")], [])
+
+    def test_a_folder_that_is_not_a_checkout_loses_nothing_in_a_redeploy(self):
+        svc = self.add_service()
+        code = os.path.join(self.env.storage, "api", "svc")
+        shutil.rmtree(os.path.join(code, ".git"), ignore_errors=True)
+        spit(os.path.join(code, "data.json"), "{}")
+        self.app.service_redeploy("svc", svc, "https://github.com/o/new.git", "main", lambda *a: None)
+        self.assertEqual(slurp(os.path.join(code, "data.json")), "{}")
+
+    def test_a_redeploy_without_a_code_folder_recreates_it(self):
+        svc = self.add_service()
+        path = os.path.join(self.env.storage, "api", "svc")
+        shutil.rmtree(path)
+        self.app.service_redeploy("svc", svc, "https://github.com/o/new.git", "main", lambda *a: None)
+        self.assertTrue(os.path.isfile(os.path.join(path, "app.py")))
 
     def test_a_redeploy_keeps_the_environment_file_and_logs(self):
         svc = self.add_service()

@@ -44,6 +44,36 @@ class OperationsTests(unittest.TestCase):
         ops.set_config(self.a, {'name': 'demo', 'backup_enabled': False})
         self.assertIsNone(ops.get(self.a, {'name': 'demo'})['schedule']['next_backup'])
 
+    def test_a_health_check_keeps_the_nightly_backup_until_backups_are_decided(self):
+        name = {'name': 'demo'}
+        ops.set_config(self.a, dict(name, health_enabled=True))
+        self.assertTrue(ops.get(self.a, name)['schedule']['legacy_midnight'])
+        ops.set_config(self.a, dict(name, backup_enabled=True))
+        self.assertNotIn('legacy_midnight', ops.get(self.a, name)['schedule'])
+        self.assertFalse(ops.config(self.a, 'demo')['nightly'])
+        ops.set_config(self.a, dict(name, backup_enabled=False, nightly=True))
+        self.assertTrue(ops.config(self.a, 'demo')['nightly'])
+        with ops.connection(self.a) as c: c.execute("UPDATE ops_config SET config='{\"backup_enabled\":false}'")     # saved by an older ATS
+        self.assertFalse(ops.config(self.a, 'demo')['nightly'])
+
+    def test_an_interrupted_deployment_does_not_stay_running(self):
+        record = ops.begin(self.a, self.s, 'update')
+        with ops.connection(self.a) as c: c.execute('UPDATE ops_deployments SET started=started-600 WHERE id=?', (record,))
+        state = lambda: next(x for x in ops.history(self.a, self.s)['deployments'] if x['id'] == record)
+        with self.a.service_lock('demo'):
+            ops.close_interrupted(self.a)
+            self.assertEqual(state()['status'], 'running')                  # somebody is still working on it
+        ops.collect(self.a)
+        self.assertEqual(state()['status'], 'failed')
+        self.assertIn('Interrupted', state()['error'])
+
+    def test_own_backups_have_no_verification_limit(self):
+        database = Path(self.host.env.storage) / 'database' / 'demo' / 'zeros.bin'
+        database.write_bytes(bytes(20 * 1024 ** 2))                          # compresses about 1000 to 1
+        made = ats_api.backup_create(self.a, {'name': 'demo'})
+        row = self.a.db.query('SELECT id FROM backups WHERE filename=?', (made['filename'],), fetch_one=True)
+        self.assertIn('verified_at', ops.verify_backup(self.a, {'name': 'demo', 'id': row['id']}))
+
     def test_local_http_checks_do_not_follow_redirects_and_alert_recovery(self):
         class Handler(BaseHTTPRequestHandler):
             code = 302
@@ -116,6 +146,22 @@ class OperationsTests(unittest.TestCase):
             else: ops.collect(self.a)
         self.assertEqual(len(ats_api.backup_list(self.a, {'name': 'demo'})['backups']), 2)
         self.assertTrue(any(x['kind'] == 'backup' and x['active'] for x in ops.get(self.a, {'name': 'demo'})['alerts']))
+
+    def test_old_logs_are_rotated_and_recent_activity_survives_it(self):
+        self.a.audit_log('MARKER_BEFORE', 'demo')
+        with mock.patch.object(self.a, 'LOG_LIMIT', 10):
+            self.assertIn('audit.trace', self.a.rotate_logs())
+        self.a.audit_log('MARKER_AFTER', 'demo')
+        actions = [x['action'] for x in ops.activity(self.a, 'demo')]
+        self.assertEqual((actions[0], 'MARKER_BEFORE' in actions), ('MARKER_AFTER', True))
+        self.a.logger.info('still written after the rotation')
+        self.assertIn('still written', Path(self.a.LOG_FILE).read_text())
+
+    def test_a_log_search_looks_further_back_than_the_lines_it_returns(self):
+        log = Path(runtime.paths(self.a, self.s)[0]) / 'logs' / 'stdout.log'
+        log.write_text('ERROR first\n' + 'fine\n' * 5000 + 'ERROR second\n')
+        found = ats_api.logs(self.a, {'name': 'demo', 'source': 'stdout', 'lines': 100, 'grep': 'error'})
+        self.assertEqual(found['lines'], ['ERROR first', 'ERROR second'])
 
     def test_activity_never_returns_secret_metadata(self):
         self.a.audit_log('CONFIG', 'demo', {'env': {'TOKEN': 'never-display'}, 'webhook_secret': 'hidden'})

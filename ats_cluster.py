@@ -65,6 +65,18 @@ def github_repository(url):
     return match.group(1)
 
 
+def clone_repository(url):
+    """owner/repository from a clone URL on any Git host (GitHub, or a Forgejo or Gitea of your own): its last two path parts."""
+    text = (url or '').strip()
+    if GITHUB_URL.fullmatch(text):
+        return github_repository(text)
+    match = re.fullmatch(r'(?:https?://|ssh://)[^/\s]+/(?P<path>\S+)|[^@/\s]+@[^:/\s]+:(?P<scp>\S+)', text)
+    parts = [x for x in re.sub(r'(?:\.git)?/*$', '', (match['path'] or match['scp']) if match else '', flags=re.I).split('/') if x]
+    if len(parts) < 2 or not REPO.fullmatch('/'.join(parts[-2:])):
+        raise ValueError('The service repository URL does not name an owner and a repository')
+    return '/'.join(parts[-2:])
+
+
 def canonical_repository(value):
     """owner/repository exactly as GitHub names it in a delivery (repository.full_name), lower-cased for the registry.
 

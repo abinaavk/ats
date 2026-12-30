@@ -47,6 +47,28 @@ ENGINES = {'postgres': 'postgres', 'postgresql': 'postgres', 'mysql': 'mysql', '
 LOCAL_HOSTS = ('localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0', '')
 
 
+APP_OBJECT = re.compile(r'^(\w+)\s*(?::[^=\n]+)?=\s*(?:\w+\.)?(Flask|get_wsgi_application|Bottle|FastAPI|Starlette|Quart|get_asgi_application)\(', re.M)
+APP_FACTORY = re.compile(r'^def\s+(create_app|make_app|app_factory)\(\s*(?:\)|[^)\n]*=[^)\n]*\))', re.M)          # callable without arguments
+PROCFILE_APP = re.compile(r'\bgunicorn\b[^\n]*?\s([A-Za-z_][\w.]*:[A-Za-z_]\w*(?:\(\))?)')
+ASGI = {'FastAPI', 'Starlette', 'Quart', 'get_asgi_application'}
+APP_FILES = ['app.py', 'wsgi.py', 'main.py', 'server.py', 'run.py', 'application.py', 'index.py']
+
+
+def _entrypoints(rel, text):
+    """[(rank, module:object, source, asgi)] a Python file offers to gunicorn; the lowest rank is the best guess."""
+    name = os.path.basename(rel)
+    if name == 'Procfile':
+        return [(0, m.group(1), f'{rel}:{_line(text, m.start())}', False) for m in PROCFILE_APP.finditer(text)]
+    parts = rel[:-3].split(os.sep) if rel.endswith('.py') else []
+    if not parts or len(parts) > 3 or not all(p.isidentifier() for p in parts) or name.startswith(('test_', 'conftest')) or 'tests' in parts:
+        return []
+    module = '.'.join(parts[:-1] if parts[-1] == '__init__' and len(parts) > 1 else parts)
+    rank = 10 * len(parts) + (APP_FILES.index(name) if name in APP_FILES else 8)
+    found = [(rank + (0 if m.group(1) in ('app', 'application') else 1), f'{module}:{m.group(1)}', f'{rel}:{_line(text, m.start())}', m.group(2) in ASGI)
+             for m in APP_OBJECT.finditer(text)]
+    return found or [(rank + 5, f'{module}:{m.group(1)}()', f'{rel}:{_line(text, m.start())}', False) for m in APP_FACTORY.finditer(text)]
+
+
 def _files(root):
     count = 0
     root = os.path.realpath(root)
@@ -93,8 +115,9 @@ def inspect_tree(root):
         names.add(entry)
     runtime = ('docker' if 'Dockerfile' in names else 'node' if 'package.json' in names else
                'python' if names & {'requirements.txt', 'pyproject.toml', 'Pipfile', 'app.py', 'wsgi.py', 'setup.py'} else None)
-    ports, databases, reads_port = [], [], False
+    ports, databases, reads_port, entries = [], [], False, []
     for rel, text in _files(root):
+        entries += _entrypoints(rel, text)
         if READS_PORT.search(text):
             reads_port = True
         for kind, pattern in PORT_PATTERNS:
@@ -147,8 +170,17 @@ def inspect_tree(root):
     dbs = list(summary.values())[:5]
     container = next((p['port'] for p in ports if p['kind'] == 'dockerfile'), None)
     fixed = [p for p in ports if p['kind'] in ('flask', 'node', 'uvicorn') and not reads_port]
+    entries = sorted(entries) if runtime == 'python' else []
+    own_config = 'gunicorn.conf.py' in names
     return {
         'runtime': runtime,
+        'entrypoint': entries[0][1] if entries else None,
+        'entrypoint_source': entries[0][2] if entries else None,
+        'entrypoint_warning': (f"{entries[0][1]} is an ASGI app (FastAPI, Starlette, Quart). ATS starts Python apps with gunicorn's normal workers, which "
+                               "cannot run it: add uvicorn to requirements.txt and a gunicorn.conf.py with worker_class = 'uvicorn.workers.UvicornWorker'.")
+                              if entries and entries[0][3] and not own_config else
+                              'No Flask, Django or other WSGI app object was found. ATS starts app:app (the object app in app.py) unless you name another.'
+                              if runtime == 'python' and not entries else None,
         'ports': ports[:10],
         'container_port': container,
         'reads_port': reads_port,
@@ -170,6 +202,8 @@ def advice(s_storage, name, result):
                      'up and the only one besides the app folder the service may write to.')
     elif result.get('database_mode') == 'remote':
         lines.append('The database is on another host, so ATS will not back it up. Back it up where it runs.')
+    if result.get('entrypoint_warning'):
+        lines.append(result['entrypoint_warning'])
     if result.get('fixed_port_warning'):
         lines.append(result['fixed_port_warning'])
     return lines

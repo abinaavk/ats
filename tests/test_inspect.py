@@ -62,6 +62,19 @@ class InspectTree(unittest.TestCase):
             r = inspect.inspect_tree(root)
         self.assertEqual(r['ports'], [])
 
+    def test_the_app_entry_point_is_found(self):
+        entry = lambda files: (lambda r: (r['entrypoint'], r['entrypoint_warning'] and r['entrypoint_warning'][:25]))(self.check(dict({'requirements.txt': 'flask'}, **files)))
+        flask = 'from flask import Flask\napp = Flask(__name__)\n'
+        self.assertEqual(entry({'app.py': flask}), ('app:app', None))
+        self.assertEqual(entry({'main.py': flask, 'tests/app.py': flask}), ('main:app', None))
+        self.assertEqual(entry({'shop/__init__.py': 'def create_app(config=None):\n    pass\n'}), ('shop:create_app()', None))
+        self.assertEqual(entry({'run.py': 'def create_app(config):\n    pass\n'})[0], None)                      # needs an argument
+        self.assertEqual(entry({'site/wsgi.py': 'application = get_wsgi_application()\n', 'manage.py': ''}), ('site.wsgi:application', None))
+        self.assertEqual(entry({'app.py': flask, 'Procfile': 'web: gunicorn --workers 2 web.start:server\n'}), ('web.start:server', None))
+        self.assertEqual(entry({'main.py': 'app = FastAPI()\n'}), ('main:app', 'main:app is an ASGI app (F'[:25]))
+        self.assertEqual(entry({'main.py': 'app: FastAPI = FastAPI()\n', 'gunicorn.conf.py': 'worker_class = "x"'}), ('main:app', None))
+        self.assertEqual(entry({'x.py': ''}), (None, 'No Flask, Django or other'))
+
     def test_nothing_found(self):
         r = self.check({'README.md': '# hello'})
         self.assertEqual((r['runtime'], r['ports'], r['databases'], r['database_mode']), (None, [], [], None))

@@ -39,6 +39,8 @@ if [ "$1" = install ]; then
     case "$pkg" in
       docker.io) printf '#!/bin/sh\\necho "Docker version 27.0.0"\\n' > "$FAKE_BIN/docker"; chmod +x "$FAKE_BIN/docker";;
       rclone) printf '#!/bin/sh\\necho "rclone v1.60"\\n' > "$FAKE_BIN/rclone"; chmod +x "$FAKE_BIN/rclone";;
+      nodejs) printf '#!/bin/sh\\necho "v20.1.0"\\n' > "$FAKE_BIN/node"; chmod +x "$FAKE_BIN/node";;
+      cloudflared) printf '#!/bin/sh\\necho "cloudflared version 2026.1.0"\\n' > "$FAKE_BIN/cloudflared"; chmod +x "$FAKE_BIN/cloudflared";;
     esac
   done
 fi
@@ -430,9 +432,9 @@ class InstallTests(Base):
         self.assertEqual((result['installed'], result['already']), (False, True))
         self.assertNotIn('apt-get', self.env.calls())
 
-    def test_only_docker_and_rclone_with_fixed_packages_can_be_installed(self):
-        for bad in ('git', 'docker.io', 'docker; rm -rf /', '', None, ['docker']):
-            with self.assertRaisesRegex(ValueError, 'Only docker and rclone'):
+    def test_only_listed_tools_with_fixed_packages_can_be_installed(self):
+        for bad in ('curl', 'docker.io', 'docker; rm -rf /', '', None, ['docker']):
+            with self.assertRaisesRegex(ValueError, 'Only cloudflared, docker, git'):
                 runtime.install_dependency(self.a, {'name': bad})
         self.assertNotIn('apt-get', self.env.calls())
 
@@ -496,13 +498,46 @@ class InstallTests(Base):
         self.assertTrue(self.install('rclone')['installed'])
         self.assertIn('dnf install -y rclone', self.env.calls())
 
+    def cloudflare_paths(self):
+        keyring, source = self.root / 'keys' / 'cloudflare-main.gpg', self.root / 'apt' / 'cloudflared.list'
+        mock.patch.object(runtime, 'APT_KEYRING', str(keyring)).start()
+        mock.patch.object(runtime, 'APT_SOURCE', str(source)).start()
+        return keyring, source
+
+    def test_cloudflared_comes_from_cloudflares_signed_repository(self):
+        (self.bin / 'cloudflared').unlink()
+        keyring, source = self.cloudflare_paths()
+        with mock.patch.object(runtime, 'fetch_package_file', return_value=b'key') as fetch:
+            result = self.install('cloudflared')
+        fetch.assert_called_once_with('cloudflare-main.gpg')
+        self.assertTrue(result['installed'])
+        self.assertEqual(keyring.read_bytes(), b'key')
+        self.assertEqual(source.read_text(), f'deb [signed-by={keyring}] https://pkg.cloudflare.com/cloudflared any main\n')
+        self.assertEqual(source.stat().st_mode & 0o777, 0o644)
+        self.assertRegex(self.env.calls(), r'apt-get install -y .* cloudflared')
+
+    def test_a_failed_cloudflared_install_leaves_no_repository_behind(self):
+        (self.bin / 'cloudflared').unlink()
+        keyring, source = self.cloudflare_paths()
+        with mock.patch.object(runtime, 'fetch_package_file', return_value=b'key'), self.assertRaises(self.a.ServiceOpError):
+            self.install('cloudflared', FAKE_APT_FAIL='net')
+        self.assertFalse(keyring.exists() or source.exists())
+        with mock.patch.object(runtime, 'fetch_package_file', side_effect=ValueError('could not be reached')), self.assertRaisesRegex(self.a.ServiceOpError, 'could not be reached'):
+            self.install('cloudflared')
+        self.assertFalse(source.exists())
+
+    def test_node_brings_npm(self):
+        (self.bin / 'node').unlink(missing_ok=True)
+        self.install('node')
+        self.assertRegex(self.env.calls(), r'apt-get install -y .* nodejs npm')
+
     def test_missing_tools_are_reported_as_installable_with_the_package_manager(self):
         import ats_api
         deps = ats_api.dependencies(self.a)
         for key in ('docker', 'rclone'):
             self.assertFalse(deps[key]['ok'])
             self.assertEqual((deps[key]['installable'], deps[key]['package_manager']), (True, 'apt'))
-        self.assertNotIn('installable', deps['git'])
+        self.assertNotIn('installable', deps['openssl'])
         with mock.patch.object(runtime, 'package_manager', lambda: None):
             self.assertFalse(ats_api.dependencies(self.a)['docker']['installable'])
 

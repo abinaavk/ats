@@ -6,7 +6,7 @@ import json
 import re
 import time
 import urllib.parse
-from ats_cluster import Store, TransportError, github_repository, remote
+from ats_cluster import Store, TransportError, clone_repository, remote
 
 
 RETAIN_SECONDS = 30 * 86400          # delivery records are kept this long for duplicate protection (GitHub redelivers within days)
@@ -204,55 +204,89 @@ async def follow_remote_job(server, job_id, call=None, sleep=None, clock=time.mo
     return 'dispatched', 'Forwarded to ' + server['name'] + '; still running after 45 minutes (check its webhook history)'
 
 
-async def process(a, store, delivery):
-    with store.db() as db:
-        db.execute('BEGIN IMMEDIATE')
-        row = db.execute('SELECT * FROM seen WHERE scope=\'webhook\' AND nonce=? AND state=\'pending\'', (delivery,)).fetchone()
-        if not row:
-            return
-        db.execute('UPDATE seen SET state=\'running\' WHERE scope=\'webhook\' AND nonce=?', (delivery,))
-    data = json.loads(row['result']); mapping = data['route']
-    status = 'failed'
-    job_id = server = None
-    try:
-        server = store.server(mapping['server_id'])
-        if server['local']:
-            service = a.get_service_by_name(mapping['service'])
-            try:
-                actual = github_repository((service or {}).get('repo_url') or '')
-            except ValueError:
-                actual = None
-            if not service or service['branch'] != mapping['branch'] or (actual or '').lower() != mapping['repository'].lower():
-                raise ValueError('Local service/branch no longer matches mapping')
-            if not service.get('auto_update', 1):
-                raise Skipped('auto update is turned off for this service')
-            await asyncio.to_thread(a.service_git_update, mapping['service'], service, a._logger_log)
-            result = {'updated': True}
-        else:
-            result = await asyncio.to_thread(remote, server, {'kind': 'http', 'method': 'POST',
-                'path': '/api/manage/services/'+mapping['service']+'/action',
-                'body': {'action': 'update'}, 'delivery': delivery,
-                'repository': mapping['repository'], 'branch': mapping['branch'],
-                'ref': data['payload'].get('ref'), 'commit': data['payload'].get('after')})
-            if result.get('status', 500) >= 400:
-                reason = _remote_error(result)
-                raise ValueError(server['name'] + ' refused the update' + (': ' + reason if reason else f" (HTTP {result.get('status')})"))
-            body = result.get('body') if isinstance(result.get('body'), dict) else {}
-            job_id = (body.get('data') or {}).get('job_id') if isinstance(body.get('data'), dict) else None
-            result = {'dispatched': True, 'job_id': job_id}
-        status = 'updated' if server['local'] else 'dispatched'
-    except Skipped as skipped:
-        status, result = 'skipped', {'skipped': str(skipped)}
-    except Exception as exc:
-        # Do not blindly retry an operation whose result may be ambiguous.
-        result = {'error': failure_reason(a, exc)}
-        a.logger.warning('Webhook delivery %s for %s failed: %s', delivery, mapping.get('service'), result['error'])
+_TASKS = set()
+RETRY_LIMIT = 3600                   # how long a push waits for a busy service or a server that cannot be reached
+BUSY_INTERVAL, OFFLINE_INTERVAL = 10, 30
+OFFLINE = {'unavailable', 'refused', 'dns', 'network', 'timeout'}        # the destination runs a delivery once, however often it arrives
+
+
+def retry_after(exc):
+    """Seconds until a delivery that failed with `exc` is worth another try, or None when trying again cannot help."""
+    if type(exc).__name__ == 'ServiceBusyError':
+        return BUSY_INTERVAL
+    if isinstance(exc, TransportError) and getattr(exc, 'code', '') in OFFLINE:
+        return OFFLINE_INTERVAL
+    return None
+
+
+async def process(a, store, delivery, sleep=None, clock=time.monotonic):
+    """Run one accepted delivery. A push that arrives while its service is being updated, or while its server is offline for a
+    moment, waits and is run then: dropping it left the site on the previous code until somebody pushed again."""
+    sleep = sleep or asyncio.sleep
+    give_up, event = clock() + RETRY_LIMIT, None
+    while True:
+        with store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM seen WHERE scope=\'webhook\' AND nonce=? AND state=\'pending\'', (delivery,)).fetchone()
+            if not row:
+                return
+            db.execute('UPDATE seen SET state=\'running\' WHERE scope=\'webhook\' AND nonce=?', (delivery,))
+        data = json.loads(row['result']); mapping = data['route']
+        ref, commit = (data.get('payload') or {}).get('ref'), (data.get('payload') or {}).get('after')
+        job_id = server = None
+        try:
+            server = store.server(mapping['server_id'])
+            if server['local']:
+                service = a.get_service_by_name(mapping['service'])
+                try:
+                    actual = clone_repository((service or {}).get('repo_url') or '')
+                except ValueError:
+                    actual = None
+                if not service or service['branch'] != mapping['branch'] or (actual or '').lower() != mapping['repository'].lower():
+                    raise ValueError('Local service/branch no longer matches mapping')
+                if not service.get('auto_update', 1):
+                    raise Skipped('auto update is turned off for this service')
+                await asyncio.to_thread(a.service_git_update, mapping['service'], service, a._logger_log)
+                result = {'updated': True}
+            else:
+                result = await asyncio.to_thread(remote, server, {'kind': 'http', 'method': 'POST',
+                    'path': '/api/manage/services/'+mapping['service']+'/action',
+                    'body': {'action': 'update'}, 'delivery': delivery,
+                    'repository': mapping['repository'], 'branch': mapping['branch'],
+                    'ref': ref, 'commit': commit})
+                if result.get('status', 500) >= 400:
+                    reason = _remote_error(result)
+                    raise ValueError(server['name'] + ' refused the update' + (': ' + reason if reason else f" (HTTP {result.get('status')})"))
+                body = result.get('body') if isinstance(result.get('body'), dict) else {}
+                job_id = (body.get('data') or {}).get('job_id') if isinstance(body.get('data'), dict) else None
+                result = {'dispatched': True, 'job_id': job_id}
+            status = 'updated' if server['local'] else 'dispatched'
+        except Skipped as skipped:
+            status, result = 'skipped', {'skipped': str(skipped)}
+        except Exception as exc:
+            wait = retry_after(exc)
+            if wait and clock() < give_up:
+                if event is None:
+                    where = 'its server is reachable again' if wait == OFFLINE_INTERVAL else 'the update already running has finished'
+                    event = a.record_webhook_event(mapping['service'], 'push', ref, commit, 'accepted',
+                                                   'Waiting until ' + where, delivery=delivery, signature='verified')
+                with store.db() as db:                     # pending again: a restart while waiting picks it up too
+                    db.execute("UPDATE seen SET state='pending' WHERE scope='webhook' AND nonce=? AND state='running'", (delivery,))
+                await sleep(wait)
+                continue
+            status = 'busy' if type(exc).__name__ == 'ServiceBusyError' else 'failed'
+            # Do not blindly retry an operation whose result may be ambiguous.
+            result = {'error': failure_reason(a, exc)}
+            a.logger.warning('Webhook delivery %s for %s failed: %s', delivery, mapping.get('service'), result['error'])
+        break
     nonces = [delivery] + ([data['fingerprint']] if data.get('fingerprint') else [])        # the delivery row and its content-fingerprint twin
     with store.db() as db:
         db.execute('UPDATE seen SET state=?,result=? WHERE scope=\'webhook\' AND nonce IN (%s)' % ','.join('?' * len(nonces)), (status, json.dumps(result), *nonces))
     message = ('Forwarded to ' + server['name'] + '; waiting for its update to finish') if status == 'dispatched' and job_id else json.dumps(result)[:500]
-    event = a.record_webhook_event(mapping['service'], 'push', data['payload']['ref'], data['payload']['after'],
-                                   status, message, delivery=delivery, signature='verified')
+    if event is None:
+        event = a.record_webhook_event(mapping['service'], 'push', ref, commit, status, message, delivery=delivery, signature='verified')
+    else:
+        a.update_webhook_event(event, status, message)
     if status == 'dispatched' and job_id and isinstance(job_id, str) and re.fullmatch('[0-9a-f]{16}', job_id):
         final, text = await follow_remote_job(server, job_id)
         a.update_webhook_event(event, final, text)
@@ -280,6 +314,8 @@ async def recover(a):
                            (json.dumps({'error': 'could not be recovered after a restart: ' + type(exc).__name__}), nonce))
 
     tasks = getattr(a, '_WEBHOOK_TASKS', None)
+    if tasks is None:
+        tasks = _TASKS                              # asyncio itself keeps only a weak reference to a running task
     for row in rows:
         try:
             data = json.loads(row['result'])
@@ -292,6 +328,5 @@ async def recover(a):
                            (json.dumps({'error': 'could not be recovered after a restart: ' + type(exc).__name__}), row['nonce']))
             continue
         task = asyncio.create_task(one(row['nonce']))
-        if tasks is not None:
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)

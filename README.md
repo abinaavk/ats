@@ -4,7 +4,7 @@ Linux service manager for Python, Node and Docker apps with systemd and Cloudfla
 
 **Tech stack:** Python, SQLite, systemd, optional Docker, Cloudflare tunnels and webhooks.
 
-**Status:** TODO — owner to confirm active / finished / archived. See the existing verification notes for current implementation limits.
+**Status:** active. See the verification notes for current implementation limits.
 
 
 Root-only service manager for Python/Flask, Node and optional Docker services,
@@ -84,6 +84,15 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
 - Storage settings affect future deployments. Existing service and local backup
   paths are retained. Backups cover the service database directory; Docker mounts
   that directory at `/data`. Keep encryption keys with your recovery material.
+- A backup holds the whole database directory, subfolders included. When the subfolders are larger than a quarter of the free
+  disk space, only the files at the top are taken and the backup says so. A restore never deletes a folder its backup lacks.
+- Without a schedule of its own every service is backed up at midnight (the last 7 are kept). When `rclone` has the Drive remote,
+  an encrypted copy also goes there nightly. Services keep running during both.
+- A redeploy keeps the files an app stores in its own code folder (uploads, a local database, `.env`); files changed by hand
+  that belong to the repository are replaced and saved as a patch in `logs/`.
+- Python services run `app:app` with gunicorn unless you name another entry point (`module:object`) when deploying or in
+  Configuration. An app's own `gunicorn.conf.py` is used when it has one.
+- A push that arrives while the service is being updated, or while its server is offline, waits (up to an hour) and then runs.
 - Cloudflare sync repairs current service routes and preserves unrelated routes
   and catch-all rules. Unowned routes require manual review rather than automatic
   deletion.
