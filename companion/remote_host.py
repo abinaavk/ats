@@ -25,6 +25,8 @@ def dispatch(value):
     import app as host
     with host.app.test_request_context(path, method=method, json=value.get('body'),
                                        headers={'X-Requested-With':'ats-monitor'}):
+        import access
+        access.g.actor = _actor(value.get('actor'))          # who the Monitor says is asking, for this server's own log
         adapter = host.app.url_map.bind('localhost')
         endpoint, arguments = adapter.match(u.path, method=method)
         if endpoint.startswith(('security.', 'cluster.')):
@@ -50,6 +52,13 @@ def dispatch(value):
         if not response.is_json:
             raise ValueError('Only JSON remote routes are supported')
         return {'status':response.status_code, 'body':response.get_json()}
+
+
+def _actor(value):
+    """The person, key or push the Monitor named in its signed request. An older Monitor names nobody."""
+    if not isinstance(value, dict) or not all(isinstance(value.get(k), str) for k in ('kind', 'name')):
+        return {'kind': 'system', 'name': 'Monitor', 'via': 'monitor'}
+    return {'kind': value['kind'][:20], 'name': value['name'][:80], 'via': str(value.get('via') or '')[:40]}
 
 
 def _repository(url):

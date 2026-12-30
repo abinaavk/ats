@@ -45,7 +45,7 @@ class Relay:
         self.spawn, self.sleep, self.call, self.run = spawn, sleep, call, run
         self.sid = None
         self.closed = False
-        self.ended = False
+        self.ended, self.actor = False, None
         self.pending = collections.deque()
         self.size = (24, 80)
         self.size_changed = False
@@ -91,6 +91,8 @@ class Relay:
     def _run(self):
         rows, cols = self.size
         payload = {'kind': 'term.open', 'rows': rows, 'cols': cols, 'target': self.target}
+        if self.actor:
+            payload['actor'] = self.actor         # who opened it, for that server's own log
         if self.container:
             payload['container'] = self.container
         if self.name:
@@ -184,6 +186,14 @@ class Relay:
 MAX_RELAYS = 6
 
 
+def _actor(auth_id):
+    try:
+        import security
+        return security.actor_of_session(auth_id)
+    except Exception:
+        return None
+
+
 def attach(socketio, sessions, sid, server_id, auth_id, *, namespace, output_event, exit_event, authorized,
            target='shell', container=None, name=None, rows=24, cols=80, info_event=None):
     """Bind a browser socket to a session on the Global `server_id`; every failure is shown in the terminal itself."""
@@ -218,6 +228,7 @@ def attach(socketio, sessions, sid, server_id, auth_id, *, namespace, output_eve
 
     relay = Relay(server, emit, finished, authorized, target=target, container=container, name=name,
                   spawn=socketio.start_background_task, sleep=socketio.sleep, info=info if info_event else None)
+    relay.actor = _actor(auth_id)
     sessions[sid] = {'relay': relay, 'auth_id': auth_id}
     relay.start(rows, cols)
     return relay

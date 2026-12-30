@@ -1,8 +1,12 @@
-"""Audit trail of administrative actions: which device did what, on which server, and when.
+"""The Monitor's log: everything done through it, by whom, on what, on which server, how it ended and how long it took.
 
-Entries are written to the same ``security_audit`` table as sign-ins. The text recorded is only the action,
-the server's name and the name of the thing acted on (service, package, hostname). Terminal keystrokes and
-output, file contents, environment values, secrets and request bodies are never recorded.
+Entries are written to the same ``security_audit`` table as sign-ins, for people, API keys and connected apps alike, also when
+the request was refused. Every request that is not a read is written without a feature doing anything; RULES only gives it a
+better name than its endpoint. Reads are written for API keys. The text recorded is only the action, the server's name and the
+name of the thing acted on (service, package, hostname). Terminal keystrokes and output, file contents, environment values,
+secrets and request bodies are never recorded.
+
+What ATS itself does on a server, also when nobody asked through the Monitor, is in that server's own log (log_api.py shows both).
 """
 import re
 
@@ -109,19 +113,79 @@ def describe(server, thing=None, status=None):
     return text + (f' · failed (HTTP {status})' if status and status >= 400 else '')
 
 
-def install(app):
-    from flask import g, request
+# Requests that change nothing worth reading later, or that write their own entry.
+SILENT = {'keepalive', 'fleet.mutes_seen', 'github.route_poll', 'oauth.authorize', 'login'}
+REPEATS = 600          # seconds: the same read by the same key is written once in this time, so that polling cannot push out older entries
+DENIED_REPEATS = 60
 
+
+def _action():
+    """(action, thing) of any request: its declared name, or one made from its endpoint, so nothing goes by unnamed."""
+    from flask import g, request
+    hit = classify(request.method, request.path, request.get_json(silent=True))
+    if hit:
+        return hit
+    args = request.view_args or {}
+    thing = next((n[2] for n in getattr(g, 'needs', []) if isinstance(n[2], str)), None) or next((v for k, v in args.items() if isinstance(v, str) and k != 'sid'), None)
+    name = (request.endpoint or 'unknown').split('.')
+    words = '_'.join([name[0].replace('_api', '')] + [n.replace('route_', '').replace('api_', '') for n in name[1:]])
+    if request.method in ('GET', 'HEAD'):
+        words = 'read_' + words
+    return words, thing if isinstance(thing, str) and SAFE_VALUE.fullmatch(thing) else None
+
+
+def _outcome(response):
+    from flask import g
+    if getattr(g, 'refused', None):
+        return 'waiting' if response.status_code == 202 else 'denied'
+    if response.status_code in (401, 403):
+        return 'denied'
+    return 'ok' if response.status_code < 400 else 'failed'
+
+
+def record_request(app, response):
+    """Write down how a request of a signed-in person or a key ended: who, what, on what, where, the result and how long it took."""
+    import time
+
+    from flask import g, request
+    who = getattr(g, 'who', None)
+    reading = request.method in ('GET', 'HEAD', 'OPTIONS')
+    if who is None or request.endpoint in SILENT or (reading and not who.key and not getattr(g, 'refused', None)):
+        return
+    action, thing = _action()
+    outcome = _outcome(response)
+    body = response.get_json(silent=True) if response.is_json else None
+    body = body if isinstance(body, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    ask = getattr(g, 'ask', None)
+    sid = (request.view_args or {}).get('sid') or request.headers.get('X-ATS-Target') or None
+    label = server_label(sid) if sid or ask else 'this server'
+    end = {'status': response.status_code, 'outcome': outcome, 'ms': int((time.monotonic() - g.started) * 1000), 'server_id': sid, 'server': label,
+           'job_id': str(data['job_id'])[:64] if data.get('job_id') else None,
+           'error': str(getattr(g, 'refused', None) or body.get('error') or '')[:300] or None if outcome != 'ok' else None}
+    with security.database() as db:
+        written = getattr(g, 'audited', [])
+        if written:
+            # The feature wrote its own entry, with better words. Add how it ended.
+            for ident in written:
+                db.execute('UPDATE security_audit SET ' + ','.join(f'{k}=coalesce({k},?)' for k in end) + ' WHERE id=?', (*end.values(), ident))
+            return
+        if reading or outcome in ('denied', 'waiting'):
+            same = db.execute('SELECT 1 FROM security_audit WHERE at>? AND action=? AND account_id=? AND key_id IS ? AND target IS ? AND server_id IS ? AND outcome=? LIMIT 1',
+                              (time.time() - (REPEATS if reading and outcome == 'ok' else DENIED_REPEATS), action, who.account['id'], who.key['id'] if who.key else None,
+                               thing, sid, outcome)).fetchone()
+            if same:
+                return
+        security.audit(db, action, (g.auth or {}).get('device_id'), describe(label, thing, response.status_code), target=thing, **end)
+
+
+def install(app):
     @app.after_request
-    def record_remote_actions(response):
-        if request.method == 'GET' or not getattr(g, 'auth', None) or response.status_code in (401, 403):
-            return response
+    def record_actions(response):
         try:
-            hit = classify(request.method, request.path, request.get_json(silent=True))
-            if hit:
-                action, thing = hit
-                security.record(action, describe(server_label(request.headers.get('X-ATS-Target')), thing, response.status_code))
+            record_request(app, response)
         except Exception:
-            # The audit trail must never be able to break the request it records.
+            # The log must never be able to break the request it records.
+            from flask import request
             app.logger.warning('audit hook failed for %s %s', request.method, request.path)
         return response

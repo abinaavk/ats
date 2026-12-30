@@ -54,6 +54,21 @@ import manage_api
 app.register_blueprint(manage_api.bp)
 import databases_api
 app.register_blueprint(databases_api.bp)
+# Accounts, what they may use (access.py checks every request), API keys, and the log of everything done here
+import accounts
+app.register_blueprint(accounts.bp)
+import api_keys
+app.register_blueprint(api_keys.bp)
+import log_api
+app.register_blueprint(log_api.bp)
+app.register_blueprint(log_api.server_bp)
+# For other programs: the API (a key), and the MCP server for Claude and other AI apps (which a person connects)
+import api_v1
+app.register_blueprint(api_v1.bp)
+import oauth
+app.register_blueprint(oauth.bp)
+import mcp_server
+app.register_blueprint(mcp_server.bp)
 import github_api
 app.register_blueprint(github_api.bp)
 import git_hosts
@@ -110,7 +125,7 @@ BACKUP_DIR   = ats_config.backup_dir()
 @app.route('/')
 def index():
     return render_template('index.html', server_name=ats_config.server_name(),
-                           device_trusted=security.current_device_is_trusted())
+                           device_trusted=security.current_device_is_trusted(), me=security.g.who.public())
 
 @app.route('/api/audit')
 

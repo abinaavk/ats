@@ -5,7 +5,7 @@ import sqlite3
 import time
 from flask import Blueprint, current_app, g, jsonify, request
 import security
-from cluster_support import Store, remote, MAX_BODY, registry, TransportError
+from cluster_support import CONTROL, Store, remote, MAX_BODY, registry, TransportError
 
 bp = Blueprint('cluster', __name__)
 
@@ -74,6 +74,9 @@ def initialize(app):
                 if sid:
                     raise ValueError('Server registry has not been configured')
                 return
+            if CONTROL and not sid:
+                return jsonify(ok=False, code='no_server', error='Choose a server first.' if store.servers() else
+                               'No server has joined this Monitor yet. Add one in Settings, Servers.'), 503
             server = store.server(sid)
             if request.method != 'GET':
                 if request.headers.get('X-Requested-With') != 'ats-monitor' or not security.same_origin():
@@ -82,7 +85,8 @@ def initialize(app):
                 return jsonify(error='Request body too large'),413
             if server['local']:
                 return
-            body = request.get_json(silent=True)
+            import access
+            body = access.body() or request.get_json(silent=True)
             if request.method == 'POST' and isinstance(body, dict) and 'github_repo' in body and \
                     re.fullmatch(r'/api/manage/services(/[A-Za-z0-9_-]{1,64}/redeploy)?', request.path):
                 # The Global's Monitor has no GitHub token: resolve the picked repository here, before forwarding.
@@ -101,7 +105,8 @@ def initialize(app):
             return jsonify(result['body']),result['status']
         except (ValueError, OSError, sqlite3.Error) as exc:
             reason, code = explain(exc, 'Selected server is unavailable or invalid.', 'selected target')
-            return jsonify(ok=False, error=reason + ' No operation was sent to Local.', code=code),503
+            # In control mode there is no Local that an operation could have gone to by mistake.
+            return jsonify(ok=False, error=reason if CONTROL else reason + ' No operation was sent to Local.', code=code),503
 
 
 def existing():

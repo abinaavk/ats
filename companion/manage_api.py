@@ -147,6 +147,9 @@ def _guard():
 
 
 def _body():
+    import access
+    if access.body() is not None:
+        return dict(access.body())
     if not request.data:
         return {}
     d = request.get_json(silent=True, force=True)
@@ -387,12 +390,21 @@ def _bridge_error(error, code='failed', **extra):
     return ApiError(error, code, bridge=True, command=raw, **extra)
 
 
+def _signed(args, argv):
+    """The arguments with who asked, for ATS's log. An ATS from before it kept one would refuse the extra field."""
+    script = next((a for a in argv if a.endswith('.py')), None)
+    if not script or not os.path.isfile(os.path.join(os.path.dirname(script), 'ats_oplog.py')):
+        return args
+    import access
+    return dict(args, _actor=access.actor())
+
+
 def ats_call(op, args=None, timeout=SYNC_TIMEOUT):
     """Run one ats op synchronously. Returns `data` or raises ApiError."""
     raw, argv = ats_command()
     if not argv:
         raise _bridge_error('ATS_CLI is empty or malformed', 'unreachable')
-    payload = json.dumps(args or {})
+    payload = json.dumps(_signed(args or {}, argv))
     try:
         r = subprocess.run(argv + ['--api', op], input=payload, capture_output=True, text=True,
                            timeout=timeout)
@@ -665,7 +677,7 @@ def start_job(op, name, args, lock=None):
         args_path = os.path.join(d, 'args.json')
         fd = os.open(args_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as f:
-            json.dump(args, f)
+            json.dump(_signed(args, argv), f)
         meta = {'server_id': _origin_server(), 'id': jid, 'op': op, 'name': name, 'lock': lock, 'status': 'running', 'started': _now(),
                 'finished': None, 'pid': None, 'ticks': None, 'result': None}
         try:

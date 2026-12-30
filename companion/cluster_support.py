@@ -59,7 +59,17 @@ if CONTROL:
     sys.path.insert(0, str(_transport))    # control/ has no app.py, and must win over any ATS checkout on the path
 else:
     sys.path.append(str(_transport))
-from ats_cluster import Store, remote, MAX_BODY
+from ats_cluster import Store, MAX_BODY
+from ats_cluster import remote as _remote
+
+
+def remote(server, payload, **options):
+    """ATS's signed request to a paired server, with who is behind it: that server's own log names them (ats_oplog.py there; an
+    older ATS leaves the extra field alone)."""
+    import access
+    return _remote(server, payload if 'actor' in payload else dict(payload, actor=access.actor()), **options)
+
+
 try:
     from ats_cluster import github_repository
 except ImportError:  # An older ATS: the same rule ATS uses for mappings.
