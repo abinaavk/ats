@@ -63,15 +63,15 @@ On first run ATS offers to create a tunnel with a Cloudflare API token, or to us
 Monitor's Tunnels tab create, rename, start, stop, restart and delete them. An existing tunnel keeps working as the `default` one.
 See [docs/tunnels.md](docs/tunnels.md).
 
+## AI access
+
+AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).
+
 ## Databases
 
 ATS makes and looks after PostgreSQL databases: one user and secret each, links to services, HTTPS access from outside when you turn
 it on, nightly backups that can be restored or brought back. It also records where each service keeps its data. Use the Monitor's
 Databases page or option **B**. See [docs/databases.md](docs/databases.md).
-
-## AI access
-
-AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).
 
 ## Fleet operations
 
