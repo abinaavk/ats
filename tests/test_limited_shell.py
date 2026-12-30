@@ -153,6 +153,8 @@ class RealTests(Base):
         self.addCleanup(lambda: subprocess.run(['rm', '-rf', '--', str(in_usr)]))
         server = socket.socket(); server.bind(('0.0.0.0', 0)); server.listen(50); self.addCleanup(server.close)
         port = server.getsockname()[1]
+        near = socket.socket(socket.AF_UNIX); near.bind('\0ats-test'); near.listen(5); self.addCleanup(near.close)       # one without a file, which no folder hides
+        shared = Path('/dev/shm/ats-test'); shared.write_text('hunter2'); self.addCleanup(shared.unlink)
         own = [a for a in limited._own_addresses() if ':' not in a]
         with mock.patch.object(limited, 'private_paths', return_value=limited.private_paths(self.store) + [str(self.root), str(in_usr)]):
             said = self.shell(MAYA, '\n'.join([
@@ -160,10 +162,12 @@ class RealTests(Base):
                 *(f'timeout 3 bash -c "exec 3<>/dev/tcp/{a}/{port}" 2>/dev/null && echo REACHED-{a.replace(".", "-")}' for a in own),
                 'timeout 3 bash -c "exec 3<>/dev/tcp/169.254.169.254/80" 2>/dev/null && echo REACHED-metadata',
                 'sudo -n id 2>&1 | head -1', 'su root -c id </dev/null 2>&1 | head -1', 'unshare -r id 2>&1 | head -1',
-                'echo x > /usr/x 2>/dev/null && echo WROTE; echo x > /etc/x 2>/dev/null && echo WROTE',
+                'echo x > /usr/x 2>/dev/null && echo WROTE-$((1+1)); echo x > /etc/x 2>/dev/null && echo WROTE-$((1+1))',
+                'ls /dev/shm; [ -e /dev/shm/ats-test ] && echo SHARED-$((1+1))',
+                'python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.connect(chr(0)+\'ats-test\')" 2>/dev/null && echo LOCAL-$((1+1))',
                 'echo "others=$(ps -eo user= | sort -u | tr "\\n" " ")"', 'tty; stty size', 'echo kept > ~/file', 'python3 -c "print(1+1)"']))
         self.assertIn(f"id={made['user']}:{made['user']}", said)
-        for never in ('hunter2', 'hunter3', 'uid=0', 'WROTE', 'REACHED-1', 'REACHED-m', 'REACHED-2'):
+        for never in ('hunter2', 'hunter3', 'uid=0', 'WROTE-2', 'SHARED-2', 'LOCAL-2', 'REACHED-1', 'REACHED-m', 'REACHED-2'):
             self.assertNotIn(never, said.replace('echo REACHED-', 'echo '), never)
         self.assertRegex(said, r'\n40 200')
         self.assertEqual((Path(made['home']) / 'file').read_text(), 'kept\n')

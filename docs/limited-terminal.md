@@ -15,6 +15,9 @@ Each time, before the prompt appears, the sandbox checks all this from the insid
 make such a sandbox, the terminal says why and closes. **It never falls back to a wider shell.** It needs systemd 247 or newer and control
 groups v2, which Debian 11, Ubuntu 21.10 and Raspberry Pi OS 11 or newer have.
 
+Programs in it can use the internet, but not local sockets, because some services listen on those without a file that could be hidden. So
+`tmux` and `ssh-agent` do not work in it.
+
 What it is for: trying things, git, scripts and tools in a folder of one's own. It cannot open a service's files. Managing services is done
 in the Monitor, where each account's access to them is decided.
 

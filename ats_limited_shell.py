@@ -51,7 +51,8 @@ FILES = ('passwd', 'group', 'nsswitch.conf', 'host.conf', 'hosts', 'services', '
          'locale.conf', 'default/locale', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'ssl/certs', 'ssl/openssl.cnf', 'ca-certificates', 'pki/tls/certs', 'pki/ca-trust/extracted', 'alternatives', 'profile', 'profile.d',
          'bash.bashrc', 'bashrc', 'bash_completion', 'bash_completion.d', 'inputrc', 'terminfo', 'mime.types', 'magic', 'python3')
 # Never this machine or its neighbours. Its own public addresses are added when a shell opens.
-CLOSED = ('localhost', 'link-local', 'multicast', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '0.0.0.0/8', 'fc00::/7', '::/128')
+# Written as addresses: systemd takes its words for them ("localhost") only when they stand alone.
+CLOSED = ('127.0.0.0/8', '::1/128', '169.254.0.0/16', 'fe80::/64', '224.0.0.0/4', 'ff00::/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '0.0.0.0/8', 'fc00::/7', '::/128', '::ffff:0:0/96')
 HIDDEN_IN_USR = ('/usr/local/etc',)
 
 # Runs inside, as the user, before the shell. $1: user id, $2: "address:port" that must not answer, the rest: what must not be readable.
@@ -238,14 +239,14 @@ def properties(user, inside, hidden, own):
     quoted = lambda p: '"' + p.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace(':', '\\:') + '"'
     # Folders of the services or ATS could be inside /usr, which is shown: those are closed there.
     shut = [p for p in {os.path.realpath(p) for p in hidden} | set(HIDDEN_IN_USR) if p.startswith('/usr/') or p.startswith(('/bin/', '/lib'))]
-    out = ['TemporaryFileSystem=/:ro']
+    out = ['TemporaryFileSystem=/:ro', 'TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,mode=1777', 'InaccessiblePaths=-/dev/mqueue']
     out += [f'BindReadOnlyPaths={p}' for p in PROGRAMS]
     out += [f'BindReadOnlyPaths=-/etc/{f}' for f in FILES]
     out += [f'BindReadOnlyPaths={_resolver()}:/etc/resolv.conf', f'BindPaths={os.path.join(HOMES, user)}:{inside}']
     out += [f'InaccessiblePaths=-{quoted(p)}' for p in sorted(shut)]
     out += ['PrivateTmp=yes', 'PrivateDevices=yes', 'ProtectProc=invisible', 'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes', 'ProtectControlGroups=yes',
             'ProtectClock=yes', 'ProtectHostname=yes', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes',
-            'RestrictRealtime=yes', 'LockPersonality=yes', 'SystemCallArchitectures=native', 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX', 'KeyringMode=private', 'RemoveIPC=yes', 'UMask=0077']
+            'RestrictRealtime=yes', 'LockPersonality=yes', 'SystemCallArchitectures=native', 'RestrictAddressFamilies=AF_INET AF_INET6', 'KeyringMode=private', 'RemoveIPC=yes', 'UMask=0077']
     out += ['IPAddressDeny=' + ' '.join(CLOSED + tuple(own))]
     out += [f'MemoryMax={MEMORY}', 'MemorySwapMax=0', f'TasksMax={TASKS}', 'CPUWeight=20', 'IOWeight=20', f'RuntimeMaxSec={HOURS}h', 'TimeoutStopSec=5', 'SendSIGHUP=yes', 'KillMode=control-group', 'OOMPolicy=kill']
     return out
