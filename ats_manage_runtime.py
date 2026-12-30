@@ -405,6 +405,7 @@ def deploy(a, args):
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
+            note_data(a, name)
             return {'name': name, 'url': 'https://' + s['domain'], 'port': s['port'], 'runtime': s['runtime'], 'tunnel': s.get('tunnel'), 'webhook': {'url': a.webhook_url(name), 'secret': secret},
                     'database': {'mode': s['database_mode'], 'path': database if s['database_mode'] == 'local' else None}}
         except Exception as error:
@@ -432,6 +433,15 @@ def deploy(a, args):
             if evidence:
                 raise error from None
             raise
+
+
+def note_data(a, name):
+    """After new code: look again at where the service keeps its data. Never fails the deploy it follows."""
+    try:
+        import ats_datamap
+        ats_datamap.sync(a, [name])
+    except Exception as error:
+        a.logger.warning(f"[{name}] Where it keeps its data was not checked: {type(error).__name__}")
 
 
 def startup_evidence(a, directory, lines=25):
@@ -653,6 +663,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             ops.finish(a,record,'success',ops.commit(a,s))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name,'success',time.time()-started))
             a.audit_log('UPDATE', name)
+            note_data(a, name)
             say('Service restarted with new code', 'success')
             return {'ok': True, 'status': 'active', 'message': 'Service restarted with new code', 'updated': True}
         except Exception as error:
@@ -703,7 +714,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             raise
 
 
-REBUILT = {'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env'}
+REBUILT = {'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env', '.ats.database.json'}
 DATA_FILE = re.compile(r'\.(db|sqlite|sqlite3|db3)(-wal|-shm|-journal)?$', re.I)
 
 
@@ -1005,6 +1016,10 @@ def cloudflare(a, op, args):
         cf, services = tunnel_arg(a, args)
         with open(cf.config_path) as stream: config = a.yaml.safe_load(stream)
         if not isinstance(config, dict) or not isinstance(config.get('ingress'), list): raise ValueError('Invalid Cloudflare ingress config')
+        import ats_databases
+        gateway = ats_databases.tunnel_user(a)            # the databases' address, when this tunnel serves it
+        if gateway and (not getattr(cf, 'tunnel', None) or gateway[1] == cf.tunnel['id']):
+            services = services + [{'name': 'databases (ATS)', 'domain': gateway[0], 'port': gateway[2]}]
         owners = {s['domain']:s for s in services}
         routes = []
         for entry in config['ingress']:
@@ -1176,6 +1191,8 @@ def delete(a, args):
             with contextlib.closing(sqlite3.connect(a.DB_FILE)) as conn:
                 with conn: conn.execute('DELETE FROM services WHERE name=?', (name,))
         step(a, 'record', record)
+        import ats_databases
+        ats_databases.service_deleted(a, name)
 
         def reload():
             problem = tolerant(['systemctl', 'daemon-reload'], 'systemctl daemon-reload')
@@ -1362,6 +1379,8 @@ INSTALLABLE = {
     'npm': {'binary': 'npm', 'apt': ['nodejs', 'npm'], 'dnf': ['nodejs', 'npm'], 'label': 'npm'},
     # Not in the distributions: from Cloudflare's own package repository, added first (see cloudflare_repository).
     'cloudflared': {'binary': 'cloudflared', 'apt': ['cloudflared'], 'dnf': ['cloudflared'], 'label': 'cloudflared'},
+    # Its server programs are not on the PATH on Debian and Ubuntu (see installed_program).
+    'postgresql': {'binary': 'postgres', 'apt': ['postgresql'], 'dnf': ['postgresql-server', 'postgresql-contrib'], 'label': 'PostgreSQL'},
 }
 CLOUDFLARE_PACKAGES = 'https://pkg.cloudflare.com'
 APT_KEYRING, APT_SOURCE = '/usr/share/keyrings/cloudflare-main.gpg', '/etc/apt/sources.list.d/cloudflared.list'
@@ -1407,6 +1426,15 @@ def cloudflare_repository(manager):
     return made
 
 
+def installed_program(name):
+    """The path of an installable tool's program, or None."""
+    if name == 'postgresql':
+        import ats_databases
+        folder = ats_databases.bindir()
+        return folder and os.path.join(folder, 'postgres')
+    return shutil.which(INSTALLABLE[name]['binary'])
+
+
 def package_manager():
     for manager, binary in (('apt', 'apt-get'), ('dnf', 'dnf')):
         if shutil.which(binary): return manager
@@ -1422,7 +1450,7 @@ def install_dependency(a, args):
     log = getattr(a, 'api_log', lambda message, level='info': None)
     warnings = []
     with global_lock(a):
-        if shutil.which(spec['binary']):
+        if installed_program(name):
             return {'installed': False, 'already': True, 'name': name, 'warnings': []}
         manager = package_manager()
         if not manager:
@@ -1503,8 +1531,9 @@ def install_dependency(a, args):
             step(a, 'access', access)
 
         def verify():
-            if not shutil.which(spec['binary']): raise a.ServiceOpError(f"{spec['label']} was installed but is not on the PATH")
-            result = subprocess.run([spec['binary'], '--version'], capture_output=True, text=True, timeout=20)
+            program = installed_program(name)
+            if not program: raise a.ServiceOpError(f"{spec['label']} was installed but is not on the PATH")
+            result = subprocess.run([program, '--version'], capture_output=True, text=True, timeout=20)
             return (result.stdout or result.stderr).strip().splitlines()[0][:200] if (result.stdout or result.stderr).strip() else ''
         version = step(a, 'verify', verify)
         a.audit_log('DEPENDENCY_INSTALL', 'SYSTEM', {'name': name, 'version': version})
@@ -1631,6 +1660,7 @@ def run(a, op, args):
                 if os.path.isdir(saved): shutil.rmtree(saved,ignore_errors=True)
                 ops.finish(a,record,'success',ops.commit(a,replacement))
                 a.audit_log('REDEPLOY',name)
+                note_data(a,name)
             except Exception as error:
                 ops.finish(a,record,'failed',ops.commit(a,replacement),error)
                 if moved:

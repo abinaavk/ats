@@ -322,6 +322,9 @@ def scheduled_backups(a):
             cfg = stored(scheduled['config'])
             # A remote database lives elsewhere: nothing here to back up.
             if not cfg['backup_enabled'] or (s.get('database_mode') or 'local') == 'remote' or (scheduled['next_backup'] or 0) > now: continue
+            # Its data is in a database ATS manages, which has its own backups, and it keeps no files besides: nothing to back up here.
+            import ats_databases, ats_datamap
+            if ats_databases.links_of(a, name) and not ats_datamap.has_own_data(a, s): continue
             # Advance before execution: a crash cannot cause rapid repeated backups.
             with connection(a) as c: c.execute('UPDATE ops_config SET next_backup=? WHERE name=?', (now + cfg['interval_hours'] * 3600, name))
             try:

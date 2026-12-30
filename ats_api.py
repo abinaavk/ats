@@ -353,6 +353,7 @@ def restore_archive(a,s,archive,label,keep_previous=False):
     if destination.is_symlink():raise ValueError('Database path cannot be a symlink')
     destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.ats-restore-',dir=destination.parent));previous=Path(str(stage)+'-previous');was_active=a.check_systemd_active(name);swapped=False;moved=[]
+    app_stage,app_undo,folder_too=Path(str(stage)+'-app'),[],True
     try:
         with zipfile.ZipFile(archive) as zf:a._plan_zip_extraction(zf,str(stage))
         a._safe_extract_zip(str(archive),str(stage))
@@ -360,11 +361,16 @@ def restore_archive(a,s,archive,label,keep_previous=False):
             shutil.chown(root,user=a.SERVICE_USER,group=a.SERVICE_GROUP);os.chmod(root,0o750)
             for leaf in files:
                 p=Path(root)/leaf;shutil.chown(p,user=a.SERVICE_USER,group=a.SERVICE_GROUP);p.chmod(0o660)
+        if (stage/a.APP_FOLDER).is_dir():
+            # Database files the app keeps in its own code folder go back there, one by one. A backup of nothing else leaves the database folder alone.
+            (stage/a.APP_FOLDER).rename(app_stage);folder_too=any(stage.iterdir())
         if was_active:a._systemctl('stop',name)
-        if destination.exists():
-            destination.rename(previous)
-            moved=_carry_over(previous,stage)
-        stage.rename(destination);swapped=True
+        if app_stage.exists():_put_app_files(app_stage,Path(runtime.paths(a,s)[0]),app_undo)
+        if folder_too:
+            if destination.exists():
+                destination.rename(previous)
+                moved=_carry_over(previous,stage)
+            stage.rename(destination);swapped=True
         if was_active:a._systemctl_and_verify('start',name)
         kept=sorted(x[0].name for x in moved)
         a.audit_log('RESTORE_SUCCESS',name,dict({'filename':label},**({'kept_folders':kept} if kept else {})))
@@ -379,13 +385,40 @@ def restore_archive(a,s,archive,label,keep_previous=False):
             if here.exists():here.rename(source)
         if swapped and destination.exists():shutil.rmtree(destination)
         if previous.exists():previous.rename(destination)
+        for target,saved in reversed(app_undo):
+            if target.exists():target.unlink()
+            if saved:shutil.move(str(saved),str(target))
         if was_active:
             try:a._systemctl_and_verify('start',name)
             except Exception:pass
         a.audit_log('RESTORE_FAILED',name,{'filename':label})
         raise
     finally:
-        if stage.exists():shutil.rmtree(stage)
+        for folder in (stage,app_stage,Path(str(app_stage)+'-previous')):
+            if folder.exists():shutil.rmtree(folder)
+
+
+def _put_app_files(source,directory,undo):
+    """Put database files back into the app's code folder. What was there, with its journal files, moves aside; `undo` gets
+    [(target, where the old file is or None)] as it happens, so a failure can be undone."""
+    aside=Path(str(source)+'-previous');aside.mkdir(mode=0o700)
+    if not directory.is_dir():raise ValueError("The app's folder is missing. Redeploy the service first, then restore")
+    for root,_,files in os.walk(source):
+        for leaf in files:
+            relative=(Path(root)/leaf).relative_to(source);target=directory/relative
+            for parent in [target]+list(target.parents):
+                if parent==directory:break
+                if parent.is_symlink():raise ValueError('Refusing to restore through a link: '+str(relative))
+            missing=[p for p in relative.parents if not (directory/p).exists()]
+            target.parent.mkdir(parents=True,exist_ok=True)
+            owner=directory.stat()
+            for p in missing:os.chown(directory/p,owner.st_uid,owner.st_gid)
+            for suffix in ('','-wal','-shm','-journal'):
+                old=Path(str(target)+suffix)
+                if old.exists():
+                    saved=aside/str(len(undo));shutil.move(str(old),str(saved));undo.append((old,saved))
+            undo.append((target,None))
+            shutil.move(str(Path(root)/leaf),str(target))
 
 
 def backup_restore(a,args,keep_previous=False):
@@ -445,6 +478,9 @@ def run(a,op,args):
     if op in ('operations.get','operations.set','operations.collect','deployments.rollback','backups.verify','alerts.ack'):
         import ats_operations
         return ats_operations.run(a,op,args)
+    if op.startswith('databases.'):
+        import ats_databases
+        if op in ats_databases.OPS:return ats_databases.run(a,op,args)
     if op=='settings.get':return settings(a)
     if op=='settings.set':return set_settings(a,args)
     if op=='services.list':return {'services':[summary(a,dict(s)) for s in a.db.query('SELECT * FROM services ORDER BY name',fetch_all=True)]}

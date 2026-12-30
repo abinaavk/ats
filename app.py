@@ -4619,6 +4619,28 @@ def _backup_contents(db_path, free=None, name=""):
     return sorted(files), sorted(folders), warnings
 
 
+APP_FOLDER = "__app_folder__"          # where a service backup holds database files that live in the app's own code folder
+
+
+def _plan_app_folder(svc, scratch):
+    """The database files a service keeps in its own code folder, as they go into its backup. ({archive name: file}, [warnings], snapshots)"""
+    try:
+        import ats_datamap
+        folder, files = ats_datamap.code_files(sys.modules[__name__], dict(svc))
+        size, free = sum(os.path.getsize(os.path.join(folder, f)) for f in files), _free_bytes(BACKUP_DIR)
+    except Exception as error:
+        return {}, [f"the app's own folder could not be checked for database files ({type(error).__name__})"], 0
+    if not files:
+        return {}, [], 0
+    if free is not None and size > free // 2:
+        return {}, [f"the database files in the app's own folder ({size / 1024 ** 3:.1f} GB) do not fit safely in the {free / 1024 ** 3:.1f} GB that is free, so they were left out"], 0
+    inner = os.path.join(scratch, APP_FOLDER)
+    os.mkdir(inner, 0o700)
+    shutil.chown(inner, user=SERVICE_USER, group=SERVICE_GROUP)
+    plan, warnings, snapshots = _snapshot_databases(folder, files, inner, svc['name'])
+    return {APP_FOLDER + "/" + name: source for name, source in plan.items()}, warnings, snapshots
+
+
 def _write_backup_zip(archive, plan, folders=()):
     """Write {archive name: file} and the folders to a zip. Returns how many files vanished meanwhile (a transient journal)."""
     skipped = 0
@@ -4645,14 +4667,19 @@ def create_local_backup(svc, retain_legacy=True):
 
         db_path = os.path.join(storage_base, "database", name)
 
-        if not os.path.exists(db_path):
+        try:
+            import ats_datamap
+            in_app = bool(ats_datamap.code_files(sys.modules[__name__], dict(svc))[1])
+        except Exception:
+            in_app = False
+        if not os.path.exists(db_path) and not in_app:
             logger.error(f"[{name}] Backup failed: database path missing: {db_path}")
             print_status(f"Database path missing: {db_path}", "error")
             audit_log("BACKUP_FAILED", name, {"stage": "path_check", "path": db_path})
             return None
 
         db_files, db_folders, scan_warnings = _backup_contents(db_path, _free_bytes(BACKUP_DIR), name)
-        if not db_files:
+        if not db_files and not in_app:
             logger.warning(f"[{name}] Backup skipped: no files in {db_path}")
             print_status(f"No files to backup in {db_path}", "warning")
             audit_log("BACKUP_SKIPPED", name, {"reason": "no_files", "path": db_path})
@@ -4670,7 +4697,10 @@ def create_local_backup(svc, retain_legacy=True):
             shutil.chown(scratch, user=SERVICE_USER, group=SERVICE_GROUP)
             os.chmod(scratch, 0o700)
             plan, backup_warnings, snapshots = _snapshot_databases(db_path, db_files, scratch, name)
-            backup_warnings = scan_warnings + backup_warnings
+            app_plan, app_warnings, app_snapshots = _plan_app_folder(svc, scratch)
+            plan.update(app_plan)
+            snapshots += app_snapshots
+            backup_warnings = scan_warnings + backup_warnings + app_warnings
             skipped = _write_backup_zip(backup_path, plan, db_folders)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -4997,10 +5027,13 @@ def backup_gdrive_now(only=None):
             # Hold the per-service lock while copying so an update or a restore cannot interleave with the backup.
             with service_lock(name):
                 files, folders, warnings = _backup_contents(db_dir, _free_bytes(BACKUP_DIR), name) if os.path.isdir(db_dir) else ([], [], [])
-                if not files:
+                plan, more, _snapshots = _snapshot_databases(db_dir, files, scratch, name)
+                app_plan, app_warnings, _snapshots = _plan_app_folder(svc, scratch)
+                plan.update(app_plan)
+                more += app_warnings
+                if not plan:
                     _write_backup_log(f"[{name}] Nothing to back up: no database files in {db_dir}")
                     continue
-                plan, more, _snapshots = _snapshot_databases(db_dir, files, scratch, name)
                 if _write_backup_zip(tmp_path, plan, folders) == len(plan):
                     raise RuntimeError("no database file could be copied")
             for message in warnings + more:
@@ -7328,8 +7361,16 @@ async def _midnight_backup_run(done):
         logger.info("No services found for scheduled backup.")
         audit_log("SCHEDULED_BACKUP_SKIP", "SYSTEM", {"reason": "no_services"})
 
-    # --- Google Drive backup at midnight ---
+    # --- Databases ATS manages: their own backups, in their own folder (and on Drive, when there is one) ---
     loop = asyncio.get_running_loop()
+    if '\0databases' not in done:
+        import ats_databases
+        outcome = await loop.run_in_executor(None, ats_databases.nightly, sys.modules[__name__])
+        if outcome['made'] or outcome['failed']:
+            done.add('\0databases')                        # a retry of this pass must not make them twice
+            logger.info(f"Databases: {outcome['made']} backed up" + (f", failed: {', '.join(outcome['failed'])}" if outcome['failed'] else ''))
+
+    # --- Google Drive backup at midnight ---
     problem = await loop.run_in_executor(None, drive_problem)
     if problem:
         logger.info(f"Google Drive backup skipped: {problem}")
@@ -7507,7 +7548,7 @@ async def mainmenu():
             print(menu_row("11", "Update Database", "", ""))
             print(menu_row("12", "Server Configuration", "D", "System Diagnostics"))
             print(menu_row("G", "Global Operations", "W", "Webhook Listener"))
-            print(menu_row("T", "Cloudflare Tunnels", "", ""))
+            print(menu_row("T", "Cloudflare Tunnels", "B", "Databases"))
             print(f"{C_CYAN}╠{'═' * W}╩{'═' * W}╣{C_RESET}")
             print(menu_single_row("[ 0 ]", "Exit ATS"))
             print(f"{C_CYAN}╚{'═' * (T-2)}╝{C_RESET}")
@@ -7550,6 +7591,9 @@ async def mainmenu():
             elif choice == "t":
                 import ats_tunnels
                 await asyncio.to_thread(ats_tunnels.menu, sys.modules[__name__])
+            elif choice == "b":
+                import ats_databases_menu
+                await asyncio.to_thread(ats_databases_menu.menu, sys.modules[__name__])
             elif choice == "0":
                 print(f"\n{C_CYAN}{'═' * 70}{C_RESET}")
                 print(f"{C_CYAN}Thank you for using ATS v7.0!{C_RESET}")
@@ -7608,7 +7652,9 @@ async def run_daemon():
     if node and node['role'] == 'global':
         import ats_operations
         import ats_remote
+        import ats_databases
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
+        _daemon_task(ats_databases.worker(sys.modules[__name__]))
         _daemon_task(auto_backup_scheduler())
         ats_remote.OPS_DB = DB_FILE
         import ats_ai_access
@@ -7630,8 +7676,10 @@ async def run_daemon():
     import ats_routing
     await ats_routing.recover(sys.modules[__name__])
     # Start tasks
+    import ats_databases
     import ats_operations
     _daemon_task(ats_operations.worker(sys.modules[__name__]))
+    _daemon_task(ats_databases.worker(sys.modules[__name__]))
     _daemon_task(auto_backup_scheduler())
     import ats_ai_access
     _daemon_task(ats_ai_access.serve(sys.modules[__name__], registry))       # AI sessions manage services (if allowed)

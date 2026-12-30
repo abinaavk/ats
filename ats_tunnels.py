@@ -255,8 +255,12 @@ def leftover_routes(a, s, own_config):
 
 
 def services_on(a, ident, default):
-    rows = a.db.query('SELECT name,domain,tunnel FROM services ORDER BY name', fetch_all=True) or []
-    return [dict(r) for r in rows if (r['tunnel'] or default) == ident]
+    rows = [dict(r) for r in a.db.query('SELECT name,domain,tunnel FROM services ORDER BY name', fetch_all=True) or []]
+    import ats_databases
+    gateway = ats_databases.tunnel_user(a)               # the databases' address is served by a tunnel too, like a service
+    if gateway:
+        rows.append({'name': 'databases (ATS)', 'domain': gateway[0], 'tunnel': gateway[1]})
+    return [r for r in rows if (r['tunnel'] or default) == ident]
 
 
 # ── Cloudflare API ────────────────────────────────────────────────────────

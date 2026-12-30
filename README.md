@@ -69,6 +69,12 @@ One site can run on several servers, with visitors sent to the healthy copies: s
 
 AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).
 
+## Databases
+
+ATS makes and looks after PostgreSQL databases: one user and secret each, links to services, HTTPS access from outside when you turn
+it on, nightly backups that can be restored or brought back. It also records where each service keeps its data. Use the Monitor's
+Databases page or option **B**. See [docs/databases.md](docs/databases.md).
+
 ## Fleet operations
 
 Version visibility and one-click update, one-time pairing codes, key rotation, a fleet overview (CPU, memory, disk), alerts
