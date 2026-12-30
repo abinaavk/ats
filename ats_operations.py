@@ -94,38 +94,50 @@ def rollback(a, args):
     ident = args.get('deployment_id')
     if isinstance(ident, bool) or not isinstance(ident, int) or ident < 1:
         raise ValueError('Invalid deployment id')
+    with connection(a) as c:
+        target = c.execute('SELECT * FROM ops_deployments WHERE id=? AND name=? AND status=?', (ident, s['name'], 'success')).fetchone()
+    if not target or target['repository'] != repo_key(a, s) or target['branch'] != s.get('branch', 'main'):
+        raise ValueError('Choose a successful deployment from the current repository and branch')
+    sha = target['commit_sha'] or ''
+    if not re.fullmatch(r'[0-9a-f]{40,64}', sha):
+        raise ValueError('This deployment has no usable commit')
+    checkout(a, s, sha, 'rollback', {'deployment_id': ident})
+    return {'name': s['name'], 'commit': sha, 'database_changed': False}
+
+
+LABELS = {'rollback': 'Rollback', 'sync': 'Update'}
+
+
+def checkout(a, s, sha, action, detail=None):
+    """Put a service on an exact commit already in its clone: a rollback, or a load-balanced copy following the main server.
+    The previous code is put back when the new one does not come up."""
+    import ats_balance
+    what, audit = LABELS[action], action.upper()
     with a.service_lock(s['name']):
-        with connection(a) as c:
-            target = c.execute('SELECT * FROM ops_deployments WHERE id=? AND name=? AND status=?', (ident, s['name'], 'success')).fetchone()
-        if not target or target['repository'] != repo_key(a, s) or target['branch'] != s.get('branch', 'main'):
-            raise ValueError('Choose a successful deployment from the current repository and branch')
-        sha = target['commit_sha'] or ''
-        if not re.fullmatch(r'[0-9a-f]{40,64}', sha):
-            raise ValueError('This deployment has no usable commit')
         directory, _ = runtime.paths(a, s)
         if runtime.user(a, ['git', 'status', '--porcelain', '--untracked-files=no'], directory):
-            raise a.ServiceOpError('Preserve local tracked changes before rollback', 'conflict')
+            raise a.ServiceOpError('Preserve local tracked changes before ' + ('rollback' if action == 'rollback' else 'updating'), 'conflict')
         before = commit(a, s)
         if before == sha:
             raise ValueError('This commit is already checked out')
-        record = begin(a, s, 'rollback', before)
+        record = begin(a, s, action, before)
         changed = False
         try:
             runtime.step(a, 'checkout', lambda: runtime.user(a, ['git', 'checkout', '--detach', sha], directory, stream=True))
             changed = True
             runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, s))
-            runtime.step(a, 'start', lambda: a._systemctl_and_verify('restart', s['name']))
             def health():
                 if not a.health_check_deployment(s['name'], s['port']):
-                    raise a.ServiceOpError('Rollback failed deployment health checks')
-            runtime.step(a, 'health', health)
+                    raise a.ServiceOpError(what + ' failed deployment health checks')
+            with ats_balance.turn(a, s['name']):
+                runtime.step(a, 'start', lambda: a._systemctl_and_verify('restart', s['name']))
+                runtime.step(a, 'health', health)
             finish(a, record, 'success', sha)
-            a.audit_log('ROLLBACK', s['name'], {'deployment_id': ident, 'commit': sha})
-            return {'name': s['name'], 'commit': sha, 'database_changed': False}
+            a.audit_log(audit, s['name'], dict(detail or {}, commit=sha))
         except Exception as error:
             recovery = ''
             if changed and before:
-                runtime.log(a, 'Rollback failed: restoring the code that was running before', 'warn')
+                runtime.log(a, what + ' failed: restoring the code that was running before', 'warn')
                 try:
                     runtime.step(a, 'recover', lambda: runtime.user(a, ['git', 'checkout', '--detach', before], directory))
                     runtime.dependencies(a, s)
@@ -134,7 +146,7 @@ def rollback(a, args):
                 except Exception:
                     recovery = '; recovery failed, inspect service before retrying'
             finish(a, record, 'failed', commit(a, s), str(error) + recovery)
-            a.audit_log('ROLLBACK_FAILED', s['name'], {'deployment_id': ident})
+            a.audit_log(audit + '_FAILED', s['name'], dict(detail or {}, commit=sha))
             raise a.ServiceOpError(a.redact_repo_url(str(error)) + recovery)
 
 

@@ -127,6 +127,7 @@ class FakeCloudflare:
             return 200, {'success': True, 'errors': [], 'result': dict(tunnel)}, None
         if method == 'PATCH':
             tunnel['name'] = body.get('name', tunnel['name'])
+            tunnel['secret'] = body.get('tunnel_secret', tunnel['secret'])
             return 200, {'success': True, 'errors': [], 'result': dict(tunnel)}, None
         if method == 'DELETE':
             if tunnel['connections']:

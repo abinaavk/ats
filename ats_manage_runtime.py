@@ -291,6 +291,9 @@ def validate(a, args, current=None):
                              "Remove it from the environment variables; change the port in the configuration instead.")
     if not current or 'tunnel' in args:
         s['tunnel'] = tunnel_choice(a, s.get('tunnel'))
+        import ats_balance
+        if any(t['id'] == s['tunnel'] and owner != s['name'] for owner, t in ats_balance.shared(a).items()):
+            raise ValueError('That tunnel serves one load-balanced site only; choose another tunnel')
     s['database_mode'] = s.get('database_mode') or 'local'
     if s['database_mode'] not in ('local', 'remote'):
         raise ValueError('database_mode must be local (files on this server, backed up) or remote (another host)')
@@ -639,12 +642,14 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
                 rebuilt = True
                 step(a, 'build' if s.get('runtime') == 'docker' else 'deps', lambda: dependencies(a, s, recreate=reinstall))
             say('Restarting the service...')
-            step(a, 'start', lambda: a._systemctl_and_verify('restart', name))
             def health():
                 if not a.health_check_deployment(name, s['port']):
                     raise a.ServiceOpError('Service failed health checks after update')
-            say('Checking that the service is healthy...')
-            step(a,'health',health)
+            import ats_balance
+            with ats_balance.turn(a, name):              # a load-balanced copy steps aside while it restarts
+                step(a, 'start', lambda: a._systemctl_and_verify('restart', name))
+                say('Checking that the service is healthy...')
+                step(a,'health',health)
             ops.finish(a,record,'success',ops.commit(a,s))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name,'success',time.time()-started))
             a.audit_log('UPDATE', name)
@@ -785,10 +790,13 @@ def leave_tunnel(a, cf, domain):
                 f"({str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__}). It does no harm; it goes away when the service is deleted.")
 
 
-def configure(a, args):
+def configure(a, args, balancing=False):
     name = args['name']
     with global_lock(a), a.service_lock(name):
         old = row(a, name)
+        if not balancing and any(k in args and args[k] != old.get(k) for k in ('domain', 'tunnel')):
+            import ats_balance
+            ats_balance.guard(a, old.get('tunnel'), name, 'Its domain and tunnel can be changed')
         if 'runtime' in args: raise a.ServiceOpError('Runtime cannot be changed in place', 'unsupported')
         allowed = {'name','domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','env','auto_update','tunnel','entrypoint'}
         if set(args)-allowed: raise ValueError('Unknown configuration field')
@@ -879,7 +887,9 @@ def configure(a, args):
                 if new['domain'] != old['domain']: cf.remove_route(old['domain'], dns=False)
                 elif new['port'] != old['port']: cf.add_route(old['domain'], new['port'], dns=False)
             a.run_root(['systemctl','daemon-reload'])
-            if restart and active and not deferred: a._systemctl_and_verify('restart',name)
+            if restart and active and not deferred:
+                import ats_balance
+                with ats_balance.turn(a, name): a._systemctl_and_verify('restart',name)
             sql(a, 'UPDATE services SET '+','.join(k+'=?' for k in columns)+',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(new[k] for k in columns)+(name,))
             a.audit_log('CONFIG_UPDATE', name, {'fields': sorted(set(args)-{'name'})})
             if new['domain'] != old['domain']:
@@ -1072,6 +1082,9 @@ def delete(a, args):
 
     with global_lock(a), a.service_lock(name):
         s = row(a, name)
+        import ats_balance
+        if (ats_balance.shared(a).get(name) or {}).get('role') == 'owner':
+            ats_balance.guard(a, s.get('tunnel'), name, 'It can be deleted')
         directory, database = paths(a, s)
         if args.get('backup_first'):
             def backup():
@@ -1502,8 +1515,10 @@ def install_dependency(a, args):
 
 
 def run(a, op, args):
+    import ats_balance
     import ats_tunnels
     if op in ats_tunnels.OPS: return ats_tunnels.run(a, op, args)
+    if op in ats_balance.OPS: return ats_balance.run(a, op, args)
     if op in DNS_OPS: return dns_ops(a, op, args)
     if op not in {'cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore','system.install','cloudflare.status','cloudflare.sync','cloudflare.restart','services.deploy','services.delete','services.config.set','services.resources','services.action','webhook.test','webhook.deliver','services.redeploy'}:
         raise a.ServiceOpError('Unsupported operation','unsupported')
@@ -1574,7 +1589,7 @@ def run(a, op, args):
         # Stage the replacement checkout; the old code is retained until the new
         # service has passed health checks, then removed.
         repo=a.validate_git_url(args.get('repo_url','')); branch=a.validate_branch(args.get('branch') or s['branch'])
-        with global_lock(a), a.service_lock(name):
+        with ats_balance.turn(a,name), global_lock(a), a.service_lock(name):
             directory,_=paths(a,s)
             staging=tempfile.mkdtemp(prefix='.ats-redeploy-',dir=os.path.dirname(directory))
             saved=staging+'-previous'

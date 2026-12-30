@@ -63,6 +63,8 @@ On first run ATS offers to create a tunnel with a Cloudflare API token, or to us
 Monitor's Tunnels tab create, rename, start, stop, restart and delete them. An existing tunnel keeps working as the `default` one.
 See [docs/tunnels.md](docs/tunnels.md).
 
+One site can run on several servers, with visitors sent to the healthy copies: see [docs/load-balancing.md](docs/load-balancing.md).
+
 ## AI access
 
 AI sessions can manage services with `ats-ai`, within rules the owner sets in Monitor → Settings → AI access (off by default). See [docs/ai-access.md](docs/ai-access.md).
