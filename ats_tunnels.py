@@ -104,6 +104,13 @@ def _legacy(a, cfg):
             'service': cfg.get('cloudflared_service') or getattr(a, 'CLOUDFLARED_SERVICE', 'cloudflared'), 'created_by_ats': False}
 
 
+def not_shared(t, what):
+    """A load-balanced site's tunnel is run by ats_balance.py: changing it by hand would fight the health checks or cut a server off."""
+    if t.get('shared'):
+        raise TunnelError('%s is the shared tunnel of the load-balanced site %s. %s in Monitor > Settings > Load balancing.'
+                          % (t['name'], t.get('balanced'), what), 'conflict')
+
+
 def accounts(cfg):
     return [dict(x) for x in cfg.get('cloudflare_accounts') or [] if isinstance(x, dict) and LOCAL_ID_RE.fullmatch(str(x.get('id', '')))]
 
@@ -120,6 +127,8 @@ def default_id(a, cfg=None, listed=None):
     cfg = a._ats_load_config_file() if cfg is None else cfg
     listed = tunnels(a, cfg) if listed is None else listed
     wanted = cfg.get('default_tunnel')
+    # A load-balanced site's own tunnel (ats_balance.py) is never the one new services use.
+    listed = [t for t in listed if not t.get('shared')]
     if any(t['id'] == wanted for t in listed):
         return wanted
     return listed[0]['id'] if listed else None
@@ -347,7 +356,7 @@ def view(a, t, cfg, default, with_status=False):
     services = {s['domain']: s['name'] for s in services_on(a, t['id'], default)}
     out = {'id': t['id'], 'name': t['name'], 'default': t['id'] == default, 'config': t['config'], 'service': t['service'],
            'created_by_ats': bool(t.get('created_by_ats')), 'config_exists': os.path.isfile(t['config']),
-           'active': bool(a.check_systemd_active(t['service'])),
+           'active': bool(a.check_systemd_active(t['service'])), 'shared': bool(t.get('shared')), 'balanced': t.get('balanced'),
            'account': {'id': acct['id'], 'label': acct.get('label') or acct.get('account_name')} if acct else None,
            'account_missing': bool(t.get('account')) and acct is None,
            'routes': [{'hostname': r.get('hostname'), 'service': r.get('service'), 'owner': services.get(r.get('hostname'))} for r in routes if r.get('hostname')],
@@ -673,6 +682,7 @@ def set_account(a, args):
     if t is None:
         raise TunnelError('There is no such tunnel here', 'notfound')
     warnings, account = [], None
+    not_shared(t, 'Its Cloudflare account belongs to the site\'s main server. Change its servers')
     if args.get('account') is None:
         if t.get('created_by_ats'):
             raise TunnelError('ATS created this tunnel in its account, so it stays linked to it. Remove the account itself instead.', 'conflict')
@@ -709,6 +719,7 @@ def set_default(a, args):
     t = next((x for x in listed if x['id'] == args.get('id')), None)
     if t is None:
         raise TunnelError('There is no such tunnel here', 'notfound')
+    not_shared(t, 'It only serves that site; choose another tunnel as the default. Change its servers')
     previous = default_id(a, cfg, listed)
     if previous != t['id']:
         _pin_services(a, previous)
@@ -723,6 +734,8 @@ def action(a, args):
     act = args.get('action')
     if act not in ACTIONS:
         raise TunnelError('action must be start, stop or restart')
+    if act != 'restart':
+        not_shared(t, 'Take this server out of rotation or put it back')
     if act == 'restart':
         a.restart_cloudflared_resilient(service_name=t['service'])
     elif act == 'start':
@@ -742,6 +755,7 @@ def delete(a, args):
         raise TunnelError('There is no such tunnel here', 'notfound')
     if args.get('confirm') != t['name']:
         raise TunnelError('Type the tunnel\'s name (%s) to confirm' % t['name'])
+    not_shared(t, 'Stop load balancing it first')
     default = default_id(a, cfg, listed)
     using = [s['name'] for s in services_on(a, t['id'], default)]
     if using:

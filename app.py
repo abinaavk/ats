@@ -1389,6 +1389,10 @@ class CloudflareManager:
         self.tunnel = tunnel or None          # the registry entry this manager is for, when there is one
 
     def restart(self, **kwargs):
+        if (self.tunnel or {}).get('shared'):
+            import ats_balance
+            if ats_balance.held(sys.modules[__name__], self.tunnel['id']):
+                return                        # a load-balanced copy that is out of rotation: a config change must not bring it back
         restart_cloudflared_resilient(service_name=self.service_name, **kwargs)
 
     @contextlib.contextmanager
@@ -1499,6 +1503,8 @@ class CloudflareManager:
     def dns_client(self):
         import ats_dns
         import ats_tunnels
+        if (self.tunnel or {}).get('role') == 'member':
+            return None                       # a copy of a load-balanced site: its DNS record belongs to the main server
         token, account_id = ats_tunnels.dns_credentials(sys.modules[__name__], self)
         return ats_dns.client(_ats_load_config_file(), self.config_path, token, account_id)
 
@@ -3078,7 +3084,9 @@ def service_restart(name: str, svc=None, log: Callable = _print_log) -> Dict:
     """
     with service_lock(name):
         log("Restarting service...")
-        _systemctl_and_verify("restart", name)
+        import ats_balance
+        with ats_balance.turn(sys.modules[__name__], name):
+            _systemctl_and_verify("restart", name)
     audit_log("RESTART", name)
     log("Service restarted successfully", "success")
     return {"ok": True, "status": "active", "message": "Service restarted successfully"}
@@ -7592,8 +7600,10 @@ async def run_daemon():
     
     import ats_cluster
     import ats_fleet
+    import ats_balance
     registry = ats_cluster.Store()
     node = registry.node()
+    _daemon_task(ats_balance.worker(sys.modules[__name__]))   # load-balanced sites: this server checks its own copies
     _daemon_task(ats_fleet.backup_worker(registry))      # the registry holds every key: back it up daily
     if node and node['role'] == 'global':
         import ats_operations
