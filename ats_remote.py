@@ -132,12 +132,14 @@ def _dispatch(store, data, authenticated=None):
     if kind in ('ai.start', 'ai.stop', 'ai.send', 'ai.adopt'):
         import ats_ai_launch
         try:
+            asked = data.get('actor') if isinstance(data.get('actor'), dict) else {}
+            by = str(asked.get('name') or '')[:80] or None
             if kind == 'ai.start':
-                return ats_ai_launch.start(data.get('tool'), data.get('cwd'), data.get('resume'), data.get('rows', 40), data.get('cols', 120))
+                return ats_ai_launch.start(data.get('tool'), data.get('cwd'), data.get('resume'), data.get('rows', 40), data.get('cols', 120), by)
             if kind == 'ai.send':
                 return ats_ai_launch.send(data.get('name'), data.get('text'))
             if kind == 'ai.adopt':
-                return ats_ai_launch.adopt(data.get('pid'), data.get('resume'), data.get('cwd'), data.get('tool'), data.get('rows', 40), data.get('cols', 120))
+                return ats_ai_launch.adopt(data.get('pid'), data.get('resume'), data.get('cwd'), data.get('tool'), data.get('rows', 40), data.get('cols', 120), by)
             return ats_ai_launch.stop(data.get('name'))
         except ats_ai_launch.LaunchError as exc:
             raise PublicError(str(exc)[:300]) from None

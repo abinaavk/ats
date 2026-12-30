@@ -10,6 +10,10 @@ The owner decides what they may do in ATS Monitor → Settings → AI access. Ea
   delete   remove a service (its folder, unit and route; the database folder is kept by ATS's own delete rules)
   secrets  Allow or Off: whether what the AI reads includes environment values and webhook secrets
 
+Above those rules stands a list of what no AI session does, whatever a rule or an approval says: NEVER. It starts with opening
+databases, and seeing or changing passwords and environment values. The owner edits it on the same page (or for all servers at once
+under Settings → AI access of a Monitor that keeps one list), and this server enforces its own copy.
+
 "Ask" puts the request in Monitor (and sends the alert channels a note); the AI's command waits until the owner
 approves or denies it, or 15 minutes pass. Nothing else is reachable: AI sessions cannot update ATS, change the
 tunnel, restore backups, start other AI sessions or touch ATS's own settings.
@@ -63,7 +67,17 @@ GROUPS = {
     'delete': ('Remove a service', ('services.delete', 'services.logs.clear')),
 }
 SECRETS = 'secrets'
-DEFAULT = {'enabled': False,
+# What the owner can put on the list of things no AI does. The Monitor has the same list for API keys and connected apps.
+NEVER = {
+    'databases': 'Open a database, or change, restore, link or delete one',
+    'secrets': 'See passwords, tokens or the values of environment variables',
+    'secrets_edit': 'Set or change passwords, tokens or environment variables',
+    'deploy': 'Put new code on a service',
+    'create': 'Make a new service',
+    'delete': 'Delete a service',
+}
+NEVER_DEFAULT = ['databases', 'secrets', 'secrets_edit']
+DEFAULT = {'enabled': False, 'never': NEVER_DEFAULT,
            'rules': {'read': 'allow', 'create': 'allow', 'edit': 'allow', 'deploy': 'allow', 'control': 'allow',
                      'delete': 'ask', SECRETS: 'off'}}
 HIDDEN = '••••••'
@@ -77,7 +91,7 @@ class Refused(Exception):
 
 
 def group_of(op):
-    if op == 'ai.policy':
+    if op in ('ai.policy', 'ai.whoami'):
         return 'policy'
     return next((g for g, (_, ops) in GROUPS.items() if op in ops), None)
 
@@ -102,7 +116,46 @@ def validate(value):
         if rule not in allowed:
             raise ValueError(f'{key} must be one of: {", ".join(allowed)}')
         result['rules'][key] = rule
+    if 'never' in value:
+        never = value['never']
+        if not isinstance(never, list) or any(n not in NEVER for n in never):
+            raise ValueError('never is a list of: ' + ', '.join(NEVER))
+        result['never'] = [n for n in NEVER if n in never]
     return result
+
+
+def never_words(policy):
+    return [NEVER[n] for n in policy['never']]
+
+
+def for_note():
+    """(this server's name, what AI never does here) for the note a session starts with."""
+    try:
+        from ats_cluster import Store
+        store = Store()
+        return (store.node() or {}).get('name') or socket.gethostname(), never_words(load(store))
+    except Exception:
+        return socket.gethostname(), never_words(DEFAULT)
+
+
+def forbidden(policy, op, args):
+    """Which entry of the owner's list this request falls under, or None."""
+    def hits():
+        if op.startswith('databases.') or op == 'backups.restore':
+            yield 'databases'
+        if op == 'services.env.set' or args.get('env') or args.get('rotate_secret'):
+            yield 'secrets_edit'
+        if group_of(op) == 'deploy' or op == 'services.action' and args.get('action') not in ('start', 'stop', 'restart'):
+            yield 'deploy'
+        if op == 'services.deploy':
+            yield 'create'
+        if op == 'services.delete':
+            yield 'delete'
+    return next((n for n in hits() if n in policy['never']), None)
+
+
+def shows_secrets(policy):
+    return policy['rules'][SECRETS] == 'allow' and SECRETS not in policy['never']
 
 
 def load(store):
@@ -118,7 +171,7 @@ def save(store, incoming):
     if not isinstance(incoming, dict) or not isinstance(incoming.get('rules', {}), dict):
         raise ValueError('AI access settings must be {"enabled": bool, "rules": {kind: rule}}')
     current = load(store)
-    value = validate({'enabled': incoming.get('enabled', current['enabled']),
+    value = validate({'enabled': incoming.get('enabled', current['enabled']), 'never': incoming.get('never', current['never']),
                       'rules': dict(current['rules'], **incoming.get('rules', {}))})
     store.kv_set(KV_POLICY, value)
     return value
@@ -128,8 +181,19 @@ def describe(policy):
     """What an AI session can see about the rules: every kind of action, its rule and its operations."""
     return {'enabled': policy['enabled'],
             'groups': [{'id': g, 'label': label, 'rule': policy['rules'][g], 'operations': list(ops)} for g, (label, ops) in GROUPS.items()],
-            'secrets': policy['rules'][SECRETS],
+            'secrets': 'allow' if shows_secrets(policy) else 'off',
+            'never': never_words(policy),
             'ask_timeout_seconds': ASK_TIMEOUT}
+
+
+def whoami(policy, session=None):
+    """Who an AI session acts for here and what it may do, for `ats-ai ai.whoami`."""
+    told = describe(policy)
+    by = {rule: [g['label'] for g in told['groups'] if g['rule'] == rule] for rule in RULES}
+    return {'through': 'ATS', 'server': for_note()[0], 'account': (session or {}).get('by') or None, 'session': (session or {}).get('name'),
+            'you_are': 'an AI session' + (' that ATS started for this account' if session else ' that ATS did not start, so it does not know for whom'),
+            'allowed': by['allow'], 'needs_approval': by['ask'], 'off': by['off'], 'never': told['never'], 'sees_secrets': told['secrets'] == 'allow',
+            'note': 'If a task needs something that is off or under "never", say so before you start and do not look for another way.'}
 
 
 # ── what the AI is shown ───────────────────────────────────────────────────────────────────────────────────────────
@@ -246,7 +310,7 @@ def manage(store, data):
     if action == 'pending':
         return {'pending': pending(store)}
     if action == 'get':
-        return {'policy': load(store), 'requests': history(store)[:80], 'ask_timeout': ASK_TIMEOUT,
+        return {'policy': load(store), 'requests': history(store)[:80], 'ask_timeout': ASK_TIMEOUT, 'never': NEVER,
                 'groups': [{'id': g, 'label': label, 'operations': list(ops)} for g, (label, ops) in GROUPS.items()],
                 'socket': os.path.exists(os.path.join(SOCKET_DIR, SOCKET_NAME))}
     if action == 'set':
@@ -269,6 +333,14 @@ def peer_uid(writer):
     sock = writer.get_extra_info('socket')
     raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
     return struct.unpack('3i', raw)[1]
+
+
+def peer_pid(writer):
+    try:
+        raw = writer.get_extra_info('socket').getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+        return struct.unpack('3i', raw)[0]
+    except (OSError, AttributeError):
+        return None
 
 
 def app_command(app_path):
@@ -317,6 +389,18 @@ def actor_of(who):
     return {'kind': 'ai', 'name': who or 'AI session', 'via': 'ats-ai'}
 
 
+def session_name(pid, said):
+    """Who asks, for the log and the Monitor: the account that started the session when ATS started it, which is found from the
+    process itself. Otherwise only what the program calls itself, marked as that, so that no session passes for an account."""
+    import ats_ai_launch
+    import ats_ai_note
+    found = ats_ai_note.session_of(SOCKET_DIR, pid) if pid else None
+    if found:
+        return f"{ats_ai_launch.LABELS.get(found.get('tool'), 'AI session')} for {found.get('by') or 'the owner'}"[:64], found
+    said = ats_ai_note.label(said)
+    return (f'AI session "{said}"' if said else 'AI session'), None
+
+
 class Server:
     """The daemon side. `runner(op, args, emit)` runs an ATS operation and returns its result event."""
 
@@ -349,7 +433,7 @@ class Server:
             if uid not in self.allowed:
                 await emit({'t': 'result', 'ok': False, 'code': 'denied', 'error': 'Only the AI sessions account may use this socket'})
                 return
-            await emit(await self.serve_one(line, emit, uid))
+            await emit(await self.serve_one(line, emit, uid, peer_pid(writer)))
         except Refused as e:
             await emit({'t': 'result', 'ok': False, 'code': e.code, 'error': str(e)})
         except (ConnectionError, asyncio.CancelledError):
@@ -360,19 +444,21 @@ class Server:
             except Exception:
                 pass
 
-    async def serve_one(self, line, emit, uid=None):
+    async def serve_one(self, line, emit, uid=None, pid=None):
         try:
             request = json.loads(line or b'{}')
         except ValueError:
             raise Refused('Send one JSON line: {"op": "...", "args": {...}}', 'validation')
         op, args = request.get('op'), request.get('args') or {}
-        who = str(request.get('who') or '')[:64]
+        who, session = session_name(pid, request.get('who'))
         target = request.get('server')
         if not isinstance(op, str) or not isinstance(args, dict) or (target is not None and not isinstance(target, str)):
             raise Refused('Send one JSON line: {"op": "...", "args": {...}}', 'validation')
         policy = load(self.store)
         if not policy['enabled']:
             raise Refused('AI access is off on this server. The owner can turn it on in ATS Monitor → Settings → AI access.', 'off')
+        if op == 'ai.whoami' and not target:
+            return {'t': 'result', 'ok': True, 'data': whoami(policy, session)}
         if self.relay is not None:
             relayed = await self.relay(op, args, target, who, emit)
             if relayed is not None:
@@ -402,6 +488,12 @@ class Server:
         group = group_of(op)
         if group == 'policy':
             return {'t': 'result', 'ok': True, 'data': describe(policy)}
+        never = forbidden(policy, op, args)
+        if never:
+            record(self.store, op, args, group or '', 'refused', who, 'on the list of what AI never does')
+            self.log_denied(op, args, who, f'AI never does this here: {NEVER[never].lower()}')
+            raise Refused(f'The owner does not let any AI do this: {NEVER[never].lower()}. Say so to the person you work for, and do not look for another way. '
+                          'Only the owner can change it, in ATS Monitor → Settings → AI access.', 'denied')
         if group is None:
             record(self.store, op, args, '', 'refused', who, 'not available to AI sessions')
             self.log_denied(op, args, who, 'not available to AI sessions')
@@ -443,7 +535,7 @@ class Server:
         update(self.store, rid, status='done' if result.get('ok') else 'failed', error=str(result.get('error') or '')[:500],
                finished=time.time())
         if result.get('ok'):
-            result = dict(result, data=redact(result.get('data'), policy['rules'][SECRETS] == 'allow'))
+            result = dict(result, data=redact(result.get('data'), shows_secrets(policy)))
         return result
 
     def log_denied(self, op, args, who, reason):

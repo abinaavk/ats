@@ -470,11 +470,13 @@ def run(a,op,args):
             raise a.ServiceOpError(str(error),'conflict') from None
     if op in ('ai.start','ai.stop','ai.send','ai.adopt'):
         # The Local Monitor starts, closes, answers and adopts AI sessions through this root-only CLI, so they belong to ATS.
-        import ats_ai_launch
+        import ats_ai_launch, ats_oplog
+        asked=ats_oplog.default_actor()
+        by=asked['name'] if asked['kind'] in ('person','key') else None
         try:
-            if op=='ai.start':return ats_ai_launch.start(args.get('tool'),args.get('cwd'),args.get('resume'),args.get('rows',40),args.get('cols',120))
+            if op=='ai.start':return ats_ai_launch.start(args.get('tool'),args.get('cwd'),args.get('resume'),args.get('rows',40),args.get('cols',120),by)
             if op=='ai.send':return ats_ai_launch.send(args.get('name'),args.get('text'))
-            if op=='ai.adopt':return ats_ai_launch.adopt(args.get('pid'),args.get('resume'),args.get('cwd'),args.get('tool'),args.get('rows',40),args.get('cols',120))
+            if op=='ai.adopt':return ats_ai_launch.adopt(args.get('pid'),args.get('resume'),args.get('cwd'),args.get('tool'),args.get('rows',40),args.get('cols',120),by)
             return ats_ai_launch.stop(args.get('name'))
         except ats_ai_launch.LaunchError as error:
             raise a.ServiceOpError(str(error),'validation') from None
