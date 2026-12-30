@@ -455,6 +455,9 @@ def backup_delete(a,args):
 
 
 def run(a,op,args):
+    if op.startswith('log.'):
+        import ats_oplog
+        return ats_oplog.run(a,op,args)
     if op in ('ats.update','ats.local_state'):
         # The Local Monitor's Update button: pull this checkout, then systemd restarts ATS and the Monitor a few seconds later.
         import ats_update
