@@ -41,6 +41,13 @@ def update_blocks(data):
             for part, r in updates.items() if part in ('ats', 'companion') and isinstance(r, dict) and r.get('ok') is False]
 
 
+def update_waiting(data):
+    """{part: version} an Update would bring, as that server itself found at its last check; None when it did not say."""
+    updates = (data or {}).get('updates')
+    known = {part: r for part, r in updates.items() if part in ('ats', 'companion') and isinstance(r, dict) and 'newer' in r} if isinstance(updates, dict) else {}
+    return {part: str(r['newer'])[:20] if r['newer'] else None for part, r in known.items()} or None
+
+
 def compact(data, now):
     metrics = (data or {}).get('metrics') or {}
     disks = metrics.get('disks') or []
@@ -54,7 +61,7 @@ def compact(data, now):
             'disk_health': [f"{d.get('device')}: {p.get('text')}" for d in metrics.get('smart') or [] if isinstance(d, dict)
                             for p in d.get('problems') or [] if isinstance(p, dict)][:10], 'uptime': (data or {}).get('host', {}).get('uptime'),
             'ats': ((data or {}).get('ats') or {}).get('short'), 'companion': ((data or {}).get('companion') or {}).get('short'),
-            'legacy': bool((data or {}).get('legacy')), 'update_blocked': update_blocks(data)}
+            'legacy': bool((data or {}).get('legacy')), 'update_blocked': update_blocks(data), 'update_waiting': update_waiting(data)}
 
 
 class Finding(tuple):

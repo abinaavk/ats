@@ -45,7 +45,7 @@ TUNNEL_NEED = 'Account > Cloudflare Tunnel > Edit for the account (and Zone > Zo
 ACTIONS = ('start', 'stop', 'restart')
 OPS = {'cloudflare.accounts.list', 'cloudflare.accounts.check', 'cloudflare.accounts.add', 'cloudflare.accounts.update',
        'cloudflare.accounts.remove', 'cloudflare.accounts.refresh', 'tunnels.list', 'tunnels.get', 'tunnels.create',
-       'tunnels.adopt', 'tunnels.rename', 'tunnels.default', 'tunnels.action', 'tunnels.delete', 'tunnels.setup'}
+       'tunnels.adopt', 'tunnels.rename', 'tunnels.default', 'tunnels.action', 'tunnels.delete', 'tunnels.setup', 'tunnels.account'}
 
 
 class TunnelError(Exception):
@@ -277,29 +277,34 @@ def check_token(token, account_id=None):
     except ValueError as error:
         raise TunnelError(str(error)) from None
     client = _api(token)
-    found, problem = {}, None
+    found, refused, answered = {}, None, False
     # A token limited to tunnels and DNS may not be allowed to list accounts (or gets an empty list), though it works in one:
     # the domains it can see name their account too.
     for path, pick in (('/accounts', lambda x: x), ('/zones', lambda x: x.get('account'))):
         try:
             for page in range(1, 6):
                 body = client.call('GET', path, {'per_page': 50, 'page': page})
+                answered = True
                 for item in body.get('result') or []:
                     account = pick(item) if isinstance(item, dict) else None
                     if isinstance(account, dict) and ACCOUNT_RE.fullmatch(str(account.get('id', ''))):
                         found.setdefault(str(account['id']), str(account.get('name') or '')[:100])
                 if page >= int((body.get('result_info') or {}).get('total_pages') or 1):
                     break
+        except ats_dns.DnsRefused as error:
+            refused = refused or error
         except ats_dns.DnsError as error:
-            problem = problem or error
+            raise TunnelError(str(error), 'failed') from None
         if found:
             break
     if not found and isinstance(account_id, str) and ACCOUNT_RE.fullmatch(account_id):
         return token, [{'id': account_id, 'name': ''}]     # the caller proves it by listing that account's tunnels
-    if not found and problem:
-        raise TunnelError(str(problem), 'failed')
     if not found:
-        raise TunnelError('The token works but does not show which Cloudflare account it belongs to. Create it with ' + TUNNEL_NEED +
+        if refused and refused.invalid and not answered:
+            raise TunnelError(str(refused), 'failed')             # the token itself is wrong: an account ID would not help
+        # 'denied' asks for the account ID (Monitor and command line): a token refused for both lists may still be good for the
+        # tunnels of one account.
+        raise TunnelError(('The token works but does not show which Cloudflare account it belongs to. Create it with ' + TUNNEL_NEED if answered else str(refused).rstrip('.')) +
                           ', or give the account ID as well (the 32 characters after dash.cloudflare.com/ in your browser).', 'denied')
     return token, [{'id': key, 'name': name} for key, name in found.items()]
 
@@ -329,7 +334,9 @@ def cloud_status(token, account_id, tunnel_id):
     body = _call(_api(token), 'GET', '/accounts/%s/cfd_tunnel/%s' % (account_id, tunnel_id))
     result = body.get('result') or {}
     connections = [c for c in result.get('connections') or [] if isinstance(c, dict)]
-    return {'status': str(result.get('status') or 'unknown')[:20], 'name': str(result.get('name') or '')[:64],
+    # Cloudflare still answers for a tunnel deleted in its dashboard; only this field tells.
+    status = 'deleted' if result.get('deleted_at') else str(result.get('status') or 'unknown')[:20]
+    return {'status': status, 'name': str(result.get('name') or '')[:64],
             'connections': len(connections), 'locations': sorted({str(c.get('colo_name') or '')[:16] for c in connections if c.get('colo_name')})}
 
 
@@ -429,6 +436,11 @@ def _label(value, fallback):
     return value
 
 
+def _own_label(name):
+    """The label an account gets when none is typed: its name in Cloudflare, which can be longer than a label may be."""
+    return re.sub(r'[\x00-\x1f\x7f]', '', str(name or '')).strip()[:60].strip() or 'Cloudflare account'
+
+
 def _name(value):
     value = value.strip() if isinstance(value, str) else ''
     if not NAME_RE.fullmatch(value):
@@ -453,10 +465,10 @@ def add_account(a, args):
     listed_accounts, listed = materialized(a, cfg)
     existing = next((x for x in listed_accounts if x.get('account_id') == chosen['id']), None)
     if existing:
-        existing.update(token=token, account_name=chosen['name'] or existing.get('account_name'), zones=zones, label=_label(args.get('label'), existing.get('label') or chosen['name']))
+        existing.update(token=token, account_name=chosen['name'] or existing.get('account_name'), zones=zones, label=_label(args.get('label'), existing.get('label') or _own_label(chosen['name'])))
         record = existing
     else:
-        record = {'id': secrets.token_hex(4), 'label': _label(args.get('label'), chosen['name'] or 'Cloudflare account'),
+        record = {'id': secrets.token_hex(4), 'label': _label(args.get('label'), _own_label(chosen['name'])),
                   'account_id': chosen['id'], 'account_name': chosen['name'], 'token': token, 'zones': zones, 'added_at': int(time.time())}
         while any(x['id'] == record['id'] for x in listed_accounts):
             record['id'] = secrets.token_hex(4)
@@ -652,6 +664,39 @@ def rename(a, args):
     return dict(view(a, t, fresh, default_id(a, fresh)), renamed_in_cloudflare=renamed_in_cloudflare)
 
 
+def set_account(a, args):
+    """Say which Cloudflare account a tunnel belongs to (one added by hand or from before accounts existed has none), or take it
+    off with account null. The account has to hold the tunnel: its token then makes the DNS records and reads the status."""
+    cfg = a._ats_load_config_file()
+    listed_accounts, listed = materialized(a, cfg)
+    t = next((x for x in listed if x['id'] == args.get('id')), None)
+    if t is None:
+        raise TunnelError('There is no such tunnel here', 'notfound')
+    warnings, account = [], None
+    if args.get('account') is None:
+        if t.get('created_by_ats'):
+            raise TunnelError('ATS created this tunnel in its account, so it stays linked to it. Remove the account itself instead.', 'conflict')
+    else:
+        account = next((x for x in listed_accounts if x['id'] == args['account']), None)
+        if account is None:
+            raise TunnelError('Choose one of the Cloudflare accounts added here')
+        if not UUID_RE.fullmatch(t['id']):
+            raise TunnelError("ATS cannot tell this tunnel's ID: its config names the tunnel and has no credentials file it can read", 'conflict')
+        try:
+            if cloud_status(account['token'], account['account_id'], t['id'])['status'] == 'deleted':
+                raise TunnelError('it was deleted there', 'conflict')
+        except TunnelError as error:
+            raise TunnelError('This tunnel was not found in %s: %s' % (account.get('label') or 'that account', error), 'conflict') from None
+        if not account.get('zones'):
+            warnings.append("This account's token cannot see any domain, so ATS will not make DNS records for this tunnel's services. "
+                            'Add Zone > Zone > Read and Zone > DNS > Edit to the token to have them made for you.')
+    t['account'] = account['id'] if account else None
+    _save(a, cfg, listed_accounts, listed)
+    a.audit_log('TUNNEL_ACCOUNT', 'SYSTEM', {'tunnel': t['id'], 'account': t['account']})
+    fresh = a._ats_load_config_file()
+    return dict(view(a, t, fresh, default_id(a, fresh), True), warnings=warnings)
+
+
 def _pin_services(a, previous_default):
     """Services that follow the default tunnel are written down as using `previous_default`, so changing the default never moves them."""
     if previous_default:
@@ -786,7 +831,8 @@ def run(a, op, args):
         handlers = {'cloudflare.accounts.add': add_account, 'cloudflare.accounts.update': update_account,
                     'cloudflare.accounts.remove': remove_account, 'cloudflare.accounts.refresh': refresh_account,
                     'tunnels.create': create, 'tunnels.adopt': adopt, 'tunnels.rename': rename, 'tunnels.default': set_default,
-                    'tunnels.action': action, 'tunnels.delete': delete, 'tunnels.setup': setup}
+                    'tunnels.action': action, 'tunnels.delete': delete, 'tunnels.setup': setup,
+                    'tunnels.account': set_account}
         import ats_manage_runtime as runtime
         with runtime.global_lock(a):
             return handlers[op](a, args)
@@ -885,7 +931,8 @@ def menu(a, ask=input, say=print):
         say('  Accounts: ' + (', '.join('%s (token %s)' % (x['label'], x['token_hint']) for x in data['accounts']) or 'none'))
         say('    [1] Add a Cloudflare account   [2] Create a tunnel        [3] Use a tunnel already on this server')
         say('    [4] Make a tunnel the default  [5] Start / stop / restart [6] Rename a tunnel')
-        say('    [7] Delete a tunnel            [8] Remove an account      [0] Back')
+        say('    [7] Delete a tunnel            [8] Remove an account      [9] Set a tunnel\'s account')
+        say('    [0] Back')
         choice = ask('  Choose: ').strip()
         try:
             if choice in ('0', ''):
@@ -943,5 +990,13 @@ def menu(a, ask=input, say=print):
                     force = account['tunnels'] > 0 and ask('  %d tunnel(s) use it. Remove anyway? (y/N): ' % account['tunnels']).strip().lower() == 'y'
                     run(a, 'cloudflare.accounts.remove', {'id': account['id'], 'force': force})
                     say('  Removed.')
+            elif choice == '9':
+                t = pick(data['tunnels'], 'tunnel', lambda x: x['name'])
+                account = pick(data['accounts'], 'account', lambda x: x['label']) if t else None
+                if account:
+                    result = run(a, 'tunnels.account', {'id': t['id'], 'account': account['id']})
+                    say('  %s now belongs to %s.' % (t['name'], account['label']))
+                    for warning in result['warnings']:
+                        say('  Note: ' + warning)
         except Exception as error:
             say('  ' + (str(error).splitlines() or [type(error).__name__])[0][:300])

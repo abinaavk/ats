@@ -42,7 +42,7 @@ def main(path):
             code = 'busy'
         if str(error).startswith('not_configured:'):
             code = 'not_configured'
-        if code not in ('validation', 'conflict', 'notfound', 'not_configured', 'busy', 'unsupported', 'failed'):
+        if code not in ('validation', 'conflict', 'notfound', 'not_configured', 'busy', 'unsupported', 'denied', 'failed'):
             code = 'failed'
         message = 'ATS could not initialize; inspect stderr for permission or setup errors' if isinstance(error, SystemExit) and isinstance(error.code, int) else str(error)
         message = re.sub(r'(https?://)[^/\s@]+@', r'\1***@', message)

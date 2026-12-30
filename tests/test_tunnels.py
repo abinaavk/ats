@@ -325,6 +325,73 @@ exit 0
         self.assertEqual(self.add_account(OTHER_TOKEN, account_id=SECOND)['account_id'], SECOND)
         self.assertEqual(self.api('cloudflare.accounts.add', {'token': OTHER_TOKEN, 'account_id': ACCOUNT}, ok=False)['ok'], False)
 
+    def test_the_monitor_is_told_when_the_account_id_is_needed(self):
+        # The code has to survive the headless command line, or the Monitor shows an error instead of asking for the ID.
+        self.cf.allow_accounts, self.cf.zone_account = False, {}
+        asked = self.api('cloudflare.accounts.check', {'token': TOKEN}, ok=False)
+        self.assertEqual(asked['code'], 'denied')
+        self.assertIn('give the account ID', asked['error'])
+        self.cf.refuse_accounts = True                                                 # refused outright, and no domain to go by
+        self.assertEqual(self.api('cloudflare.accounts.check', {'token': TOKEN}, ok=False)['code'], 'denied')
+        self.cf.allow_read = False                                                     # a token for tunnels only
+        self.assertEqual(self.api('cloudflare.accounts.check', {'token': TOKEN}, ok=False)['code'], 'denied')
+        self.assertEqual(self.api('cloudflare.accounts.check', {'token': TOKEN, 'account_id': ACCOUNT})['accounts'], [{'id': ACCOUNT, 'name': ''}])
+        self.assertEqual(self.add_account(account_id=ACCOUNT)['account_id'], ACCOUNT)
+        wrong = self.api('cloudflare.accounts.check', {'token': 'W' * 40}, ok=False)    # a wrong token is an error, not a question
+        self.assertEqual(wrong['code'], 'failed')
+        self.assertNotIn('account ID', wrong['error'])
+
+    def test_a_token_for_tunnels_only_still_deploys(self):
+        self.cf.allow_read = False
+        account = self.add_account(account_id=ACCOUNT)
+        self.assertIn('will not create DNS records', account['warnings'][0])
+        made = self.create(account=account['id'])
+        self.deploy_on('demo', made['id'])                                             # as the warning said: no record, but it deploys
+        self.assertEqual(self.hostnames(made['config']), ['demo.example.com'])
+        self.assertEqual(self.cf.named('demo.example.com'), [])
+
+    def test_a_long_account_name_needs_no_label(self):
+        self.cf.accounts[ACCOUNT] = 'A very long account name in Cloudflare that goes on and on for more than sixty'
+        self.assertEqual(self.add_account()['label'], self.cf.accounts[ACCOUNT][:60].strip())
+
+    def test_an_existing_tunnel_can_be_given_its_account(self):
+        account = self.add_account()['id']
+        refused = self.api('tunnels.account', {'id': LEGACY_TUNNEL, 'account': account}, ok=False)
+        self.assertIn('not found in Main', refused['error'])                          # it is not in that account
+        self.cf.tunnels[LEGACY_TUNNEL] = {'id': LEGACY_TUNNEL, 'name': 'home', 'account': ACCOUNT, 'deleted': False, 'connections': [], 'status': 'healthy'}
+        linked = self.api('tunnels.account', {'id': LEGACY_TUNNEL, 'account': account})
+        self.assertEqual((linked['account']['label'], linked['cloud']['status'], linked['created_by_ats']), ('Main', 'healthy', False))
+        self.deploy_on('demo')                                                         # its records are now made with that account's token
+        self.assertEqual(self.cf.named('demo.example.com')[0]['content'], LEGACY_TUNNEL + '.cfargotunnel.com')
+        self.assertIsNone(self.api('tunnels.account', {'id': LEGACY_TUNNEL, 'account': None})['account'])
+        self.cf.tunnels[LEGACY_TUNNEL]['deleted'] = True
+        self.assertIn('deleted there', self.api('tunnels.account', {'id': LEGACY_TUNNEL, 'account': account}, ok=False)['error'])
+        made = self.create(account=account)
+        self.assertEqual(self.api('tunnels.account', {'id': made['id'], 'account': None}, ok=False)['code'], 'conflict')
+
+    def test_a_deploy_without_any_tunnel_stops_before_doing_any_work(self):
+        self.legacy.unlink()
+        refused = self.deploy_on('demo', ok=False)
+        self.assertEqual(refused['code'], 'conflict')
+        self.assertIn('no Cloudflare tunnel yet', refused['error'])
+        self.assertNotIn('git clone', (Path(self.env.state) / 'calls.log').read_text() if (Path(self.env.state) / 'calls.log').exists() else '')
+
+    def test_a_service_can_leave_a_tunnel_that_no_longer_works(self):
+        made = self.create()
+        self.deploy_on('demo', made['id'])
+        other = self.create('third', made['account']['id'])
+        self.api('tunnels.action', {'id': made['id'], 'action': 'stop'})
+        log = Path(self.env.state) / 'calls.log'
+        before = len(log.read_text())
+        self.api('services.config.set', {'name': 'demo', 'tunnel': other['id']})
+        self.assertEqual(self.hostnames(made['config']), [])
+        self.assertNotIn('restart ' + made['service'], log.read_text()[before:])       # a stopped tunnel is not started again
+        third = self.create('fourth', made['account']['id'])
+        Path(other['config']).unlink()                                                 # its file is gone altogether
+        moved = self.api('services.config.set', {'name': 'demo', 'tunnel': third['id']})
+        self.assertEqual(moved['tunnel']['name'], 'fourth')
+        self.assertEqual(self.hostnames(third['config']), ['demo.example.com'])
+
     def test_a_tunnel_configured_by_name_is_identified_by_its_credentials(self):
         self.legacy.write_text('tunnel: home\ncredentials-file: /etc/cloudflared/%s.json\ningress:\n  - service: http_status:404\n' % LEGACY_TUNNEL)
         self.assertEqual(self.api('tunnels.list')['tunnels'][0]['id'], LEGACY_TUNNEL)

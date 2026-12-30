@@ -138,10 +138,18 @@ def access_fix(error, directory, user):
             f'has a GitHub key (sudo chown -R <that account>: {directory}), or give {user} read access (a read-only deploy key or token).')
 
 
-def check_access(directory):
+def check_access(directory, name='ats'):
     """Whether an update could fetch this checkout now, tried exactly as fetch() does: as the owner, then as root.
-    Read-only: `git ls-remote` asks the remote for the branch's commit and changes nothing on disk."""
+    Read-only: `git ls-remote` asks the remote for the branch's commit and changes nothing on disk. `newer` names the version
+    an update would bring, or None: only the server itself can tell, since the Monitor may run without any ATS checkout."""
     directory = Path(directory)
+    if release_base(directory) is not None and not (directory / '.git').exists():
+        repo = RELEASE_REPOS.get(name, 'ats')
+        try:
+            latest = latest_tag(repo)
+        except UpdateError as exc:
+            return {'ok': False, 'user': _me(), 'error': str(exc), 'fix': ''}
+        return {'ok': True, 'user': _me(), 'branch': 'releases', 'newer': latest if latest != directory.name else None}
     owner = checkout_owner(directory)
     user = owner.pw_name if owner else _me()
     try:
@@ -151,8 +159,9 @@ def check_access(directory):
     first = None
     for who in ([owner, None] if owner else [None]):
         try:
-            git(directory, 'ls-remote', 'origin', 'refs/heads/' + target, timeout=30, owner=who)
-            return {'ok': True, 'user': who.pw_name if who else _me(), 'branch': target}
+            tip = git(directory, 'ls-remote', 'origin', 'refs/heads/' + target, timeout=30, owner=who).split()
+            newer = tip[0][:7] if tip and not git_ok(directory, 'merge-base', '--is-ancestor', tip[0], 'HEAD', owner=owner) else None
+            return {'ok': True, 'user': who.pw_name if who else _me(), 'branch': target, 'newer': newer}
         except UpdateError as exc:
             first = first or exc            # the owner's error is the one worth showing
     return {'ok': False, 'user': user, 'branch': target, 'error': str(first), 'fix': access_fix(str(first), directory, user)}
@@ -160,10 +169,10 @@ def check_access(directory):
 
 def access(dirs=None):
     """check_access for each checkout this daemon would update: {'ats': ..., 'companion': ...}."""
-    return {name: check_access(path) for name, path in (dirs or directories()).items()}
+    return {name: check_access(path, name) for name, path in (dirs or directories()).items()}
 
 
-ACCESS_TTL = 6 * 3600
+ACCESS_TTL = 3600
 _access = {'at': 0.0, 'result': None, 'running': False}
 _access_lock = threading.Lock()
 
@@ -178,7 +187,7 @@ def _refresh_access():
 
 
 def access_cached():
-    """The last update-access result, refreshed in the background every few hours (and after each update) so the
+    """The last update-access result, refreshed in the background every hour (and after each update) so the
     status reply never waits on the network. None until the first check finishes."""
     with _access_lock:
         stale = time.time() - _access['at'] > ACCESS_TTL
@@ -498,9 +507,45 @@ def schedule_units_restart(units, delay=RESTART_DELAY):
     return units
 
 
+def monitor_checkout(units):
+    """The git checkout the Monitor runs from, read from its own systemd unit; None when there is none to update."""
+    ctl = shutil.which('systemctl', path=ENV['PATH'])
+    for unit in units if ctl else ():
+        try:
+            shown = subprocess.run([ctl, 'show', '-p', 'WorkingDirectory', '--value', unit], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        folder = Path(shown.stdout.strip().lstrip('-!') or '/')
+        if folder.is_absolute() and all((folder / leaf).is_file() for leaf in ('app.py', 'manage_api.py', 'cluster_support.py')) and (folder / '.git').exists():
+            return folder.resolve()
+    return None
+
+
+def update_monitor(directory):
+    """Fast-forward the Monitor's own checkout like any other, with its Python packages when requirements.txt changed.
+    Never raises: ATS itself is updated either way, and the Monitor keeps running what it had."""
+    directory = Path(directory)
+    owner = checkout_owner(directory)
+    requirements, python = directory / 'requirements.txt', directory / 'venv' / 'bin' / 'python'
+    try:
+        old = requirements.read_bytes() if requirements.is_file() else b''
+        before = git(directory, 'rev-parse', 'HEAD', owner=owner)
+        done = update_one('companion', directory)
+        if done['changed'] and python.is_file() and requirements.is_file() and requirements.read_bytes() != old:
+            installed = subprocess.run([str(python), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-r', str(requirements)], capture_output=True,
+                                       text=True, timeout=240, stdin=subprocess.DEVNULL, cwd=str(directory), **as_owner(owner))
+            if installed.returncode:
+                git(directory, 'reset', '--quiet', '--hard', before, owner=owner)
+                raise UpdateError('its new Python packages could not be installed; the previous version was restored')
+        return done
+    except (UpdateError, OSError, subprocess.SubprocessError) as exc:
+        return {'changed': False, 'error': str(exc).replace('companion: ', '')[:300] or type(exc).__name__}
+
+
 def local_update(also_restart=(), dirs=None, restarter=schedule_units_restart):
-    """Update the Local's ATS checkout; restart its daemon (and `also_restart`, the Monitor's own unit) when new code
-    arrived or the daemon still runs older code than the files on disk. Returns what changed and what restarts."""
+    """Update the Local's ATS checkout and the Monitor's own (the first unit in `also_restart` that runs one); restart the
+    daemon and those units when new code arrived or the daemon still runs older code than the files on disk. Returns what
+    changed and what restarts."""
     if not LOCK.acquire(blocking=False):
         raise UpdateError('An update is already running')
     try:
@@ -508,10 +553,14 @@ def local_update(also_restart=(), dirs=None, restarter=schedule_units_restart):
         result = {'ats': update_one('ats', directory)}
         state = local_state(directory)
         extra = [u for u in (also_restart or []) if isinstance(u, str) and UNIT.match(u)]
+        monitor = monitor_checkout(extra)
+        if monitor and monitor != Path(directory).resolve():
+            result['monitor'] = update_monitor(monitor)
         needed = result['ats']['changed'] or state['stale']
         if needed and not state['unit']:
             raise UpdateError('ATS was updated, but its daemon was not found running under systemd; restart it by hand')
-        result['restart'] = restarter([state['unit'], *extra]) if needed else []
+        fresh = (result.get('monitor') or {}).get('changed')
+        result['restart'] = restarter([state['unit'], *extra] if needed else extra) if needed or fresh else []
         return result
     finally:
         forget_access()

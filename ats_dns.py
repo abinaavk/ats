@@ -32,6 +32,13 @@ class DnsError(Exception):
     """A problem worth showing to the operator, already phrased as one."""
 
 
+class DnsRefused(DnsError):
+    """Cloudflare answered, but this token is wrong (`invalid`) or may not do this."""
+    @property
+    def invalid(self):
+        return bool(re.search(r'invalid (api|access) token', str(self), re.I))
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):          # the API never redirects; never forward the token somewhere else
         return None
@@ -107,7 +114,7 @@ class Client:
             messages = [str(e.get('message', '')) for e in (result.get('errors') or []) if isinstance(e, dict) and e.get('message')]
         detail = _scrub('; '.join(messages)[:240], self.token)
         if status in (401, 403):
-            raise DnsError('Cloudflare rejected the API token' + (': ' + detail if detail else '') +
+            raise DnsRefused('Cloudflare rejected the API token' + (': ' + detail if detail else '') +
                            '. It needs ' + self.need + '.')
         if status == 429:
             raise DnsError('Cloudflare is rate limiting this token; try again in a minute')
@@ -145,7 +152,14 @@ class Client:
         """The most specific zone containing `domain`, or None when the token cannot see one."""
         domain = domain.lower().rstrip('.')
         best = None
-        for zone in self.zones():
+        try:
+            zones = self.zones()
+        except DnsRefused as error:
+            # An account's token (zone_filter) may be for tunnels only: it works, it just has no say over DNS.
+            if self.zone_filter and not error.invalid:
+                return None
+            raise
+        for zone in zones:
             if domain == zone['name'] or domain.endswith('.' + zone['name']):
                 if best is None or len(zone['name']) > len(best['name']):
                     best = zone

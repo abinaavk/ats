@@ -67,7 +67,7 @@ case "$1" in
     clone)
         # git clone -b <branch> <url> <dir>
         dir=""; for a in "$@"; do dir="$a"; done
-        mkdir -p "$dir"; echo "print('hi')" > "$dir/app.py"; echo "flask" > "$dir/requirements.txt"
+        mkdir -p "$dir"; echo "print('hi')" > "$dir/app.py"; echo "flask" > "$dir/requirements.txt"; echo "{}" > "$dir/package.json"
         ;;
 esac
 exit 0
