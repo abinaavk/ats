@@ -157,6 +157,87 @@ class SchedulerTests(base.AppTestCase):
         self.assertIn('SCHEDULED_BACKUP_GAVE_UP', self.actions())
         self.assertEqual(len([s for s in sleeps if s < 0]), 2)                                         # it went on to schedule the next night
 
+    # ── missed nights and Drive retries ──
+    def test_a_night_counts_as_missed_only_when_the_last_run_is_older_than_the_last_midnight(self):
+        f, d = self.app._missed_nightly, datetime.datetime
+        self.assertFalse(f(d(2026, 12, 30, 12, 25), None))                          # nothing recorded yet: assume nothing
+        self.assertTrue(f(d(2026, 12, 30, 12, 25), d(2026, 12, 27, 0, 10)))         # server off over two midnights
+        self.assertTrue(f(d(2026, 12, 30, 0, 30), d(2026, 12, 29, 0, 10)))          # booted just after a missed midnight
+        self.assertFalse(f(d(2026, 12, 30, 23, 0), d(2026, 12, 30, 0, 10)))         # tonight's run already happened
+
+    def fake_drive(self, outcomes):
+        """A stand-in for backup_gdrive_now that records `only` and reports failures the way the real one does."""
+        calls = []
+
+        def drive(only=None):
+            calls.append(None if only is None else sorted(only))
+            failed = outcomes[min(len(calls), len(outcomes)) - 1]
+            drive.failed = list(failed)
+            return (not failed, 'failed' if failed else 'ok')
+        return drive, calls
+
+    def run_once(self, drive):
+        async def no_wait(seconds):
+            self.waits.append(seconds)
+        self.waits = []
+        with mock.patch.object(self.app, 'drive_problem', lambda: ''), mock.patch.object(self.app, 'backup_gdrive_now', drive), \
+                mock.patch.object(self.app.asyncio, 'sleep', no_wait):
+            asyncio.run(self.app._midnight_backup_run(set()))
+
+    def test_failed_drive_uploads_are_retried_for_just_those_services(self):
+        drive, calls = self.fake_drive([['svc2', 'svc3'], ['svc3'], []])
+        self.run_once(drive)
+        self.assertEqual(calls, [None, ['svc2', 'svc3'], ['svc3']])
+        self.assertEqual(self.waits, [self.app.DRIVE_RETRY_SECONDS] * 2)
+        self.assertEqual(self.actions().count('GDRIVE_BACKUP_RETRY'), 2)
+
+    def test_drive_retries_stop_after_the_limit(self):
+        drive, calls = self.fake_drive([['svc1']])
+        self.run_once(drive)
+        self.assertEqual(len(calls), 1 + self.app.DRIVE_RETRY_ATTEMPTS)
+
+    def test_a_finished_run_records_its_time(self):
+        drive, _ = self.fake_drive([[]])
+        if os.path.exists(self.app.NIGHTLY_STAMP):
+            os.remove(self.app.NIGHTLY_STAMP)
+        self.run_once(drive)
+        self.assertIsNotNone(self.app._last_nightly())
+
+    def start_scheduler(self, stamp_time):
+        """Start the scheduler and stop it at its first wait for midnight; return the catch-up runs and the waits."""
+        if os.path.exists(self.app.NIGHTLY_STAMP):
+            os.remove(self.app.NIGHTLY_STAMP)
+        if stamp_time is not None:
+            open(self.app.NIGHTLY_STAMP, 'w').close()
+            os.utime(self.app.NIGHTLY_STAMP, (stamp_time.timestamp(), stamp_time.timestamp()))
+        runs, waits = [], []
+
+        async def run(done):
+            runs.append(1)
+
+        async def fake_sleep(seconds):
+            waits.append(seconds)
+            if seconds != self.app.CATCHUP_DELAY_SECONDS:
+                raise asyncio.CancelledError                                          # the wait for midnight: stop here
+        with mock.patch.object(self.app, '_midnight_backup_run', run), mock.patch.object(self.app.asyncio, 'sleep', fake_sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(self.app.auto_backup_scheduler())
+        return runs, waits
+
+    def test_a_missed_night_is_made_up_ten_minutes_after_start(self):
+        runs, waits = self.start_scheduler(datetime.datetime.now() - datetime.timedelta(days=3))
+        self.assertEqual(runs, [1])
+        self.assertEqual(waits[0], self.app.CATCHUP_DELAY_SECONDS)
+        self.assertIn('SCHEDULED_BACKUP_CATCHUP', self.actions())
+
+    def test_no_catch_up_when_tonights_run_happened_or_nothing_is_recorded(self):
+        today = datetime.datetime.combine(datetime.date.today(), datetime.time(0, 5))
+        self.assertEqual(self.start_scheduler(max(today, datetime.datetime.now() - datetime.timedelta(minutes=1)))[0], [])
+        self.app.auto_backup_scheduler.started = False
+        runs, _ = self.start_scheduler(None)
+        self.assertEqual(runs, [])
+        self.assertIsNotNone(self.app._last_nightly())                               # first start records a baseline
+
     def test_a_second_start_is_refused(self):
         self.app.auto_backup_scheduler.started = True
         self.assertIsNone(asyncio.run(self.app.auto_backup_scheduler()))

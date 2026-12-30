@@ -4913,9 +4913,10 @@ def _rclone_show_size():
         print(f"  {C_YELLOW}Could not fetch Drive size: {e}{C_RESET}")
 
 
-def backup_gdrive_now():
+def backup_gdrive_now(only=None):
     """
-    Backup all services' databases to Google Drive via rclone.
+    Backup all services' databases to Google Drive via rclone (or only the services named in `only`, for a retry).
+    The names that failed are left in backup_gdrive_now.failed, so the nightly run can retry just those.
     Each service gets its own folder under gdrive:backups/<service_name>/.
 
     Services keep running: SQLite databases are taken with SQLite's own online backup (see _snapshot_databases), so nothing is
@@ -4931,7 +4932,10 @@ def backup_gdrive_now():
 
     Returns: (success: bool, filename_or_reason: str)
     """
+    backup_gdrive_now.failed = []
     services = db.query("SELECT * FROM services", fetch_all=True)
+    if only is not None:
+        services = [svc for svc in (services or []) if svc['name'] in set(only)]
     if not services:
         reason = "No services found to backup"
         _write_backup_log(reason)
@@ -5052,6 +5056,7 @@ def backup_gdrive_now():
         audit_log("GDRIVE_BACKUP_END", "SYSTEM", {"services_count": len(services), "failed": len(failed), "status": "partial_fail"})
 
     _write_backup_log(summary)
+    backup_gdrive_now.failed = list(failed)
 
     # Show total Drive storage used
     _rclone_show_size()
@@ -7237,6 +7242,36 @@ async def get_telemetry_async() -> Tuple[float, str, str, int]:
 
 SCHEDULED_BACKUP_ATTEMPTS = 3
 SCHEDULED_BACKUP_RETRY_SECONDS = 600
+# Drive uploads that fail at midnight (a DNS or network blip) are tried again for just the failed services.
+DRIVE_RETRY_ATTEMPTS = 2
+DRIVE_RETRY_SECONDS = 1800
+# When the server was off (or ATS down) at midnight, the missed run is made up this long after ATS starts.
+CATCHUP_DELAY_SECONDS = 600
+NIGHTLY_STAMP = os.path.join(ATS_HOME, ".last_nightly_backup")
+
+
+def _last_nightly():
+    """When the last nightly run finished (the stamp file's time), or None if none is recorded."""
+    try:
+        return datetime.datetime.fromtimestamp(os.path.getmtime(NIGHTLY_STAMP))
+    except OSError:
+        return None
+
+
+def _mark_nightly():
+    try:
+        with open(NIGHTLY_STAMP, "a"):
+            pass
+        os.utime(NIGHTLY_STAMP, None)
+    except OSError as e:
+        logger.warning(f"Could not record the nightly backup time: {e}")
+
+
+def _missed_nightly(now, last):
+    """True when the most recent midnight run never finished. With no record yet (first start), nothing is assumed missed."""
+    if last is None:
+        return False
+    return last < _next_midnight(now) - datetime.timedelta(days=1)
 
 
 def _next_midnight(now):
@@ -7290,6 +7325,7 @@ async def _midnight_backup_run(done):
     problem = await loop.run_in_executor(None, drive_problem)
     if problem:
         logger.info(f"Google Drive backup skipped: {problem}")
+        _mark_nightly()
         return
     logger.info("Triggering scheduled Google Drive backup...")
     success, result = await loop.run_in_executor(None, backup_gdrive_now)
@@ -7297,6 +7333,38 @@ async def _midnight_backup_run(done):
         logger.info(f"Google Drive backup successful: {result}")
     else:
         logger.error(f"Google Drive backup failed: {result}")
+        # Retry only the services whose upload failed (the real function records them; a stand-in may not).
+        for attempt in range(1, DRIVE_RETRY_ATTEMPTS + 1):
+            failed = list(getattr(backup_gdrive_now, "failed", None) or [])
+            if not failed:
+                break
+            logger.info(f"Retrying the Google Drive backup of {len(failed)} service(s) in {DRIVE_RETRY_SECONDS // 60} minutes "
+                        f"(retry {attempt}/{DRIVE_RETRY_ATTEMPTS})")
+            audit_log("GDRIVE_BACKUP_RETRY", "SYSTEM", {"attempt": attempt, "services": failed})
+            await asyncio.sleep(DRIVE_RETRY_SECONDS)
+            success, result = await loop.run_in_executor(None, lambda: backup_gdrive_now(only=failed))
+            if success:
+                logger.info(f"Google Drive backup retry succeeded: {result}")
+                break
+            logger.error(f"Google Drive backup retry {attempt} failed: {result}")
+    _mark_nightly()
+
+
+async def _nightly_with_retries():
+    """One night's backups, tried up to SCHEDULED_BACKUP_ATTEMPTS times; each retry continues where the last stopped."""
+    done = set()
+    for attempt in range(1, SCHEDULED_BACKUP_ATTEMPTS + 1):
+        try:
+            await _midnight_backup_run(done)
+            return
+        except Exception as run_err:
+            # A transient failure (a locked database, a brief I/O error) must not cost the whole day's backups.
+            logger.error(f"Scheduled backup attempt {attempt}/{SCHEDULED_BACKUP_ATTEMPTS} failed: {run_err}")
+            audit_log("SCHEDULED_BACKUP_RETRY", "SYSTEM", {"attempt": attempt, "error": str(run_err)})
+            if attempt == SCHEDULED_BACKUP_ATTEMPTS:
+                audit_log("SCHEDULED_BACKUP_GAVE_UP", "SYSTEM", {"backed_up": len(done)})
+                return
+            await asyncio.sleep(SCHEDULED_BACKUP_RETRY_SECONDS)
 
 
 async def auto_backup_scheduler():
@@ -7308,6 +7376,21 @@ async def auto_backup_scheduler():
 
     logger.info("Auto-backup scheduler started.")
 
+    try:
+        last = _last_nightly()
+        if last is None:
+            _mark_nightly()                                # first start with this version: from now on, missed nights are known
+        elif _missed_nightly(datetime.datetime.now(), last):
+            logger.warning(f"The last nightly backup finished {last:%Y-%m-%d %H:%M}, so at least one night was missed "
+                           f"(server off or ATS stopped at midnight). Catching up in {CATCHUP_DELAY_SECONDS // 60} minutes.")
+            audit_log("SCHEDULED_BACKUP_CATCHUP", "SYSTEM", {"last": last.isoformat(timespec="minutes")})
+            await asyncio.sleep(CATCHUP_DELAY_SECONDS)
+            await _nightly_with_retries()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error(f"Catch-up backup error: {e}")
+
     while True:
         try:
             now = datetime.datetime.now()
@@ -7317,20 +7400,7 @@ async def auto_backup_scheduler():
             # A timer can fire a moment early; never start (and then schedule the next run) before midnight has really passed.
             while datetime.datetime.now() < target:
                 await asyncio.sleep(0.5)
-
-            done = set()
-            for attempt in range(1, SCHEDULED_BACKUP_ATTEMPTS + 1):
-                try:
-                    await _midnight_backup_run(done)
-                    break
-                except Exception as run_err:
-                    # A transient failure (a locked database, a brief I/O error) must not cost the whole day's backups.
-                    logger.error(f"Scheduled backup attempt {attempt}/{SCHEDULED_BACKUP_ATTEMPTS} failed: {run_err}")
-                    audit_log("SCHEDULED_BACKUP_RETRY", "SYSTEM", {"attempt": attempt, "error": str(run_err)})
-                    if attempt == SCHEDULED_BACKUP_ATTEMPTS:
-                        audit_log("SCHEDULED_BACKUP_GAVE_UP", "SYSTEM", {"backed_up": len(done)})
-                        break
-                    await asyncio.sleep(SCHEDULED_BACKUP_RETRY_SECONDS)
+            await _nightly_with_retries()
         except asyncio.CancelledError:
             raise
         except Exception as e:
