@@ -80,7 +80,7 @@ def unit(a, s, own_config=True):
     logs = os.path.join(directory, 'logs')
     cfg = a.ServiceConfig(name=s['name'], port=s['port'], domain=s['domain'], storage_path=s['storage_path'],
                           repo_url=s['repo_url'], workers=s['workers'], max_memory_mb=s['max_memory_mb'],
-                          cpu_quota=s['cpu_quota'], runtime=s['runtime'])
+                          cpu_quota=s['cpu_quota'], runtime=s['runtime'], entrypoint=s.get('entrypoint') or 'app:app')
     if s['runtime'] != 'docker':
         content = a.generate_systemd_service(cfg, directory, logs, database, own_config=own_config)
         return content.replace('# Environment\n', f'# Environment\nEnvironmentFile=-{directory}/.ats.env\n')
@@ -272,6 +272,13 @@ def validate(a, args, current=None):
     if not current:
         s['storage_path'] = a.validate_storage(s.get('storage_root') or settings['storage_root'])
     safe_path(s['storage_path'])
+    if s.get('entrypoint'):
+        if s['runtime'] != 'python':
+            raise ValueError('An app entry point only applies to Python services')
+        s['entrypoint'] = a.validate_entrypoint(s['entrypoint'])
+        if s['entrypoint'] == 'app:app': s['entrypoint'] = None        # the default
+    else:
+        s['entrypoint'] = None
     if 'env' in s:
         environment(s['env'])
         # Variables from the service's environment file override the unit's own Environment= lines in systemd, whatever
@@ -386,8 +393,8 @@ def deploy(a, args):
                     raise a.ServiceOpError('Service failed health checks')
             step(a, 'health', health)
             secret = a.generate_webhook_secret()
-            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel')))
+            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
@@ -510,6 +517,7 @@ def _unit_edits(old, new):
         'max_memory_mb': [(r'(?m)^MemoryMax=.*$', f'MemoryMax={mem}M'), (r'(?m)^MemoryHigh=.*$', f'MemoryHigh={int(mem * 0.9)}M')],
         'cpu_quota': [(r'(?m)^CPUQuota=.*$', f'CPUQuota={cpu}%')],
         'workers': [(r'--workers \d+', f'--workers {new["workers"]}')],
+        'entrypoint': [(r'(?m)^(\s+)[A-Za-z_][\w.]*:\w+(?:\(\))?[ \t]*$', lambda m: m.group(1) + (new.get('entrypoint') or 'app:app'))],
     }
     edits['port'] = ([(r'(?m)^Environment="PORT=\d+"$', f'Environment="PORT={port}"')] if new['runtime'] == 'node'
                      else [(r'--bind 127\.0\.0\.1:\d+', f'--bind 127.0.0.1:{port}')])
@@ -574,8 +582,11 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
         import ats_operations as ops
         if not os.path.isdir(directory):
             raise a.ServiceOpError(f'The code folder for {name} is missing ({directory}). Redeploy the service to recreate it.', 'conflict')
-        if user(a, ['git','status','--porcelain','--untracked-files=no'], directory):
-            raise a.ServiceOpError('Preserve tracked local changes before updating','conflict')
+        dirty = user(a, ['git','status','--porcelain','--untracked-files=no'], directory)
+        if dirty:
+            names = [line.strip().split(' ', 1)[-1].strip() for line in dirty.splitlines()]
+            raise a.ServiceOpError('Preserve tracked local changes before updating: ' + ', '.join(names[:5]) + (' and more' if len(names) > 5 else '') +
+                                   ' changed on this server. Redeploy keeps database files and saves other changes as a patch.','conflict')
         before = user(a, ['git', 'rev-parse', 'HEAD'], directory)
         ops.init(a)
         with ops.connection(a) as conn:
@@ -683,12 +694,87 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             raise
 
 
+REBUILT = {'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env'}
+DATA_FILE = re.compile(r'\.(db|sqlite|sqlite3|db3)(-wal|-shm|-journal)?$', re.I)
+
+
+def carry_over(a, old, new, say):
+    """Move what an app keeps in its own code folder into a new checkout: uploads, a local database, a .env file, build output.
+    A redeploy replaces the folder, and those files are in no repository, so they used to be deleted with it.
+
+    Files git does not track (ignored ones too) move over unless the new checkout has its own; database files always move,
+    because the live data is worth more than the copy in a repository. Returns [(from, to)] for put_back()."""
+    moves, kept_new = [], []
+
+    def move(relative):
+        source, target = os.path.join(old, relative), os.path.join(new, relative)
+        if REBUILT & set(relative.split(os.sep)) or not os.path.lexists(source):
+            return
+        if os.path.isdir(source) and not os.path.islink(source) and os.path.isdir(target) and not os.path.islink(target):
+            for child in sorted(os.listdir(source)):
+                move(os.path.join(relative, child))
+            return
+        if os.path.lexists(target):
+            if not DATA_FILE.search(relative) or os.path.isdir(target):
+                kept_new.append(relative)
+                return
+            os.unlink(target)
+        parent = os.path.dirname(relative)
+        if parent and not os.path.isdir(os.path.join(new, parent)):
+            os.makedirs(os.path.join(new, parent), exist_ok=True)
+            while parent:                                  # new folders belong to whoever owned the old ones
+                info = os.stat(os.path.join(old, parent))
+                os.chown(os.path.join(new, parent), info.st_uid, info.st_gid)
+                os.chmod(os.path.join(new, parent), info.st_mode & 0o7777)
+                parent = os.path.dirname(parent)
+        os.rename(source, target)
+        moves.append((source, target))
+
+    try:
+        if os.path.isdir(os.path.join(old, '.git')):
+            untracked = user(a, ['git', 'ls-files', '-z', '--others', '--directory'], old, timeout=60).split('\0')
+            changed = user(a, ['git', 'ls-files', '-z', '--modified'], old, timeout=60).split('\0')
+        else:
+            untracked, changed = sorted(os.listdir(old)), []
+        for relative in untracked:
+            if relative: move(os.path.normpath(relative))
+        edited = []
+        for relative in changed:
+            if not relative or not os.path.lexists(os.path.join(old, relative)): continue
+            if DATA_FILE.search(relative): move(os.path.normpath(relative))
+            else: edited.append(relative)
+        if edited:
+            # Hand edits of tracked files do not belong in the new code, but they are not thrown away either.
+            patch = user(a, ['git', 'diff', '--binary', 'HEAD', '--'] + edited, old, timeout=60)
+            target = os.path.join(new, 'logs', time.strftime('before-redeploy-%Y%m%d-%H%M%S.patch'))
+            with open(target, 'w') as out: out.write(patch + '\n')
+            shutil.chown(target, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
+            say(f"{len(edited)} file{'s' if len(edited) != 1 else ''} changed by hand on this server {'are' if len(edited) != 1 else 'is'} "
+                f"replaced by the repository's version. The changes were saved in logs/{os.path.basename(target)}", 'warn')
+    except Exception:
+        put_back(moves)
+        raise
+    if moves:
+        names = sorted({os.path.relpath(source, old) for source, _ in moves})
+        say('Kept from the old folder (not part of the repository): ' + ', '.join(names[:12]) + (f' and {len(names) - 12} more' if len(names) > 12 else ''))
+    if kept_new:
+        say('The new code has its own version of: ' + ', '.join(sorted(kept_new)[:12]), 'warn')
+    return moves
+
+
+def put_back(moves):
+    for source, target in reversed(moves):
+        if os.path.lexists(target) and not os.path.lexists(source):
+            os.makedirs(os.path.dirname(source), exist_ok=True)
+            os.rename(target, source)
+
+
 def configure(a, args):
     name = args['name']
     with global_lock(a), a.service_lock(name):
         old = row(a, name)
         if 'runtime' in args: raise a.ServiceOpError('Runtime cannot be changed in place', 'unsupported')
-        allowed = {'name','domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','env','auto_update','tunnel'}
+        allowed = {'name','domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','env','auto_update','tunnel','entrypoint'}
         if set(args)-allowed: raise ValueError('Unknown configuration field')
         new = validate(a, args, old)
         directory, _ = paths(a, new)
@@ -698,29 +784,31 @@ def configure(a, args):
         if not new.get('tunnel'): new['tunnel'] = old.get('tunnel')
         new_cf = cf_for(a, new)
         moving = os.path.realpath(new_cf.config_path) != os.path.realpath(old_cf.config_path)
-        saved_routes = {}
-        for cf in (old_cf, new_cf):
-            with open(cf.config_path,'rb') as stream: saved_routes[cf.config_path] = (cf, stream.read())
+        import ats_tunnels
+        # Where it moved from may still have its route (see below): it has to follow a port or name change too.
+        leftovers = ats_tunnels.leftover_routes(a, old, old_cf.config_path) if old.get('tunnel') else []
+        saved_routes, notes = {}, []
+        for cf in ((old_cf, new_cf) if moving or new['domain'] != old['domain'] or new['port'] != old['port'] else ()):
+            with open(cf.config_path) as stream: saved_routes[cf.config_path] = (cf, stream.read())
         if moving:
             try:
                 if hasattr(new_cf, 'ensure_hostname_free'): new_cf.ensure_hostname_free(new['domain'], new['port'])
-                import ats_tunnels
                 for t, target in ats_tunnels.routed_by(a, new['domain']):
-                    if t['config'] not in (old_cf.config_path, new_cf.config_path):
+                    if t['config'] not in [old_cf.config_path, new_cf.config_path] + [x.config_path for x in leftovers]:
                         raise ValueError(f"{new['domain']} is already routed by the tunnel {t['name']} on this server (to {target or 'an unnamed service'}).")
             except ValueError as exc:
                 raise a.ServiceOpError(str(exc), 'conflict') from None
         elif new['domain'] != old['domain']:
             hostname_free(a, new, new_cf)                          # never repoint another app's hostname
-        restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env'))
-        columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update','tunnel')
+        restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env')) or new['entrypoint'] != (old.get('entrypoint') or None)
+        columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update','tunnel','entrypoint')
         try:
             with open(a._unit_path(name)) as stream:
                 before_unit = stream.read()
         except OSError:
             before_unit = None
         new_unit = unit(a, new)
-        changed = [k for k in sorted(set(args) - {'name'}) if args[k] != old.get(k)]
+        changed = [k for k in sorted(set(args) - {'name'}) if new.get(k) != old.get(k)]
         if before_unit is None or ats_written(a, old, before_unit):
             wanted_unit = new_unit                       # ATS's own unit (or none yet): write the current template
         else:
@@ -747,14 +835,29 @@ def configure(a, args):
                 # Into the new tunnel first (its DNS record is repointed there), then out of the old one.
                 outcome = new_cf.add_route(new['domain'], new['port'], dns=True, move=True)
                 created_dns, moved_dns = outcome == 'created', outcome == 'moved'
-                if outcome == 'unmanaged' and getattr(new_cf, 'tunnel', None) and new_cf.tunnel.get('account'):
-                    log(a, f"The DNS record for {new['domain']} was not moved: its domain is not in the new tunnel's Cloudflare account. "
-                           "Point it at the new tunnel yourself.", 'warn')
-                old_cf.remove_route(old['domain'], dns=False)
+                if outcome in (None, 'unmanaged') and new['domain'] == old['domain'] and new['port'] == old['port']:
+                    # ATS could not repoint the DNS record, so visitors still arrive through the old tunnel: taking the route out
+                    # of it now would take the site down. Both tunnels serve it until the record is changed.
+                    import ats_dns
+                    try: target = ats_dns.Client('', new_cf.config_path).target()
+                    except ats_dns.DnsError: target = 'the new tunnel'
+                    notes.append(f"The DNS record for {new['domain']} was not moved, because " +
+                                 ("its domain is not in the new tunnel's Cloudflare account" if outcome else 'no Cloudflare token is stored for the new tunnel') +
+                                 f". Point it at {target} in Cloudflare. Until then the old tunnel keeps serving the site.")
+                    log(a, notes[-1], 'warn')
+                else:
+                    if outcome in (None, 'unmanaged'):
+                        notes.append(f"Point the DNS record for {new['domain']} at the new tunnel yourself: ATS has no access to its domain.")
+                        log(a, notes[-1], 'warn')
+                    old_cf.remove_route(old['domain'], dns=False)
             else:
                 if new['domain'] != old['domain']: old_cf.remove_route(old['domain'], dns=False)      # old DNS record stays until success
                 if new['domain'] != old['domain'] or new['port'] != old['port']:
                     created_dns = new_cf.add_route(new['domain'],new['port'], dns=new['domain'] != old['domain']) == 'created'    # a port change never depends on DNS
+            for cf in leftovers:
+                if cf.config_path in (old_cf.config_path, new_cf.config_path): continue
+                if new['domain'] != old['domain']: cf.remove_route(old['domain'], dns=False)
+                elif new['port'] != old['port']: cf.add_route(old['domain'], new['port'], dns=False)
             a.run_root(['systemctl','daemon-reload'])
             if restart and active and not deferred: a._systemctl_and_verify('restart',name)
             sql(a, 'UPDATE services SET '+','.join(k+'=?' for k in columns)+',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(new[k] for k in columns)+(name,))
@@ -778,10 +881,13 @@ def configure(a, args):
                     atomic(path, data.decode(), 0o644 if path.endswith('.service') else 0o600)
                     if not path.endswith('.service'): shutil.chown(path,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
             for path, (cf, data) in saved_routes.items():
-                atomic(path, data.decode())
+                try:
+                    with open(path) as stream: untouched = stream.read() == data
+                    if untouched: continue                 # never restart a tunnel (and all its sites) for nothing
+                    a._atomic_write_text(path, data)       # keeps the file's owner and mode
+                    cf.restart()
+                except Exception: pass
             try:
-                for cf, _ in {id(v[0]): v for v in saved_routes.values()}.values():
-                    cf.restart() if hasattr(cf, 'restart') else a.restart_cloudflared_resilient()
                 a.run_root(['systemctl','daemon-reload'])
                 if active: a._systemctl_and_verify('restart',name)
             except Exception: pass
@@ -790,11 +896,13 @@ def configure(a, args):
         detail = ats_api.run(a,'services.get',{'name':name})
         detail['restarted'] = restart and active
         detail['restart_deferred'] = deferred
+        detail['warnings'] = notes
         if deferred:
             a.run_root(['systemctl', '--no-block', 'restart', name])      # queued: systemd restarts it after this process has finished
         return detail
 
 
+PUSH_WAIT = 20 * 60             # seconds a pushed update waits for the one already running
 DNS_OPS = {'cloudflare.dns.get', 'cloudflare.dns.set', 'cloudflare.dns.clear', 'cloudflare.dns.check'}
 
 
@@ -809,14 +917,18 @@ def dns_ops(a, op, args):
             except ats_dns.DnsError as exc: error = str(exc)
         return {'configured': client is not None, 'target': target, 'target_error': error}
     if op == 'cloudflare.dns.check':
-        client = a.cloudflare.dns_client()
-        if client is None: return {'configured': False, 'domains': []}
-        services = [dict(s) for s in a.db.query('SELECT name,domain FROM services ORDER BY name', fetch_all=True)]
-        rows = []
-        for s in services[:200]:
-            state, detail = client.check(s['domain'])
+        # Each service is checked with the account and target of the tunnel that serves it.
+        clients, rows = {}, []
+        for s in [dict(s) for s in a.db.query('SELECT name,domain,tunnel FROM services ORDER BY name', fetch_all=True)][:200]:
+            key = s.get('tunnel') or None
+            if key not in clients:
+                try: clients[key] = cf_for(a, s).dns_client()
+                except a.ServiceOpError as exc: clients[key] = str(exc)
+            client = clients[key]
+            if client is None: continue
+            state, detail = ('error', client) if isinstance(client, str) else client.check(s['domain'])
             rows.append({'name': s['name'], 'domain': s['domain'], 'state': state, 'detail': detail})
-        return {'configured': True, 'domains': rows}
+        return {'configured': bool(rows) or a.cloudflare.dns_client() is not None, 'domains': rows}
     if set(args) - {'token'}: raise ValueError('Unknown field')
     with global_lock(a):
         cfg = a._ats_load_config_file()
@@ -879,12 +991,13 @@ def cloudflare(a, op, args):
         if args.get('remove_orphans'):
             # Unowned routes cannot be distinguished from unrelated applications.
             raise a.ServiceOpError('Unowned routes need manual review; automatic removal is unavailable','unsupported')
-        added, fixed = [], []
+        added, fixed, wanted = [], [], {}
         for s in services:
             found = next((r for r in routes if r.get('hostname')==s['domain']),None)
             if not found or not found['ok']:
-                cf.add_route(s['domain'],s['port'],dns=False)
+                wanted[s['domain']] = s['port']
                 (fixed if found else added).append(s['domain'])
+        if wanted: cf.set_routes(wanted)                   # one restart for all of them
         dns = None
         if cf.dns_client() is not None:
             dns = {'created': [], 'fixed': [], 'problems': []}
@@ -959,7 +1072,12 @@ def delete(a, args):
 
         def route():
             try:
-                dns_warning = cf_for(a, s).remove_route(s['domain'])
+                import ats_tunnels
+                cf = cf_for(a, s)
+                for other in (ats_tunnels.leftover_routes(a, s, cf.config_path) if s.get('tunnel') else ()):
+                    other_warning = other.remove_route(s['domain'])
+                    if other_warning: log(a, other_warning, 'warn')
+                dns_warning = cf.remove_route(s['domain'])
                 if dns_warning: warn(dns_warning)
             except Exception as exc:
                 warn(f"The Cloudflare route for {s['domain']} was not removed ({str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__}). "
@@ -1206,7 +1324,54 @@ SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 INSTALLABLE = {
     'docker': {'binary': 'docker', 'apt': ['docker.io'], 'dnf': ['docker'], 'label': 'Docker'},
     'rclone': {'binary': 'rclone', 'apt': ['rclone'], 'dnf': ['rclone'], 'label': 'rclone'},
+    'git': {'binary': 'git', 'apt': ['git'], 'dnf': ['git'], 'label': 'git'},
+    'node': {'binary': 'node', 'apt': ['nodejs', 'npm'], 'dnf': ['nodejs', 'npm'], 'label': 'Node.js'},
+    'npm': {'binary': 'npm', 'apt': ['nodejs', 'npm'], 'dnf': ['nodejs', 'npm'], 'label': 'npm'},
+    # Not in the distributions: from Cloudflare's own package repository, added first (see cloudflare_repository).
+    'cloudflared': {'binary': 'cloudflared', 'apt': ['cloudflared'], 'dnf': ['cloudflared'], 'label': 'cloudflared'},
 }
+CLOUDFLARE_PACKAGES = 'https://pkg.cloudflare.com'
+APT_KEYRING, APT_SOURCE = '/usr/share/keyrings/cloudflare-main.gpg', '/etc/apt/sources.list.d/cloudflared.list'
+YUM_SOURCE = '/etc/yum.repos.d/cloudflared.repo'
+
+
+def fetch_package_file(name):
+    """A small file (the signing key, the repository definition) of Cloudflare's package repository, over verified HTTPS."""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(CLOUDFLARE_PACKAGES + '/' + name, headers={'User-Agent': 'ats'}), timeout=30) as response:
+            data = response.read(65537)
+    except (urllib.error.URLError, OSError) as error:
+        raise ValueError(f"Cloudflare's package repository could not be reached ({getattr(error, 'reason', error)})") from None
+    if not data or len(data) > 65536:
+        raise ValueError(f"Cloudflare's package repository sent an unusable {name}")
+    return data
+
+
+def cloudflare_repository(manager):
+    """Add Cloudflare's signed package repository, as its own instructions do. Returns the files written (none when present)."""
+    made = []
+
+    def put(path, data):
+        if os.path.lexists(path): return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, 'wb') as out: out.write(data)
+        os.chmod(path, 0o644)
+        made.append(path)
+    try:
+        if manager == 'apt':
+            if not os.path.lexists(APT_KEYRING): put(APT_KEYRING, fetch_package_file('cloudflare-main.gpg'))
+            put(APT_SOURCE, f'deb [signed-by={APT_KEYRING}] {CLOUDFLARE_PACKAGES}/cloudflared any main\n'.encode())
+        elif not os.path.lexists(YUM_SOURCE):
+            definition = fetch_package_file('cloudflared.repo')
+            if b'pkg.cloudflare.com' not in definition or b'[' not in definition: raise ValueError("Cloudflare's package repository sent an unusable cloudflared.repo")
+            put(YUM_SOURCE, definition)
+    except Exception:
+        for path in made: os.unlink(path)
+        raise
+    return made
 
 
 def package_manager():
@@ -1216,9 +1381,10 @@ def package_manager():
 
 
 def install_dependency(a, args):
-    """Install Docker or rclone from the distribution's own packages. Nothing is downloaded or run from the internet."""
+    """Install a tool ATS needs from the distribution's own packages; cloudflared from Cloudflare's signed package repository.
+    Only the names in INSTALLABLE, with fixed package names; no script from the internet is ever run."""
     name = args.get('name')
-    if not isinstance(name, str) or name not in INSTALLABLE: raise ValueError('Only docker and rclone can be installed from here')
+    if not isinstance(name, str) or name not in INSTALLABLE: raise ValueError('Only ' + ', '.join(sorted(INSTALLABLE)) + ' can be installed from here')
     spec = INSTALLABLE[name]
     log = getattr(a, 'api_log', lambda message, level='info': None)
     warnings = []
@@ -1264,7 +1430,14 @@ def install_dependency(a, args):
                     raise a.ServiceOpError('The package manager is busy (another update is running). Try again in a few minutes.', 'busy')
                 raise a.ServiceOpError(f'{argv[0]} failed (exit {code}): ' + ' | '.join(list(tail)[-3:]))
 
+        repository = []
+
         def prepare():
+            if name == 'cloudflared':
+                log("Adding Cloudflare's package repository (pkg.cloudflare.com)")
+                try: repository.extend(cloudflare_repository(manager))
+                except (ValueError, OSError) as error: raise a.ServiceOpError(str(error)) from None
+            if manager != 'apt': return
             # A broken third-party repository (expired key, offline mirror) makes `apt-get update` exit non-zero even though
             # the package lists we need are fine; that must not block the install, only be reported.
             try:
@@ -1273,15 +1446,18 @@ def install_dependency(a, args):
                 if getattr(error, 'code', '') == 'busy':
                     raise
                 warnings.append('The package lists could not be fully refreshed (' + str(error)[:160] + '); installing from the lists already on this server.')
-        if manager == 'apt':
-            step(a, 'prepare', prepare)
-        else:
-            step(a, 'prepare', lambda: None)
+        step(a, 'prepare', prepare)
         # Wait for another apt/dpkg run (unattended-upgrades often holds the lock for minutes) instead of failing at once,
         # and never stop to ask about a changed config file.
         install = (['apt-get', 'install', '-y', '--no-install-recommends', '-o', 'DPkg::Lock::Timeout=300',
                     '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold'] if manager == 'apt' else ['dnf', 'install', '-y'])
-        step(a, 'install', lambda: stream(install + packages, 1500))
+        try:
+            step(a, 'install', lambda: stream(install + packages, 1500))
+        except Exception:
+            for path in repository:                        # a repository that did not work must not break the server's next apt run
+                try: os.unlink(path)
+                except OSError: pass
+            raise
         if name == 'docker':
             def enable():
                 problem = tolerant(['systemctl', 'enable', '--now', 'docker'], 'Starting the Docker service', 120)
@@ -1299,8 +1475,9 @@ def install_dependency(a, args):
             return (result.stdout or result.stderr).strip().splitlines()[0][:200] if (result.stdout or result.stderr).strip() else ''
         version = step(a, 'verify', verify)
         a.audit_log('DEPENDENCY_INSTALL', 'SYSTEM', {'name': name, 'version': version})
-        next_step = ("Configure the Google Drive remote on this server with `rclone config` (name it the remote ATS expects)."
-                     if name == 'rclone' else f"Docker is running and {a.SERVICE_USER} was added to the docker group.")
+        next_step = {'rclone': "Configure the Google Drive remote on this server with `rclone config` (name it the remote ATS expects).",
+                     'docker': f"Docker is running and {a.SERVICE_USER} was added to the docker group.",
+                     'cloudflared': 'Create a tunnel for this server next.'}.get(name, f"{spec['label']} is ready to use.")
         return {'installed': True, 'name': name, 'version': version, 'next': next_step, 'warnings': warnings}
 
 
@@ -1342,8 +1519,20 @@ def run(a, op, args):
             a.update_webhook_event(event, 'skipped', 'Auto update is turned off for this service')
             log(a, 'Auto update is turned off for this service: the push was recorded, nothing was deployed', 'warn')
             return {'updated': False, 'skipped': True, 'message': 'Auto update is turned off for this service'}
+        # A push that arrives while the service is being updated (two pushes in a row) waits for that update and then runs, or the
+        # newest commit would never be deployed.
+        deadline, waiting = time.monotonic() + PUSH_WAIT, False
         try:
-            outcome = update(a, name, s, log=getattr(a, 'api_log', None))
+            while True:
+                try:
+                    outcome = update(a, name, row(a, name), log=getattr(a, 'api_log', None))
+                    break
+                except a.ServiceBusyError:
+                    if time.monotonic() >= deadline: raise
+                    if not waiting:
+                        waiting = True
+                        log(a, 'Another change to this service is running; waiting for it to finish...')
+                    time.sleep(3)
         except a.ServiceBusyError as error:
             a.update_webhook_event(event, 'busy', str(error))
             raise
@@ -1369,15 +1558,17 @@ def run(a, op, args):
             directory,_=paths(a,s)
             staging=tempfile.mkdtemp(prefix='.ats-redeploy-',dir=os.path.dirname(directory))
             saved=staging+'-previous'
-            moved=False
+            moved=stopped=False; kept=[]
+            was_active=a.check_systemd_active(name)
             import ats_operations as ops
             replacement=dict(s,repo_url=repo,branch=branch)
             record=ops.begin(a,replacement,'redeploy',ops.commit(a,s))
             try:
                 shutil.chown(staging,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
                 step(a,'clone',lambda:git_remote(a,['git','clone','--progress','--branch',branch,'--single-branch','--',repo,staging],os.path.dirname(directory),repo))
+                stopped=True
                 step(a,'stop',lambda:a._systemctl('stop',name))
-                os.rename(directory,saved); moved=True
+                if os.path.isdir(directory): os.rename(directory,saved); moved=True      # a missing folder is what a redeploy repairs
                 os.rename(staging,directory)
                 for filename in ('.ats.env','.ats.docker.env'):
                     src=os.path.join(saved,filename)
@@ -1390,6 +1581,7 @@ def run(a, op, args):
                     if os.path.islink(logs) or not os.path.isdir(logs): raise ValueError('Invalid repository logs directory')
                 else: os.mkdir(logs,0o750)
                 shutil.chown(logs,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
+                if moved: kept=carry_over(a,saved,directory,lambda message,level='info':log(a,message,level))
                 step(a,'build' if s['runtime']=='docker' else 'deps',lambda:dependencies(a,s))
                 step(a,'start',lambda:a._systemctl_and_verify('start',name))
                 def health():
@@ -1398,17 +1590,25 @@ def run(a, op, args):
                 sql(a,'UPDATE services SET repo_url=?,branch=?,updated_at=CURRENT_TIMESTAMP WHERE name=?',(repo,branch,name))
                 previous_logs = os.path.join(saved, 'logs')
                 if os.path.isdir(previous_logs): shutil.copytree(previous_logs, logs, dirs_exist_ok=True)
-                shutil.rmtree(saved); moved=False
+                moved=False
+                if os.path.isdir(saved): shutil.rmtree(saved,ignore_errors=True)
                 ops.finish(a,record,'success',ops.commit(a,replacement))
                 a.audit_log('REDEPLOY',name)
             except Exception as error:
                 ops.finish(a,record,'failed',ops.commit(a,replacement),error)
                 if moved:
                     log(a,'Redeploy failed: putting the previous code back','warn')
+                    # The new code may be running (it started but is not healthy): starting a running service changes nothing.
+                    try: a._systemctl('stop',name)
+                    except Exception: pass
+                    put_back(kept)
                     if os.path.isdir(directory): shutil.rmtree(directory)
                     os.rename(saved,directory)
                     if s['runtime']=='docker': dependencies(a,s)
                     a._systemctl_and_verify('start',name)
+                elif stopped and was_active and os.path.isdir(directory):
+                    try: a._systemctl('start',name)
+                    except Exception: log(a,f'{name} could not be started again','error')
                 raise
             finally:
                 if os.path.isdir(staging): shutil.rmtree(staging)

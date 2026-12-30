@@ -375,10 +375,17 @@ def update_one(name, directory, branch=None):
     return {'changed': True, 'before': before[:7], 'after': incoming[:7], 'commits': commits, 'detached': detached}
 
 
+RESTART_PATIENCE = 15 * 60
+
+
 def schedule_restart(delay=1.5):
     """Re-execute this daemon in place after the reply has been sent. The PID, environment and arguments stay the same."""
     def restart():
         time.sleep(delay)
+        # Replacing the process ends whatever it is doing. A backup or a deployment holds its service's lock: let it finish.
+        deadline = time.monotonic() + RESTART_PATIENCE
+        while getattr(sys.modules.get('__main__'), '_INPROC_LOCKS', None) and time.monotonic() < deadline:
+            time.sleep(1)
         argv = list(getattr(sys, 'orig_argv', None) or [sys.executable, *sys.argv])
         os.execv(sys.executable, argv)
     threading.Thread(target=restart, daemon=True).start()

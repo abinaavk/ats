@@ -14,7 +14,8 @@ import ats_manage_runtime as runtime
 
 DEFAULTS = dict(health_enabled=False, health_path='/', expected_status=200,
                 timeout_seconds=3, failure_threshold=3, backup_enabled=False,
-                interval_hours=24, retain_count=7)
+                interval_hours=24, retain_count=7,
+                nightly=True)       # the backup at midnight every service gets until its own schedule replaces it
 
 
 @contextlib.contextmanager
@@ -140,7 +141,12 @@ def rollback(a, args):
 def config(a, name):
     with connection(a) as c:
         row = c.execute('SELECT * FROM ops_config WHERE name=?', (name,)).fetchone()
-    return dict(DEFAULTS, **json.loads(row['config'])) if row else dict(DEFAULTS)
+    return stored(row['config']) if row else dict(DEFAULTS)
+
+
+def stored(text):
+    """Settings as saved. Rows from before `nightly` existed replaced the midnight backup, so without the key it is off."""
+    return dict(DEFAULTS, **dict({'nightly': False}, **json.loads(text)))
 
 
 def set_config(a, args):
@@ -149,7 +155,9 @@ def set_config(a, args):
     if set(values) - set(DEFAULTS):
         raise ValueError('Unknown operations setting')
     cfg = dict(config(a, s['name']), **values)
-    for k in ('health_enabled', 'backup_enabled'):
+    # Only a decision about backups ends the nightly one: turning on a health check used to end it silently.
+    if cfg['backup_enabled'] is True or ('backup_enabled' in values and 'nightly' not in values): cfg['nightly'] = False
+    for k in ('health_enabled', 'backup_enabled', 'nightly'):
         if not isinstance(cfg[k], bool): raise ValueError(k + ' must be boolean')
     for k, lo, hi in (('expected_status', 100, 599), ('timeout_seconds', 1, 10), ('failure_threshold', 1, 20), ('interval_hours', 1, 720), ('retain_count', 1, 100)):
         if isinstance(cfg[k], bool) or not isinstance(cfg[k], int) or not lo <= cfg[k] <= hi:
@@ -188,10 +196,13 @@ def verify_backup(a, args):
         if backup.get('checksum') and a.calculate_file_hash(str(path)) != backup['checksum']:
             raise a.ServiceOpError('Backup checksum mismatch')
         with zipfile.ZipFile(path) as z:
-            if len(z.infolist()) > 10000 or sum(x.file_size for x in z.infolist()) > 2 * 1024 ** 3:
-                raise ValueError('Backup exceeds the 2 GiB verification limit')
-            if any(x.compress_size and x.file_size / x.compress_size > 1000 for x in z.infolist()):
-                raise ValueError('Backup compression ratio exceeds verification limit')
+            # The limits are for archives of unknown origin; a file that matches the checksum ATS stored is its own backup,
+            # and a large database (or many uploads) must not make every scheduled backup look failed.
+            if not backup.get('checksum'):
+                if len(z.infolist()) > 10000 or sum(x.file_size for x in z.infolist()) > 2 * 1024 ** 3:
+                    raise ValueError('Backup exceeds the 2 GiB verification limit')
+                if any(x.compress_size and x.file_size / x.compress_size > 1000 for x in z.infolist()):
+                    raise ValueError('Backup compression ratio exceeds verification limit')
             a._plan_zip_extraction(z, str(path.parent / '.verify-unused'))
             if z.testzip(): raise a.ServiceOpError('Backup archive integrity check failed')
         now = time.time()
@@ -245,48 +256,95 @@ def sample(a, s, now):
     if status != 'unknown': alert(a, s['name'] + ':service', s['name'], 'service', 'Service is ' + status, status not in ('active', 'activating'))
 
 
-def collect(a):
+@contextlib.contextmanager
+def _single(a, name):
+    """Yield True when this process got the lock file, False when another cycle holds it."""
+    import fcntl
+    with open(os.path.join(a.ATS_HOME, name), 'a') as lock:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def _services(a):
+    return [dict(s) for s in a.db.query('SELECT * FROM services ORDER BY name', fetch_all=True)]
+
+
+def close_interrupted(a):
+    """A deployment whose process ended (a reboot, a crash) stayed "running" for ever. Its lock is free then, so say so."""
+    with connection(a) as c:
+        rows = [dict(r) for r in c.execute("SELECT id,name FROM ops_deployments WHERE status='running' AND started<?", (time.time() - 120,))]
+    for row in rows:
+        try:
+            with a.service_lock(row['name']):
+                with connection(a) as c:
+                    c.execute("UPDATE ops_deployments SET status='failed',error=?,finished=? WHERE id=? AND status='running'",
+                              ('Interrupted: ATS or the server stopped before this finished', time.time(), row['id']))
+        except (a.ServiceBusyError, ValueError):
+            pass                                            # still being worked on
+
+
+def _apply_retention(a, name, keep_count):
+    with connection(a) as c:
+        expired = [dict(r) for r in c.execute('SELECT * FROM ops_backups WHERE name=? ORDER BY id DESC LIMIT -1 OFFSET ?', (name, keep_count))]
+    import ats_api
+    for item in expired:
+        if a.db.query('SELECT id FROM backups WHERE id=?', (item['backup_id'],), fetch_one=True): ats_api.backup_delete(a, {'id': item['backup_id']})
+        with connection(a) as c: c.execute('DELETE FROM ops_backups WHERE id=?', (item['id'],))
+
+
+def scheduled_backups(a):
+    """Make the backups that are due. Separate from the sampling, so a large backup never makes monitoring look stopped."""
     import ats_api
     init(a)
+    made = 0
+    with _single(a, '.operations-backups.lock') as mine:
+        if not mine: return {'busy': True}
+        for s in _services(a):
+            name, now = s['name'], time.time()
+            with connection(a) as c:
+                scheduled = c.execute('SELECT * FROM ops_config WHERE name=?', (name,)).fetchone()
+            if not scheduled: continue
+            cfg = stored(scheduled['config'])
+            # A remote database lives elsewhere: nothing here to back up.
+            if not cfg['backup_enabled'] or (s.get('database_mode') or 'local') == 'remote' or (scheduled['next_backup'] or 0) > now: continue
+            # Advance before execution: a crash cannot cause rapid repeated backups.
+            with connection(a) as c: c.execute('UPDATE ops_config SET next_backup=? WHERE name=?', (now + cfg['interval_hours'] * 3600, name))
+            try:
+                b = ats_api.backup_create(a, {'name': name}, scheduled=True)
+                record = a.db.query("SELECT id FROM backups WHERE service_name=? AND filename=? AND location='local' ORDER BY id DESC LIMIT 1", (name, b['filename']), fetch_one=True)
+                with connection(a) as c:
+                    c.execute('INSERT INTO ops_backups(name,backup_id,created) VALUES (?,?,?)', (name, record['id'], now))
+                    c.execute('UPDATE ops_config SET last_backup=?,last_error=NULL WHERE name=?', (now, name))
+                verify_backup(a, {'name': name, 'id': record['id']})
+                _apply_retention(a, name, cfg['retain_count'])
+                made += 1
+                alert(a, name + ':backup', name, 'backup', 'Scheduled backup failed', False)
+            except Exception as e:
+                message = a.redact_repo_url(str(e))[:400]
+                with connection(a) as c: c.execute('UPDATE ops_config SET last_error=? WHERE name=?', (message, name))
+                alert(a, name + ':backup', name, 'backup', message, True)
+                a.audit_log('SCHEDULED_BACKUP_FAILED', name)
+    return {'made': made}
+
+
+def collect(a, backups=True):
+    """One monitoring cycle. The daemon runs the backups on their own (backups=False here), see worker()."""
+    init(a)
     # Global nonblocking lock prevents two daemons or manual cycles overlapping.
-    import fcntl
-    with open(os.path.join(a.ATS_HOME, '.operations-collector.lock'), 'a') as lock:
-        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError: return {'busy': True}
+    with _single(a, '.operations-collector.lock') as mine:
+        if not mine: return {'busy': True}
         now = time.time()
         errors = []
-        services = [dict(s) for s in a.db.query('SELECT * FROM services ORDER BY name', fetch_all=True)]
+        try: close_interrupted(a)
+        except Exception as e: errors.append({'name': 'SYSTEM', 'error': str(e)[:200]})
+        services = _services(a)
         for s in services:
             name = s['name']
             try:
                 sample(a, s, now)
-                with connection(a) as c:
-                    scheduled = c.execute('SELECT * FROM ops_config WHERE name=?', (name,)).fetchone()
-                if scheduled:
-                    cfg = json.loads(scheduled['config'])
-                    if cfg['backup_enabled'] and (s.get('database_mode') or 'local') == 'remote':
-                        pass                    # its database lives elsewhere: nothing here to back up
-                    elif cfg['backup_enabled'] and (scheduled['next_backup'] or 0) <= now:
-                        # Advance before execution: a crash cannot cause rapid repeated backups.
-                        with connection(a) as c: c.execute('UPDATE ops_config SET next_backup=? WHERE name=?', (now + cfg['interval_hours'] * 3600, name))
-                        try:
-                            b = ats_api.backup_create(a, {'name': name}, scheduled=True)
-                            record = a.db.query("SELECT id FROM backups WHERE service_name=? AND filename=? AND location='local' ORDER BY id DESC LIMIT 1", (name, b['filename']), fetch_one=True)
-                            with connection(a) as c:
-                                c.execute('INSERT INTO ops_backups(name,backup_id,created) VALUES (?,?,?)', (name, record['id'], now))
-                                c.execute('UPDATE ops_config SET last_backup=?,last_error=NULL WHERE name=?', (now, name))
-                            verify_backup(a, {'name': name, 'id': record['id']})
-                            with connection(a) as c:
-                                expired = [dict(r) for r in c.execute('SELECT * FROM ops_backups WHERE name=? ORDER BY id DESC LIMIT -1 OFFSET ?', (name, cfg['retain_count']))]
-                            for item in expired:
-                                if a.db.query('SELECT id FROM backups WHERE id=?', (item['backup_id'],), fetch_one=True): ats_api.backup_delete(a, {'id': item['backup_id']})
-                                with connection(a) as c: c.execute('DELETE FROM ops_backups WHERE id=?', (item['id'],))
-                            alert(a, name + ':backup', name, 'backup', 'Scheduled backup failed', False)
-                        except Exception as e:
-                            message = a.redact_repo_url(str(e))[:400]
-                            with connection(a) as c: c.execute('UPDATE ops_config SET last_error=? WHERE name=?', (message, name))
-                            alert(a, name + ':backup', name, 'backup', message, True)
-                            a.audit_log('SCHEDULED_BACKUP_FAILED', name)
                 with connection(a) as c:
                     last = c.execute('SELECT status,error FROM ops_deployments WHERE name=? ORDER BY id DESC LIMIT 1', (name,)).fetchone()
                 if last and last['status'] != 'running': alert(a, name + ':deployment', name, 'deployment', last['error'] or 'Deployment failed', last['status'] == 'failed')
@@ -309,23 +367,34 @@ def collect(a):
                 if row['name'] not in names:
                     c.execute('UPDATE ops_alerts SET active=0,last_seen=? WHERE name=? AND active=1', (now, row['name']))
             c.execute('DELETE FROM ops_alerts WHERE active=0 AND last_seen<?', (now - 30 * 86400,))
-        return {'collected_at': now, 'services': len(services), 'errors': errors}
+    if backups: scheduled_backups(a)
+    return {'collected_at': now, 'services': len(services), 'errors': errors}
+
+
+def _audit_lines(a):
+    """The last part of the audit trace, and of the file before it when the trace was rotated a moment ago."""
+    files = [a.AUDIT_FILE]
+    try:
+        if os.path.getsize(a.AUDIT_FILE) < 65536: files.insert(0, a.AUDIT_FILE + '.1')
+    except OSError: pass
+    for path in files:
+        try:
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 1024 * 1024))
+                if f.tell(): f.readline()
+                yield from f
+        except OSError: pass
 
 
 def activity(a, name=None):
     entries = []
-    try:
-        with open(a.AUDIT_FILE, 'rb') as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 1024 * 1024))
-            if f.tell(): f.readline()
-            for raw in f:
-                try:
-                    item = json.loads(raw)
-                    if name and item.get('target') != name: continue
-                    # Return event identity only. Arbitrary old metadata may contain secrets.
-                    entries.append({k: str(item.get(k, ''))[:200] for k in ('timestamp', 'action', 'target', 'user')})
-                except (ValueError, TypeError): pass
-    except OSError: pass
+    for raw in _audit_lines(a):
+        try:
+            item = json.loads(raw)
+            if name and item.get('target') != name: continue
+            # Return event identity only. Arbitrary old metadata may contain secrets.
+            entries.append({k: str(item.get(k, ''))[:200] for k in ('timestamp', 'action', 'target', 'user')})
+        except (ValueError, TypeError, AttributeError): pass
     return entries[-100:][::-1]
 
 
@@ -347,7 +416,7 @@ def get(a, args):
     data = {'collector': state, 'alerts': alerts, 'activity': activity(a, name), 'samples': samples,
             'health': {'observed_availability_pct': round(sum(r['health_ok'] for r in checked) / len(checked) * 100, 1) if checked else None, 'observations': len(checked), 'failure_streak': streak}}
     if s:
-        data.update(history(a, s), config=config(a, name), schedule=dict(schedule) if schedule else {'legacy_midnight': True}, webhook_events=a.list_webhook_events(name, 100))
+        data.update(history(a, s), config=config(a, name), schedule=dict(dict(schedule) if schedule else {}, **({'legacy_midnight': True} if config(a, name)['nightly'] else {})), webhook_events=a.list_webhook_events(name, 100))
     return data
 
 
@@ -369,9 +438,14 @@ def run(a, op, args):
 
 
 async def worker(a):
+    backups = None
     while True:
         try:
-            await asyncio.to_thread(collect, a)
+            await asyncio.to_thread(collect, a, False)
         except Exception:
             a.logger.exception('Operations collection failed')
+        if backups is None or backups.done():
+            if backups is not None and not backups.cancelled() and backups.exception():
+                a.logger.error('Scheduled backups failed', exc_info=backups.exception())
+            backups = asyncio.create_task(asyncio.to_thread(scheduled_backups, a))
         await asyncio.sleep(60)

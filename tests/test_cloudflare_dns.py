@@ -384,7 +384,7 @@ class DnsHostTests(base.HostAPI):
         self.enable()
         self.deploy()
         with mock.patch.dict(os.environ, {'FAIL_ACTION': 'restart'}):
-            self.api('services.config.set', {'name': 'demo', 'domain': 'late.example.com', 'workers': 5}, ok=False)
+            self.api('services.config.set', {'name': 'demo', 'domain': 'late.example.com', 'workers': 7}, ok=False)
         self.assertEqual([r['name'] for r in self.cf.records], ['demo.example.com'])
         self.assertEqual(self.hostnames(), ['demo.example.com'])
 

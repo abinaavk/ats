@@ -17,6 +17,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
+import ats_dns  # noqa: E402
 import fake_cloudflare  # noqa: E402
 import test_manage_integration as base  # noqa: E402
 
@@ -282,6 +283,72 @@ exit 0
         self.assertEqual(record['content'], made['id'] + '.cfargotunnel.com')
         self.assertEqual(self.api('services.get', {'name': 'demo'})['tunnel']['name'], 'second')
 
+    def test_a_move_ats_cannot_finish_in_dns_keeps_the_old_route_working(self):
+        made = self.create()
+        self.deploy_on('demo', made['id'])
+        far = self.create('far', self.add_account(OTHER_TOKEN)['id'])                 # another Cloudflare account: cannot hold example.com
+        moved = self.api('services.config.set', {'name': 'demo', 'tunnel': far['id']})
+        self.assertIn(far['id'] + '.cfargotunnel.com', moved['warnings'][0])
+        self.assertEqual(self.hostnames(far['config']), ['demo.example.com'])
+        self.assertEqual(self.hostnames(made['config']), ['demo.example.com'])        # its DNS record still arrives here
+        port = moved['port'] + 700
+        self.api('services.config.set', {'name': 'demo', 'port': port})               # both follow a port change
+        for path in (made['config'], far['config']):
+            self.assertIn('http://localhost:%d' % port, Path(path).read_text())
+        self.api('services.delete', {'name': 'demo', 'confirm': 'demo', 'delete_files': True, 'delete_backups': False})
+        self.assertEqual(self.hostnames(made['config']) + self.hostnames(far['config']), [])
+
+    def test_settings_that_do_not_touch_routes_never_restart_a_tunnel(self):
+        made = self.create()
+        self.deploy_on('demo', made['id'])
+        before = self.env.calls().count('restart ' + made['service'])
+        with mock.patch.dict(os.environ, {'FAIL_ACTION': 'daemon-reload'}):
+            self.api('services.config.set', {'name': 'demo', 'workers': 3}, ok=False)
+        self.legacy.unlink()                                                           # an unrelated tunnel's file is gone
+        self.api('services.config.set', {'name': 'demo', 'workers': 3})
+        self.assertEqual(self.env.calls().count('restart ' + made['service']), before)
+
+    def test_a_failed_change_keeps_the_config_files_mode(self):
+        made = self.create()
+        self.deploy_on('demo', made['id'])
+        os.chmod(made['config'], 0o644)
+        with mock.patch.dict(os.environ, {'FAIL_ACTION': 'daemon-reload'}):
+            self.api('services.config.set', {'name': 'demo', 'domain': 'new.example.com'}, ok=False)
+        self.assertEqual(self.hostnames(made['config']), ['demo.example.com'])
+        self.assertEqual(os.stat(made['config']).st_mode & 0o777, 0o644)
+
+    def test_a_token_that_cannot_list_accounts_is_still_usable(self):
+        self.cf.allow_accounts = False
+        self.assertEqual(self.add_account()['account_id'], ACCOUNT)                    # its domains name the account
+        self.cf.zone_account = {}
+        self.assertIn('account ID', self.api('cloudflare.accounts.add', {'token': OTHER_TOKEN}, ok=False)['error'])
+        self.assertEqual(self.add_account(OTHER_TOKEN, account_id=SECOND)['account_id'], SECOND)
+        self.assertEqual(self.api('cloudflare.accounts.add', {'token': OTHER_TOKEN, 'account_id': ACCOUNT}, ok=False)['ok'], False)
+
+    def test_a_tunnel_configured_by_name_is_identified_by_its_credentials(self):
+        self.legacy.write_text('tunnel: home\ncredentials-file: /etc/cloudflared/%s.json\ningress:\n  - service: http_status:404\n' % LEGACY_TUNNEL)
+        self.assertEqual(self.api('tunnels.list')['tunnels'][0]['id'], LEGACY_TUNNEL)
+        self.assertEqual(ats_dns.Client(TOKEN, str(self.legacy)).target(), LEGACY_TUNNEL + '.cfargotunnel.com')
+
+    def test_dns_is_checked_with_the_tunnel_that_serves_each_service(self):
+        made = self.create()
+        self.deploy_on('demo', made['id'])
+        far = self.create('far', self.add_account(OTHER_TOKEN)['id'])
+        self.deploy_on('shop', far['id'], 'shop.other.org')
+        states = {d['name']: d['state'] for d in self.api('cloudflare.dns.check')['domains']}
+        self.assertEqual(states, {'demo': 'ok', 'shop': 'ok'})
+
+    def test_sync_restarts_a_tunnel_once_however_many_routes_it_adds(self):
+        made = self.create()
+        for name in ('one', 'two', 'three'):
+            self.deploy_on(name, made['id'])
+        config = Path(made['config'])
+        config.write_text('tunnel: %s\ningress:\n  - service: http_status:404\n' % made['id'])
+        before = self.env.calls().count('systemctl restart ' + made['service'])
+        self.assertEqual(sorted(self.api('cloudflare.sync', {'tunnel': made['id']})['added']), ['one.example.com', 'three.example.com', 'two.example.com'])
+        self.assertEqual(self.env.calls().count('systemctl restart ' + made['service']), before + 1)
+        self.assertEqual(sorted(self.hostnames(made['config'])), ['one.example.com', 'three.example.com', 'two.example.com'])
+
     # ── deleting ────────────────────────────────────────────────────────────
     def test_a_tunnel_with_services_or_the_default_one_is_not_deleted(self):
         made = self.create()
@@ -323,6 +390,19 @@ exit 0
         self.api('tunnels.adopt', {'config': str(Path(self.env.root) / 'nothing.yml'), 'service': 'cloudflared'}, ok=False)
 
     # ── interactive first run ───────────────────────────────────────────────
+    def test_the_command_line_offers_to_install_cloudflared_and_asks_for_a_missing_account_id(self):
+        import ats_manage_runtime
+        import ats_tunnels
+        installed = []
+        with mock.patch.object(ats_tunnels, 'cloudflared_binary', lambda: '/x' if installed else None), \
+                mock.patch.object(ats_manage_runtime, 'install_dependency', lambda a, args: installed.append(args['name'])):
+            self.assertFalse(ats_tunnels.ensure_cloudflared(self.a, lambda q: 'n', lambda *a: None))
+            self.assertTrue(ats_tunnels.ensure_cloudflared(self.a, lambda q: '', lambda *a: None))
+        self.assertEqual(installed, ['cloudflared'])
+        self.cf.allow_accounts, self.cf.zone_account = False, {}
+        with mock.patch('getpass.getpass', lambda q: TOKEN), mock.patch.object(ats_dns, 'API', self.cf.url):
+            self.assertEqual(ats_tunnels.ask_token(lambda q: ACCOUNT, lambda *a: None), (TOKEN, [{'id': ACCOUNT, 'name': ''}]))
+
     def test_the_interactive_first_run_asks_once_when_there_is_no_tunnel(self):
         import ats_tunnels
         said = []

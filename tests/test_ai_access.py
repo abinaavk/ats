@@ -218,12 +218,16 @@ class SocketTests(Base):
 
     def test_client_round_trip(self):
         self.enable()
-        result = self.serve_while(ai.Server(self.store, Recorder(), {os.getuid()}),
-                                  lambda d: self.client(d, 'services.get', '{"name": "shop"}'))
+        modes = []                                           # looked at while serving: Python 3.13 removes the socket on close
+
+        def work(d):
+            modes.append(oct(os.stat(os.path.join(d, ai.SOCKET_NAME)).st_mode & 0o777))
+            return self.client(d, 'services.get', '{"name": "shop"}')
+        result = self.serve_while(ai.Server(self.store, Recorder(), {os.getuid()}), work)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['env'], {'KEY': ai.HIDDEN})
         self.assertIn('running services.get', result.stderr)
-        self.assertEqual(oct(os.stat(os.path.join(self.tmp.name, 'run', ai.SOCKET_NAME)).st_mode & 0o777), '0o660')
+        self.assertEqual(modes, ['0o660'])
 
     def test_other_users_are_refused(self):
         self.enable()

@@ -66,10 +66,35 @@ class SchedulerTests(base.AppTestCase):
 
     def test_no_services_is_recorded_and_the_drive_backup_still_runs(self):
         ran = []
-        with mock.patch.object(self.app, 'backup_gdrive_now', lambda: ran.append(1) or (False, 'rclone missing')):
+        with mock.patch.object(self.app, 'drive_problem', lambda: ''), mock.patch.object(self.app, 'backup_gdrive_now', lambda: ran.append(1) or (False, 'rclone missing')):
             asyncio.run(self.app._midnight_backup_run(set()))                                         # a failed Drive backup is logged, not raised
         self.assertIn('SCHEDULED_BACKUP_SKIP', self.actions())
         self.assertEqual(ran, [1])
+
+    def test_a_server_without_google_drive_is_not_an_error(self):
+        with mock.patch.object(self.app, 'drive_problem', lambda: 'rclone is not installed'), \
+                mock.patch.object(self.app, 'backup_gdrive_now', side_effect=AssertionError('must not run')):
+            asyncio.run(self.app._midnight_backup_run(set()))
+
+    def test_a_health_check_alone_does_not_end_the_nightly_backup(self):
+        import ats_operations
+        self.add_service(name='svc1', port=18001)
+        ats_operations.set_config(self.app, {'name': 'svc1', 'health_enabled': True})
+        made = []
+        with mock.patch.object(self.app, 'drive_problem', lambda: 'no'), mock.patch.object(self.app, 'create_local_backup', lambda svc: made.append(svc['name']) or '/b.zip'):
+            asyncio.run(self.app._midnight_backup_run(set()))
+            self.assertEqual(made, ['svc1'])
+            ats_operations.set_config(self.app, {'name': 'svc1', 'nightly': False})
+            asyncio.run(self.app._midnight_backup_run(set()))
+            self.assertEqual(made, ['svc1'])
+
+    def test_a_service_with_a_remote_database_is_skipped(self):
+        self.add_service(name='svc1', port=18001)
+        self.app.db.query("UPDATE services SET database_mode='remote' WHERE name='svc1'")
+        done = set()
+        with mock.patch.object(self.app, 'drive_problem', lambda: 'no'), mock.patch.object(self.app, 'create_local_backup', side_effect=AssertionError('must not run')):
+            asyncio.run(self.app._midnight_backup_run(done))
+        self.assertEqual(done, {'svc1'})
 
     def test_a_retry_continues_where_the_failed_pass_stopped(self):
         self.add_service(name='svc1', port=18001)

@@ -274,6 +274,74 @@ class RealGitUpdateTests(base.AppTestCase):
         cgroup.write_text('0::/system.slice/ats.service\n')
         self.assertFalse(ats_manage_runtime.inside_unit('svc', str(cgroup)))
 
+    def test_the_app_entry_point_can_be_chosen(self):
+        self.assertIn('\n    app:app\n', self.unit())
+        change = lambda value: self.configure(entrypoint=value)
+        change('shop.main:create_app()')
+        self.assertIn('\n    shop.main:create_app()\n', self.unit())
+        self.assertEqual(self.restarts(), 1)
+        self.assertEqual(self.app.db.query("SELECT entrypoint FROM services WHERE name='svc'", fetch_one=True)['entrypoint'], 'shop.main:create_app()')
+        with open(Path(self.systemd_dir, 'svc.service'), 'a') as unit:
+            unit.write('# mine\n')                                             # a hand-edited unit changes only its own line
+        change('wsgi:application')
+        self.assertIn('\n    wsgi:application\n', self.unit())
+        self.assertIn('# mine', self.unit())
+        change('./app.py:app')                                                  # the same as app:app, the default
+        self.assertIsNone(self.app.db.query("SELECT entrypoint FROM services WHERE name='svc'", fetch_one=True)['entrypoint'])
+        for bad in ('app', 'a b:app', 'a:b; rm -rf /', 'a:b\nExecStart=x', '-c:evil', 'a:b(1)'):
+            with self.assertRaises(ValueError):
+                change(bad)
+
+    # ── redeploy: what an app keeps in its own folder ──
+    def redeploy(self, healthy=True):
+        import ats_manage_runtime as runtime
+        with unittest.mock.patch.object(self.app, 'validate_git_url', lambda url: url), \
+                unittest.mock.patch.object(runtime, 'dependencies', lambda *a, **k: None), \
+                unittest.mock.patch.object(self.app, 'health_check_deployment', lambda *a, **k: healthy):
+            return runtime.run(self.app, 'services.redeploy', {'name': 'svc', 'repo_url': str(self.origin), 'branch': 'main'})
+
+    def live_files(self):
+        self.commit('*.sqlite3\nuploads/\n.env\n', '.gitignore')
+        self.commit('seed', 'shop.db')
+        self.commit('a = 1\n', 'settings.py')
+        git(self.dir, 'pull', '-q')
+        (self.dir / 'uploads' / 'a').mkdir(parents=True)
+        (self.dir / 'uploads' / 'a' / 'photo.jpg').write_text('photo')
+        (self.dir / 'app.sqlite3').write_text('users')
+        (self.dir / '.env').write_text('KEY=1')
+        (self.dir / 'shop.db').write_text('live orders')                       # tracked, but the live data
+        (self.dir / 'settings.py').write_text('a = 2\n')                       # edited by hand on the server
+        (self.dir / 'notes.txt').write_text('mine')
+        (self.dir / 'venv').mkdir(exist_ok=True)
+        (self.dir / 'venv' / 'old').write_text('old')
+        self.commit('theirs', 'notes.txt')                                     # the repository has this file now
+
+    def test_a_redeploy_keeps_uploads_databases_and_untracked_files(self):
+        self.live_files()
+        self.redeploy()
+        read = lambda name: (self.dir / name).read_text()
+        self.assertEqual((read('uploads/a/photo.jpg'), read('app.sqlite3'), read('.env'), read('shop.db')), ('photo', 'users', 'KEY=1', 'live orders'))
+        self.assertEqual((read('settings.py'), read('notes.txt')), ('a = 1\n', 'theirs'))
+        (patch,) = (self.dir / 'logs').glob('before-redeploy-*.patch')
+        self.assertIn('+a = 2', patch.read_text())
+        self.assertFalse((self.dir / 'venv').exists())                         # built again, never carried over
+        self.assertEqual([p.name for p in self.dir.parent.iterdir() if p.name.startswith('.')], [])
+
+    def test_a_failed_redeploy_puts_every_file_back_and_restarts_the_old_code(self):
+        self.live_files()
+        with self.assertRaises(self.app.ServiceOpError):
+            self.redeploy(healthy=False)
+        self.assertEqual([(self.dir / n).read_text() for n in ('uploads/a/photo.jpg', 'app.sqlite3', 'shop.db', 'settings.py', 'notes.txt')],
+                         ['photo', 'users', 'live orders', 'a = 2\n', 'mine'])
+        calls = [c for c in self.env.calls().splitlines() if c in ('systemctl stop svc', 'systemctl start svc')]
+        self.assertEqual(calls, ['systemctl stop svc', 'systemctl start svc'] * 2)       # the unhealthy new code is stopped first
+
+    def test_the_command_line_redeploy_keeps_them_too(self):
+        self.live_files()
+        with unittest.mock.patch.object(self.app, 'validate_git_url', lambda url: url), unittest.mock.patch.object(self.app, 'RESTART_SETTLE_SECONDS', 0):
+            self.app.service_redeploy('svc', dict(self.svc, runtime='node'), str(self.origin), 'main', lambda *a: None)
+        self.assertEqual([(self.dir / n).read_text() for n in ('uploads/a/photo.jpg', 'app.sqlite3', 'shop.db', 'notes.txt')], ['photo', 'users', 'live orders', 'theirs'])
+
     def test_nothing_new_changes_nothing_and_says_so(self):
         shown = self.option4()
         self.assertEqual(self.restarts(), 0)
