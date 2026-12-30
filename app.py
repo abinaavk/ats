@@ -3538,66 +3538,14 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
             if swapped:                             # uploads, a local database, .env: files of the app that are in no repository
                 kept = ats_manage_runtime.carry_over(sys.modules[__name__], saved, service_path, lambda message, level="info": log(message, level))
 
-            # Reinstall dependencies
-            if runtime == "docker":
-                log("[4/6] Building the Docker image...")
-                import ats_manage_runtime
-                ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime="docker"))
-                log("Docker image built", "success")
-            elif runtime == "node":
-                log("[4/6] Installing Node.js dependencies...")
-                if os.path.exists(os.path.join(service_path, "package.json")):
-                    try:
-                        run_as_gaia(["npm", "install", "--production"], cwd=service_path, timeout=300)
-                        log("npm packages installed", "success")
-                    except Exception as npm_err:
-                        warnings.append(f"npm install failed: {npm_err}")
-                        log(f"npm install failed: {npm_err}", "error")
-                else:
-                    warnings.append("package.json not found — skipped npm install")
-                    log("package.json not found — skipping", "warn")
-            else:
-                log("[4/6] Creating virtual environment...")
-                try:
-                    run_as_gaia([sys.executable, "-m", "venv", "venv"], cwd=service_path, timeout=120)
-                    log("Virtual environment created", "success")
-                except Exception as venv_err:
-                    logger.error(f"[{name}] Venv creation failed: {venv_err}")
-                    raise RuntimeError(f"Virtual environment creation failed: {venv_err}")
-
-                requirements_file = os.path.join(service_path, "requirements.txt")
-                pip_path = os.path.join(service_path, "venv", "bin", "pip")
-
-                log("[5/6] Installing Python dependencies...")
-                if os.path.exists(requirements_file):
-                    started = time.time()
-                    try:
-                        returncode, _stdout, stderr = run_as_gaia(
-                            [pip_path, "install", "-r", "requirements.txt"],
-                            cwd=service_path, capture=True, timeout=600
-                        )
-                        if returncode == 0:
-                            log(f"Dependencies installed ({time.time() - started:.1f}s)", "success")
-                        else:
-                            err_preview = stderr[:200] if stderr else "unknown"
-                            warnings.append(f"pip install failed: {err_preview}")
-                            log(f"pip install failed: {err_preview}", "error")
-                    except Exception as pip_err:
-                        warnings.append(f"pip install error: {pip_err}")
-                        log(f"pip install error: {pip_err}", "error")
-                else:
-                    warnings.append("requirements.txt not found — skipped")
-                    log("requirements.txt not found — skipping", "warn")
-
-                try:
-                    run_as_gaia([pip_path, "install", "gunicorn"], cwd=service_path, timeout=60)
-                    log("Gunicorn installed", "success")
-                except Exception as g_err:
-                    warnings.append(f"gunicorn install warning: {g_err}")
-                    log(f"Gunicorn install warning: {g_err}", "warn")
+            # Exactly what a first deploy and the Monitor's redeploy install. New code whose packages do not install is not kept:
+            # this used to be only a warning, and a repository without requirements.txt lost the Flask its first deploy had.
+            log("[4/6] Building the Docker image..." if runtime == "docker" else "[4/6] Installing dependencies...")
+            ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime=runtime))
+            log("Dependencies installed", "success")
 
             # Start service
-            log("[6/6] Starting service...")
+            log("[5/6] Starting service...")
             try:
                 _systemctl("start", name)
             except Exception as start_err:
@@ -3606,6 +3554,9 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
             time.sleep(RESTART_SETTLE_SECONDS)
             if not check_systemd_active(name):
                 raise RuntimeError(f"The new code did not start. Check logs: journalctl -u {name} -n 50")
+            log("[6/6] Checking that the new code answers...")
+            if not health_check_deployment(name, svc['port']):
+                raise RuntimeError("The new code started but does not answer correctly. Check its logs")
             log("Service started successfully", "success")
 
             # Update database with new repo
@@ -3637,7 +3588,6 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                         os.unlink(service_path)
                     os.rename(saved, service_path)
                     if runtime == "docker":
-                        import ats_manage_runtime
                         ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime="docker"))
                     _systemctl("start", name)
                     restored = "; the previous code was put back and started"
@@ -4678,6 +4628,7 @@ def _write_backup_zip(archive, plan, folders=()):
 def create_local_backup(svc, retain_legacy=True):
     """Internal logic to create a zip of the database"""
     name = svc['name']
+    backup_path, recorded = None, False
     try:
         # FIX: storage_path may include trailing /api from deployment
         storage_base = svc['storage_path'].rstrip('/')
@@ -4718,7 +4669,6 @@ def create_local_backup(svc, retain_legacy=True):
         for message in backup_warnings:
             print_status(message, "warning")
         if not plan or skipped == len(plan):
-            os.remove(backup_path)
             raise RuntimeError("no database file could be copied")
 
         file_size = os.path.getsize(backup_path)
@@ -4728,6 +4678,7 @@ def create_local_backup(svc, retain_legacy=True):
             "INSERT INTO backups (service_name, filename, size_bytes, checksum, local_path) VALUES (?, ?, ?, ?, ?)",
             (name, filename, file_size, checksum, backup_path)
         )
+        recorded = True
 
         logger.info(f"[{name}] Backup created: {filename} ({file_size/1024/1024:.2f} MB)")
         print_status(f"Local backup created: {filename} ({file_size/1024/1024:.2f} MB)", "success")
@@ -4762,6 +4713,9 @@ def create_local_backup(svc, retain_legacy=True):
         return backup_path
 
     except Exception as e:
+        if backup_path and not recorded:                   # half a file (a full disk, say) is no backup, and nothing would ever delete it
+            with contextlib.suppress(OSError):
+                os.remove(backup_path)
         logger.error(f"[{name}] Backup failed: {e}")
         print_status(f"Local backup failed: {e}", "error")
         audit_log("BACKUP_FAILED", name, {"stage": "unexpected", "error": str(e)})

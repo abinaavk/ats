@@ -1541,6 +1541,22 @@ class SharedOperationTests(AppTestCase):
         last = [json.loads(l)["action"] for l in slurp(self.app.AUDIT_FILE).splitlines() if '"REDEPLOY_' in l][-2:]
         self.assertEqual(last, ["REDEPLOY_START", "REDEPLOY_FAILED"])                       # never reported as a success
 
+    def test_a_command_line_redeploy_checks_as_much_as_the_monitors(self):
+        # Packages that do not install, or new code that runs but does not answer, are not kept; both used to count as done.
+        svc = self.add_service(runtime="python")
+        code = os.path.join(self.env.storage, "api", "svc")
+        spit(os.path.join(code, "OLD"), "x")
+        os.makedirs(os.path.join(code, ".git"), exist_ok=True)
+        import ats_manage_runtime
+        for broken in (mock.patch.object(ats_manage_runtime, "dependencies", side_effect=self.app.ServiceOpError("No matching distribution found")),
+                       mock.patch.object(self.app, "health_check_deployment", return_value=False)):
+            asked = []
+            with mock.patch.object(ats_manage_runtime, "dependencies", lambda a, s, recreate=False: asked.append(s["runtime"])), broken:
+                with self.assertRaisesRegex(self.app.ServiceOpError, "previous code was put back"):
+                    self.app.service_redeploy("svc", svc, "https://github.com/o/new.git", "main", lambda *a: None)
+            self.assertTrue(os.path.exists(os.path.join(code, "OLD")))
+        self.assertEqual(asked, ["python"])                                    # installed the way a first deploy does it (Flask and gunicorn too)
+
     def test_a_redeploy_that_fails_moving_the_new_code_in_puts_the_old_code_back(self):
         svc = self.add_service()
         code = os.path.join(self.env.storage, "api", "svc")

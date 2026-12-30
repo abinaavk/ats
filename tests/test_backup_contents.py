@@ -97,6 +97,14 @@ class ContentTests(Base):
         self.assertIn('uploads/link', warnings[0])
         self.assertTrue(self.api.backup_create(self.app, {'name': 'svc'})['size_bytes'])
 
+    def test_a_backup_that_fails_half_way_leaves_no_file_behind(self):
+        def full(archive, plan, folders=()):
+            Path(archive).write_bytes(b'half')
+            raise OSError(28, 'No space left on device')
+        with mock.patch.object(self.app, '_write_backup_zip', full), self.assertRaises(self.app.ServiceOpError):
+            self.api.backup_create(self.app, {'name': 'svc'})
+        self.assertEqual([x for x in os.listdir(self.app.BACKUP_DIR) if x.startswith(('svc_db_', '.ats-snapshot'))], [])
+
 
 class DriveTests(Base):
     def test_services_are_never_stopped_or_started(self):

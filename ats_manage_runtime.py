@@ -1601,6 +1601,10 @@ def run(a, op, args):
                     if os.path.islink(logs) or not os.path.isdir(logs): raise ValueError('Invalid repository logs directory')
                 else: os.mkdir(logs,0o750)
                 shutil.chown(logs,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
+                # Before the start, which gives the copied files to the service's own user: copied afterwards, a log only the app writes
+                # (logs/app.log) stayed owned by root and the app could no longer write it.
+                previous_logs=os.path.join(saved,'logs')
+                if os.path.isdir(previous_logs) and not os.path.islink(previous_logs): shutil.copytree(previous_logs,logs,dirs_exist_ok=True,symlinks=True)
                 if moved: kept=carry_over(a,saved,directory,lambda message,level='info':log(a,message,level))
                 step(a,'build' if s['runtime']=='docker' else 'deps',lambda:dependencies(a,s))
                 step(a,'start',lambda:a._systemctl_and_verify('start',name))
@@ -1608,8 +1612,6 @@ def run(a, op, args):
                     if not a.health_check_deployment(name,s['port']): raise a.ServiceOpError('Replacement failed health check')
                 step(a,'health',health)
                 sql(a,'UPDATE services SET repo_url=?,branch=?,updated_at=CURRENT_TIMESTAMP WHERE name=?',(repo,branch,name))
-                previous_logs = os.path.join(saved, 'logs')
-                if os.path.isdir(previous_logs): shutil.copytree(previous_logs, logs, dirs_exist_ok=True)
                 moved=False
                 if os.path.isdir(saved): shutil.rmtree(saved,ignore_errors=True)
                 ops.finish(a,record,'success',ops.commit(a,replacement))

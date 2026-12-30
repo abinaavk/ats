@@ -336,9 +336,21 @@ class RealGitUpdateTests(base.AppTestCase):
         calls = [c for c in self.env.calls().splitlines() if c in ('systemctl stop svc', 'systemctl start svc')]
         self.assertEqual(calls, ['systemctl stop svc', 'systemctl start svc'] * 2)       # the unhealthy new code is stopped first
 
+    def test_the_old_logs_are_there_before_the_new_code_starts(self):
+        # Starting hands them to the service's user. Copied after the start, a log only the app writes stayed owned by root.
+        logs, seen = self.dir / 'logs', []
+        logs.mkdir(exist_ok=True)
+        (logs / 'app.log').write_text('before')
+        start = self.app._systemctl_and_verify
+        with unittest.mock.patch.object(self.app, '_systemctl_and_verify', lambda action, name: (seen.append((logs / 'app.log').exists()), start(action, name))):
+            self.redeploy()
+        self.assertEqual((seen, (logs / 'app.log').read_text()), ([True], 'before'))
+
     def test_the_command_line_redeploy_keeps_them_too(self):
+        import ats_manage_runtime as runtime
         self.live_files()
-        with unittest.mock.patch.object(self.app, 'validate_git_url', lambda url: url), unittest.mock.patch.object(self.app, 'RESTART_SETTLE_SECONDS', 0):
+        with unittest.mock.patch.object(self.app, 'validate_git_url', lambda url: url), unittest.mock.patch.object(self.app, 'RESTART_SETTLE_SECONDS', 0), \
+                unittest.mock.patch.object(runtime, 'dependencies', lambda *a, **k: None):
             self.app.service_redeploy('svc', dict(self.svc, runtime='node'), str(self.origin), 'main', lambda *a: None)
         self.assertEqual([(self.dir / n).read_text() for n in ('uploads/a/photo.jpg', 'app.sqlite3', 'shop.db', 'notes.txt')], ['photo', 'users', 'live orders', 'theirs'])
 
