@@ -27,3 +27,4 @@ node_modules/
 *.bak
 .DS_Store
 .paperclip/
+.last_nightly_backup
