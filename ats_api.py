@@ -54,6 +54,12 @@ def set_settings(a,args):
         runtime.safe_path(new['cloudflare_config'])
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}',new['cloudflared_service']):raise ValueError('Invalid cloudflared service name')
         cfg=a._ats_load_config_file();cfg.update(default_storage=new['storage_root'],domains=domains,main_domain=new['main_domain'],defaults=defaults,cloudflare_config=new['cloudflare_config'],cloudflared_service=new['cloudflared_service'])
+        if isinstance(cfg.get('tunnels'),list):
+            # Settings' one config file and unit are the default tunnel's: keep the tunnel list saying the same.
+            import ats_tunnels
+            wanted=ats_tunnels.default_id(a,cfg)
+            for t in cfg['tunnels']:
+                if isinstance(t,dict) and t.get('id')==wanted:t.update(config=new['cloudflare_config'],service=new['cloudflared_service'])
         runtime.atomic(a.CONFIG_FILE,a.yaml.safe_dump(cfg,sort_keys=False))
         a.DEFAULT_STORAGE=new['storage_root'];a.BACKUP_DIR=os.path.join(a.DEFAULT_STORAGE,'backups');a.MAIN_DOMAIN=new['main_domain'];a.CLOUDFLARE_CONFIG=new['cloudflare_config'];a.CLOUDFLARED_SERVICE=new['cloudflared_service'];a.cloudflare=a.CloudflareManager(a.CLOUDFLARE_CONFIG)
         a.audit_log('SETTINGS_UPDATE','SYSTEM',{'fields':sorted(args)})
@@ -98,7 +104,13 @@ def detail(a,s):
         except Exception:return ''
     counts=git(['rev-list','--left-right','--count','HEAD...@{upstream}']).split()
     result['git']={'commit':git(['rev-parse','--short','HEAD']),'subject':git(['log','-1','--format=%s']),'branch':s.get('branch') or 'main','dirty':bool(git(['status','--porcelain'])),'ahead':int(counts[0]) if counts and counts[0].isdigit() else 0,'behind':int(counts[1]) if len(counts)>1 and counts[1].isdigit() else 0}
-    found=next((r for r in routes(a) if r.get('hostname')==s['domain']),{})
+    import ats_tunnels
+    try:
+        cf=ats_tunnels.for_service(a,s);own=ats_tunnels.routes_of(cf.config_path)
+        t=getattr(cf,'tunnel',None);result['tunnel']={'id':t['id'],'name':t['name']} if t else None
+    except ats_tunnels.TunnelError as error:
+        own=[];result['tunnel']={'id':s.get('tunnel'),'name':None,'error':str(error)}
+    found=next((r for r in own if r.get('hostname')==s['domain']),{})
     result['cloudflare']={'route_present':bool(found),'correct':found.get('service') in (f'http://localhost:{s["port"]}',f'http://127.0.0.1:{s["port"]}')}
     backup=a.db.query('SELECT COUNT(*) AS n,MAX(timestamp) AS last FROM backups WHERE service_name=?',(s['name'],),fetch_one=True)
     result['backups']={'count':backup['n'],'last':backup['last']}
@@ -403,7 +415,10 @@ def run(a,op,args):
         return deps if op=='system.dependencies' else {'available':deps['docker']['ok'],'version':deps['docker']['version'],'access':deps['docker_access']['ok'],'hint':deps['docker_access'].get('hint')}
     if op=='domains.check':
         domain=a._check_domain_format(args.get('domain',''))
-        return {'valid':True,'taken_by':a.domain_in_use(domain),'in_cloudflare':any(r.get('hostname')==domain for r in routes(a))}
+        import ats_tunnels
+        routed=ats_tunnels.routed_by(a,domain)
+        if not ats_tunnels.tunnels(a):routed=[({'name':None},r.get('service')) for r in routes(a) if r.get('hostname')==domain]
+        return {'valid':True,'taken_by':a.domain_in_use(domain),'in_cloudflare':bool(routed),'tunnel':routed[0][0]['name'] if routed else None}
     if op=='ports.suggest':
         used={s['port'] for s in a.db.query('SELECT port FROM services',fetch_all=True)}
         for port in range(8000,65536):

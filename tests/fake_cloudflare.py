@@ -1,6 +1,7 @@
 """An in-memory Cloudflare API on 127.0.0.1 for tests. The real Cloudflare API is never contacted.
 
-Implements only what ATS uses: list zones (paginated), list/create/patch/delete DNS records. It enforces the bearer token, can deny
+Implements only what ATS uses: list zones (paginated, optionally by account), list/create/patch/delete DNS records, list
+accounts, and create/get/rename/delete Cloudflare tunnels (cfd_tunnel) and their connections. It enforces the bearer token, can deny
 reads or edits per token, injects failures, and records every request so a test can prove what was (and was not) sent.
 """
 import json
@@ -13,9 +14,15 @@ TOKEN = 'T' * 40
 
 
 class FakeCloudflare:
-    def __init__(self, zones=('example.com',), token=TOKEN):
+    def __init__(self, zones=('example.com',), token=TOKEN, accounts=None):
         self.token = token
         self.zones = {name: 'zone-%d' % i for i, name in enumerate(zones, 1)}
+        # Cloudflare accounts: {account id: name}. Tokens: {token: [account ids it can see]}; zone owners: {zone name: account id}.
+        self.accounts = dict(accounts or {'a' * 32: 'Main account'})
+        self.tokens = {token: list(self.accounts)}
+        self.zone_account = {name: next(iter(self.accounts)) for name in self.zones}
+        self.tunnels = {}                    # tunnel id -> {id, name, account, config_src, secret, deleted, connections}
+        self.allow_tunnels = True
         self.records = []                    # dicts with id, zone, type, name, content, proxied, comment
         self.requests = []                   # (method, path-with-query, authorization header)
         self.page_size = 50
@@ -81,18 +88,69 @@ class FakeCloudflare:
     def _fail(status, message, code=1000):
         return status, {'success': False, 'errors': [{'code': code, 'message': message}], 'result': None}, None
 
+    def add_token(self, token, accounts):
+        self.tokens[token] = list(accounts)
+
+    def tunnel_api(self, method, path, query, body, seen):
+        import uuid
+        match = re.fullmatch(r'/accounts/([^/]+)/cfd_tunnel(?:/([^/]+))?(/connections)?', path)
+        account, tunnel_id, connections = match.groups()
+        if account not in seen:
+            return self._fail(403, 'Authentication error', 10000)
+        if not self.allow_tunnels:
+            return self._fail(403, 'Authentication error', 10000)
+        if tunnel_id is None:
+            if method == 'GET':
+                found = [dict(t) for t in self.tunnels.values() if t['account'] == account and not t['deleted']]
+                return 200, {'success': True, 'errors': [], 'result': found, 'result_info': {'page': 1, 'total_pages': 1}}, None
+            if method == 'POST':
+                if 'POST-tunnel' in self.fail:
+                    return self._fail(self.fail['POST-tunnel'], 'injected tunnel failure', 1234)
+                if any(t['name'] == body.get('name') and t['account'] == account and not t['deleted'] for t in self.tunnels.values()):
+                    return self._fail(409, 'A tunnel with that name already exists', 1013)
+                new = {'id': str(uuid.uuid4()), 'name': body.get('name'), 'account': account, 'config_src': body.get('config_src'),
+                       'secret': body.get('tunnel_secret'), 'deleted': False, 'connections': [], 'status': 'inactive'}
+                self.tunnels[new['id']] = new
+                return 200, {'success': True, 'errors': [], 'result': {k: new[k] for k in ('id', 'name', 'status')}}, None
+            return self._fail(405, 'Method not allowed', 7001)
+        tunnel = self.tunnels.get(tunnel_id)
+        if tunnel is None or tunnel['account'] != account or tunnel['deleted']:
+            return self._fail(404, 'Tunnel not found', 1003)
+        if connections:
+            tunnel['connections'] = []
+            return 200, {'success': True, 'errors': [], 'result': None}, None
+        if method == 'GET':
+            return 200, {'success': True, 'errors': [], 'result': dict(tunnel)}, None
+        if method == 'PATCH':
+            tunnel['name'] = body.get('name', tunnel['name'])
+            return 200, {'success': True, 'errors': [], 'result': dict(tunnel)}, None
+        if method == 'DELETE':
+            if tunnel['connections']:
+                return self._fail(400, 'Cannot delete a tunnel with active connections', 1022)
+            tunnel['deleted'] = True
+            return 200, {'success': True, 'errors': [], 'result': dict(tunnel)}, None
+        return self._fail(405, 'Method not allowed', 7001)
+
     def dispatch(self, method, target, body, authorization):
-        if authorization != 'Bearer ' + self.token:
+        token = (authorization or '')[len('Bearer '):] if (authorization or '').startswith('Bearer ') else None
+        if token not in self.tokens:
             return self._fail(401, 'Invalid API Token (got %s)' % (authorization or 'nothing'), 9109)
+        seen = self.tokens[token]
         if method in self.fail:
             return self._fail(self.fail[method], 'injected failure', 1234)
         parts = urlsplit(target)
         query = {k: v[0] for k, v in parse_qs(parts.query).items()}
         path = parts.path.replace('/client/v4', '', 1)
+        if method == 'GET' and path == '/accounts':
+            found = [{'id': x, 'name': self.accounts[x]} for x in seen]
+            return 200, {'success': True, 'errors': [], 'result': found, 'result_info': {'page': 1, 'total_pages': 1}}, None
+        if path.startswith('/accounts/'):
+            return self.tunnel_api(method, path, query, body, seen)
         if method == 'GET' and path == '/zones':
             if not self.allow_read:
                 return self._fail(403, 'Authentication error', 10000)
-            names = sorted(self.zones)
+            names = sorted(n for n in self.zones if self.zone_account.get(n) in seen
+                           and (not query.get('account.id') or self.zone_account.get(n) == query['account.id']))
             page, size = int(query.get('page', 1)), min(int(query.get('per_page', 50)), self.page_size)
             chunk = names[(page - 1) * size:page * size]
             total = max(1, -(-len(names) // size))
@@ -102,7 +160,7 @@ class FakeCloudflare:
         if not match:
             return self._fail(404, 'No route', 7000)
         zone, record_id = match.groups()
-        if zone not in self.zones.values():
+        if zone not in self.zones.values() or self.zone_account.get(next(n for n, z in self.zones.items() if z == zone)) not in seen:
             return self._fail(404, 'Zone not found', 7003)
         if method == 'GET':
             if not self.allow_read:

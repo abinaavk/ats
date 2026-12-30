@@ -738,6 +738,7 @@ class DatabaseManager:
             ("auto_update", "INTEGER DEFAULT 1"),
             ("webhook_secret", "TEXT"),
             ("database_mode", "TEXT DEFAULT 'local'"),   # 'local': files in database/<name>, backed up; 'remote': elsewhere
+            ("tunnel", "TEXT"),                          # the tunnel (ats_tunnels.py) that serves it; NULL: the default tunnel
         ):
             if col in existing_cols:
                 continue
@@ -1351,9 +1352,15 @@ def validate_git_url(url: str) -> str:
 class CloudflareManager:
     """Manage Cloudflare Tunnel configuration with atomic updates"""
 
-    def __init__(self, config_path: str):
+    def __init__(self, config_path: str, service_name: Optional[str] = None, tunnel: Optional[Dict] = None):
         self.config_path = config_path
         self.backup_path = config_path + ".bak"
+        # None: the server's default cloudflared unit (CLOUDFLARED_SERVICE). A tunnel from Tunnels (ats_tunnels.py) names its own.
+        self.service_name = service_name
+        self.tunnel = tunnel or None          # the registry entry this manager is for, when there is one
+
+    def restart(self, **kwargs):
+        restart_cloudflared_resilient(service_name=self.service_name, **kwargs)
 
     def _backup_config(self):
         """Create backup of current configuration"""
@@ -1372,7 +1379,7 @@ class CloudflareManager:
                 # below) -- if cloudflared genuinely can't come up right now,
                 # it'll pick the restored config back up on its own once
                 # connectivity returns, via Restart=on-failure.
-                restart_cloudflared_resilient(max_attempts=1, poll_timeout=15)
+                self.restart(max_attempts=1, poll_timeout=15)
             except Exception:
                 pass
 
@@ -1403,15 +1410,23 @@ class CloudflareManager:
     # ── DNS (optional: only when a Cloudflare API token is stored; see ats_dns.py) ──
     def dns_client(self):
         import ats_dns
-        return ats_dns.client(_ats_load_config_file(), self.config_path)
+        import ats_tunnels
+        token, account_id = ats_tunnels.dns_credentials(sys.modules[__name__], self)
+        return ats_dns.client(_ats_load_config_file(), self.config_path, token, account_id)
 
-    def ensure_dns(self, domain: str):
-        """Create/repair the tunnel CNAME for `domain`. Returns 'created'/'fixed'/'exists'/'unmanaged', or None when no token is stored.
+    def other_tunnel_targets(self):
+        """The CNAME targets of this server's other tunnels: a record pointing at one of them may be moved to this tunnel."""
+        import ats_tunnels
+        return ats_tunnels.other_targets(sys.modules[__name__], self.config_path)
+
+    def ensure_dns(self, domain: str, move: bool = False):
+        """Create/repair the tunnel CNAME for `domain`. Returns 'created'/'fixed'/'moved'/'exists'/'unmanaged', or None when no token is stored.
+        With move=True a CNAME to another of this server's tunnels is repointed here (a service changing tunnels).
         Raises ats_dns.DnsError when Cloudflare refuses or the name already holds a different record."""
         client = self.dns_client()
         if client is None:
             return None
-        outcome = client.ensure(domain)
+        outcome = client.ensure(domain, self.other_tunnel_targets() if move else ())
         if outcome == 'unmanaged':
             logger.warning(f"DNS for {domain} left to you: the Cloudflare token cannot see a zone for it")
         else:
@@ -1439,7 +1454,7 @@ class CloudflareManager:
             first = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
             return f"The DNS record for {domain} was not removed ({first}). Delete it in the Cloudflare dashboard."
 
-    def add_route(self, domain: str, port: int, dns: bool = True):
+    def add_route(self, domain: str, port: int, dns: bool = True, move: bool = False):
         """Add the tunnel route and, when a Cloudflare token is stored, its DNS record.
         Returns the DNS outcome ('created', ...) or None. If DNS fails the route change is rolled back and the error raised."""
         changed = False
@@ -1473,7 +1488,7 @@ class CloudflareManager:
                 _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
 
                 changed = True
-                restart_cloudflared_resilient()
+                self.restart()
                 logger.info(f"Cloudflare route added: {domain} -> {port}")
 
         except Exception as e:
@@ -1484,7 +1499,7 @@ class CloudflareManager:
         if not dns:
             return None
         try:
-            return self.ensure_dns(domain)
+            return self.ensure_dns(domain, move=move)
         except Exception as e:
             logger.error(f"Cloudflare DNS failed for {domain}: {e}")
             if changed:
@@ -1513,7 +1528,7 @@ class CloudflareManager:
             else:
                 _atomic_write_text(self.config_path, yaml.dump(config, sort_keys=False, default_flow_style=False))
 
-                restart_cloudflared_resilient()
+                self.restart()
                 logger.info(f"Cloudflare route removed: {domain}")
 
         except Exception as e:
@@ -1716,6 +1731,24 @@ def health_check_deployment(name: str, port: int, max_retries: int = 5) -> bool:
 #   DEPLOYMENT ENGINE
 # ==============================================================================
 
+def pick_tunnel_interactive():
+    """(manager, tunnel id) for a CLI deploy: the default tunnel, or the one the operator picks when there are several."""
+    import ats_tunnels
+    me = sys.modules[__name__]
+    listed = ats_tunnels.tunnels(me)
+    if not listed:
+        return cloudflare, None
+    default = ats_tunnels.default_id(me, listed=listed)
+    if len(listed) > 1:
+        print(f"\n{C_CYAN}Cloudflare tunnel:{C_RESET}")
+        for i, t in enumerate(listed, 1):
+            print(f"  {i}. {t['name']}{' (default)' if t['id'] == default else ''}")
+        pick = input(f"{C_BOLD}Choice [default]:{C_RESET} ").strip()
+        if pick.isdigit() and 1 <= int(pick) <= len(listed):
+            default = listed[int(pick) - 1]['id']
+    return ats_tunnels.manager(me, default), default
+
+
 async def deploy_service_async():
     """Enhanced asynchronous service deployment - AUTO STANDARD STRUCTURE"""
     print_header()
@@ -1778,8 +1811,11 @@ async def deploy_service_async():
             domain = validate_domain(input(f"  Full domain: ").strip())
 
         port = validate_port(input(f"{C_BOLD}Port (1024-65535):{C_RESET} ").strip())
+        cf, tunnel_id = pick_tunnel_interactive()
         try:
-            cloudflare.ensure_hostname_free(domain)
+            cf.ensure_hostname_free(domain)
+            import ats_tunnels
+            ats_tunnels.ensure_hostname_free(sys.modules[__name__], domain, tunnel_id)
         except ValueError:
             domain = None   # not ours: the rollback must leave that route alone
             raise
@@ -2073,7 +2109,7 @@ async def deploy_service_async():
         cloudflare_route_ok = True
         cloudflare_error = None
         try:
-            cloudflare.add_route(domain, port)
+            cf.add_route(domain, port)
             print_status(f"Route added: {domain} -> localhost:{port}", "success")
         except Exception as e:
             # A tunnel/network outage here does NOT mean the deployment itself
@@ -2136,6 +2172,8 @@ async def deploy_service_async():
                 if not verify:
                     raise RuntimeError("Service deployed but failed to register in database")
 
+            if tunnel_id:
+                db.query("UPDATE services SET tunnel=? WHERE name=?", (tunnel_id, name))
             print_status(f"Service registered: ID={verify['id']}", "success")
 
             # Record deployment
@@ -2247,7 +2285,7 @@ async def deploy_service_async():
 
             if domain:
                 try:
-                    dns_warning = cloudflare.remove_route(domain)
+                    dns_warning = cf.remove_route(domain)
                     print_status("Cloudflare route removed", "success")
                     if dns_warning:
                         print_status(dns_warning, "warning")
@@ -3227,6 +3265,8 @@ def service_update_config(name: str, svc=None, *, port=None, domain=None, cpu_qu
     if not row:
         raise ServiceOpError("Service not found", "notfound")
     cur = dict(row)
+    import ats_tunnels
+    cloudflare = ats_tunnels.for_service(sys.modules[__name__], cur)    # the tunnel that serves this service
 
     # ---- validate everything up front ----
     new_port = None
@@ -6180,14 +6220,18 @@ async def run_diagnostics():
     check_line("DNS Resolution", "pass" if dns_ok else "fail",
                "github.com reachable" if dns_ok else "DNS not resolving")
 
-    # Cloudflared tunnel
-    cf_tunnel = subprocess.call(
-        ["systemctl", "is-active", "--quiet", CLOUDFLARED_SERVICE],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    ) == 0
-    checks.append(("Cloudflare Tunnel", cf_tunnel))
-    check_line("Cloudflare Tunnel", "pass" if cf_tunnel else "warn",
-               f"{CLOUDFLARED_SERVICE} active" if cf_tunnel else f"{CLOUDFLARED_SERVICE} not running")
+    # Cloudflared tunnels (every tunnel set up in Tunnels; the one from Settings when there is no list yet)
+    import ats_tunnels
+    listed = ats_tunnels.tunnels(sys.modules[__name__]) or [{'name': 'default', 'service': CLOUDFLARED_SERVICE}]
+    for t in listed:
+        cf_tunnel = subprocess.call(
+            ["systemctl", "is-active", "--quiet", t['service']],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ) == 0
+        label = "Cloudflare Tunnel" if len(listed) == 1 else f"Tunnel {t['name']}"
+        checks.append((label, cf_tunnel))
+        check_line(label, "pass" if cf_tunnel else "warn",
+                   f"{t['service']} active" if cf_tunnel else f"{t['service']} not running")
 
     # Port conflicts — check if any non-ATS process is using a registered port
     services_for_ports = db.query("SELECT name, port FROM services", fetch_all=True)
@@ -7334,6 +7378,9 @@ async def auto_backup_scheduler():
 async def mainmenu():
     from ats_server_cli import ensure_startup_configuration
     ensure_startup_configuration(interactive=sys.stdin.isatty(), cloudflare_config=CLOUDFLARE_CONFIG)
+    if sys.stdin.isatty():
+        import ats_tunnels
+        ats_tunnels.first_run_prompt(sys.modules[__name__])      # once, when this server has no tunnel yet
     # Start the scheduler as a background task within the same event loop
     import ats_operations
     asyncio.create_task(ats_operations.worker(sys.modules[__name__]))
@@ -7420,6 +7467,7 @@ async def mainmenu():
             print(menu_row("11", "Update Database", "", ""))
             print(menu_row("12", "Server Configuration", "D", "System Diagnostics"))
             print(menu_row("G", "Global Operations", "W", "Webhook Listener"))
+            print(menu_row("T", "Cloudflare Tunnels", "", ""))
             print(f"{C_CYAN}╠{'═' * W}╩{'═' * W}╣{C_RESET}")
             print(menu_single_row("[ 0 ]", "Exit ATS"))
             print(f"{C_CYAN}╚{'═' * (T-2)}╝{C_RESET}")
@@ -7459,6 +7507,9 @@ async def mainmenu():
                 await global_operations()
             elif choice == "w":
                 await run_webhook_listener()
+            elif choice == "t":
+                import ats_tunnels
+                await asyncio.to_thread(ats_tunnels.menu, sys.modules[__name__])
             elif choice == "0":
                 print(f"\n{C_CYAN}{'═' * 70}{C_RESET}")
                 print(f"{C_CYAN}Thank you for using ATS v7.0!{C_RESET}")
