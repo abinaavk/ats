@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 import ats_cluster as c
+import ats_adapter
 import ats_remote
 
 
@@ -206,9 +207,10 @@ class GlobalListenerTests(unittest.TestCase):
             status, data = self.post(c.signed_headers(self.node['secret'], self.node['id'], body), body)
         self.assertEqual(status, 422)
         self.assertNotIn('hunter2', json.dumps(data))
-        with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER': str(self.root / 'absent.py')}):
+        with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER': str(self.root / 'absent.py')}), \
+                patch.object(ats_adapter, 'INCLUDED', self.root / 'absent'):
             status, data = self.post(c.signed_headers(self.node['secret'], self.node['id'], body), body)
-        self.assertIn('server setup --apply', data['error'])
+        self.assertIn('update ATS', data['error'])
 
 
 if __name__ == '__main__':

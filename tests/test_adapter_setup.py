@@ -74,7 +74,9 @@ class AdapterSetupTests(unittest.TestCase):
             self.assertEqual(adapter_environment(self.store), env)
 
     def test_health_only_service_preview_explains_missing_adapter(self):
-        unit = service_unit(self.store)
+        self.assertNotIn('not configured', service_unit(self.store))                 # the one that comes with ATS needs no settings
+        with patch('ats_adapter.INCLUDED', self.root / 'absent'):
+            unit = service_unit(self.store)
         self.assertIn('# Global management adapter is not configured', unit)
         self.assertIn('server adapter --monitor-adapter', unit)
 

@@ -139,7 +139,7 @@ sudo REHEARSAL_MONITOR_PYTHON=/path/to/monitor-venv/bin/python python3 tests/reh
 
 Use `server setup` to inspect detected settings and `server setup --apply` to
 install/enable the API service and add its route to the existing Cloudflare
-configuration; add `--install-monitor` if the Monitor companion is not installed.
+configuration. What the Monitor uses on this server (`companion/`) comes with ATS, so no Monitor has to be installed here.
 `server doctor` checks a Global or every paired Global from the Local and explains each
 failure with its fix. CLI option 12 exposes the same flow. Existing server entries
 support `server replace-credentials --server-id ID --pairing-file FILE` with

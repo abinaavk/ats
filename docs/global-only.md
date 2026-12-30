@@ -15,6 +15,9 @@ sudo python3 app.py server convert-to-global   # the old primary Local becomes a
 sudo python3 app.py server doctor         # checks the Monitor connection with a signed request
 ```
 
+What the Monitor uses to manage this server comes with ATS (`companion/`, see `ats_adapter.py`) and is updated with it. It needs
+Flask for the Python that runs ATS; `join` and `server doctor` say so when it is missing.
+
 Restart the ATS daemon after joining (`sudo systemctl restart ats`). The daemon starts the outbound connection
 (`ats_agent.py`) when a Monitor is saved, and also keeps the inbound listener when this server has an API address.
 
@@ -32,7 +35,11 @@ Restart the ATS daemon after joining (`sudo systemctl restart ats`). The daemon 
 
 `server convert-to-global` keeps the server's ID, makes a fresh key, clears the webhook hostname and leaves the old
 registry (paired servers, mappings, mutes, alert settings) in place for the Monitor's `migrate` command. After the daemon
-restarts, this server no longer runs the webhook receiver, so move webhooks to ats-webhook first.
+restarts, this server no longer runs the webhook receiver, so have ats-webhook ready to take over its port. The ats-monitor
+repository's `docs/docker.md` has the whole move in order, without losing a push.
+
+A service whose program now runs elsewhere on this server (the Monitor in Docker, for one) can be deleted in ATS: when something
+else answers on its port, its Cloudflare route and DNS record are kept.
 
 ## AI access through the Monitor
 

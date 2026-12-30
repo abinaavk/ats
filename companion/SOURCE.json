@@ -1,0 +1,28 @@
+{
+ "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
+ "commit": "9de9a56d3dac9bc0c66726ba7c30b58789db8c1f",
+ "files": {
+  "activity.py": "ce5f831f4e0c16f6f767d5eddc07b30ca5c4986b6f3503b8110c01120b113ec0",
+  "agent_api.py": "8f4fdeffd6d365912ac4a3e0437fb8d061f889fc1909c3609fe65da4cc060cd2",
+  "ai_rules_api.py": "1231e4667ef0d170c2a40b2623555a1b79d9e9a5466bfd4556d0a3ac1877f8f5",
+  "ai_sessions.py": "24b7a48db2e657c21aecb69c7a54f3f7816939de94897864a533519689dfc1b5",
+  "app.py": "a063884f04559484aa140ccff67531fdb0201b0cf53d415ebe95e853b96f0df7",
+  "ats_config.py": "086d34a3d228f78757f334ad00d01bfc6a1ea42e873622075975205bf58c69b9",
+  "balance.py": "f3d89499ee5787849158e6185c104ccb81afc6066875acb28ca9abf5fcedeb3a",
+  "central_backups.py": "90325ecc1c906b6030f13c2ff61d73c8024518be09d4e7bce46e6cc7a7ff4880",
+  "cloudflare_central.py": "4bbfd4acd346bcd370002a218d7e746ee71dfdbdb5763f56801e2de05fd97ceb",
+  "cluster_support.py": "198831915af0dc883b2e1853515b3107402b205639f2b9198dfaf19164357df1",
+  "databases_api.py": "0bec1ab17f6ecc35d719c1ad8c578132ac866885b172eb92f15b0605abf10e9d",
+  "docker_api.py": "a12838ff444a0801107a4235ce6c565f28776fb38ba5941db808a09fc8bb3496",
+  "fleet_api.py": "cc902b10ca72d29ea200795f5538ad57c86468b44e515592239d181ae9355568",
+  "git_hosts.py": "b4792a9e3fc702c983ddc092bb906be5e7e928b1c23d1a0573afbd414a8b4d91",
+  "github_api.py": "a632eadb8a4d1ca4772b33951165f1936af7115cb0f53e23e846bb85cd5f8268",
+  "launch.py": "bba58b0f7e4688d8de2a8ee0147b024d50408dca6f842a49d625dea25d2551ff",
+  "manage_api.py": "8450bf1250ce648dc2c91558ea3ff312d5f6d858c283fcbcb1a10eff8f2ec895",
+  "ptyutil.py": "d337fa96a986b930835c8d3c99434aba1ea600ea4f897039c18ab4b8d16f58cd",
+  "remote_host.py": "fb506851d02bcba102cefd4f76448cc0ec726bb301ca71b0f0cc6b839d5d5226",
+  "remote_terminal.py": "5aaedca14592425bdf124e35fb08e1114bf21af8544f7ae2d4d9eb776e5e99bb",
+  "security.py": "012a3ad1ec4df0251f6735d4b0521ff590cdb3fdf9be8ba3ac77ac6406f91f20",
+  "servers_api.py": "bfd817e011256d5a529c0e7270347e2de0076a646e8d322b3a0d00272d98c065"
+ }
+}

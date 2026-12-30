@@ -380,7 +380,7 @@ def update_access():
 def collect(adapter=None, storage=(), ops_db=None):
     """Everything a fleet view needs about this host, in one small JSON-safe dict."""
     checkout = Path(__file__).resolve().parent
-    companion = Path(adapter).resolve().parent if adapter and Path(adapter).is_file() else None
+    companion = Path(adapter).resolve().parent if adapter and Path(adapter).is_file() else None      # a separate copy only
     try:
         load = [round(x, 2) for x in os.getloadavg()]
     except OSError:

@@ -74,10 +74,12 @@ def git_ok(directory, *args, owner=None):
 
 
 def directories(adapter=None):
-    """The two checkouts this daemon runs: ATS itself and, if installed, the Monitor companion."""
-    adapter = adapter or os.environ.get('ATS_MONITOR_ADAPTER')
+    """The checkouts this daemon runs: ATS itself and, on a server set up with a separate copy of the Monitor, that copy.
+    The one that comes with ATS (companion/) is updated with it."""
+    import ats_adapter
+    adapter = ats_adapter.separate(adapter)
     result = {'ats': Path(__file__).resolve().parent}
-    if adapter and Path(adapter).is_file():
+    if adapter:
         result['companion'] = Path(adapter).resolve().parent
     return result
 
@@ -86,13 +88,13 @@ def check_code(name, directory, owner=None):
     """The new code must at least compile - every top-level .py file, including app.py, which the daemon re-executes
     (`app.py server serve`) and the Monitor runs for every operation (`app.py --api`) - and ATS's modules must import."""
     directory = Path(directory)
-    files = sorted(str(p) for p in directory.glob('*.py') if p.is_file())
+    files = sorted(str(p) for pattern in ('*.py', 'companion/*.py') for p in directory.glob(pattern) if p.is_file())
     # Compile in memory (-B, compile()): py_compile writes __pycache__, which the root daemon may own in a checkout that
     # belongs to someone else, so the check failed with "Permission denied" on code that was fine (server2, /home/abi/ats).
     compiler = 'import sys\nfor path in sys.argv[1:]:\n    with open(path, "rb") as handle:\n        compile(handle.read(), path, "exec")'
     checks = [[sys.executable, '-I', '-B', '-c', compiler, *files]] if files else []
     if name == 'ats':
-        code = ('import sys; sys.path.insert(0, sys.argv[1]); import ats_cluster, ats_remote, ats_terminal, ats_server_cli, ats_update, ats_status')
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import ats_cluster, ats_remote, ats_terminal, ats_server_cli, ats_update, ats_status, ats_adapter')
         checks.append([sys.executable, '-I', '-B', '-c', code, str(directory)])
     for argv in checks:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=str(directory), **as_owner(owner))

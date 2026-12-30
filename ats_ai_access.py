@@ -240,6 +240,25 @@ def decide(store, rid, approve, by=''):
     return _change(store, edit)
 
 
+def manage(store, data):
+    """The Monitor's AI access page for a server that joined it: the same calls the Monitor makes on its own machine otherwise."""
+    action = data.get('action')
+    if action == 'pending':
+        return {'pending': pending(store)}
+    if action == 'get':
+        return {'policy': load(store), 'requests': history(store)[:80], 'ask_timeout': ASK_TIMEOUT,
+                'groups': [{'id': g, 'label': label, 'operations': list(ops)} for g, (label, ops) in GROUPS.items()],
+                'socket': os.path.exists(os.path.join(SOCKET_DIR, SOCKET_NAME))}
+    if action == 'set':
+        before = load(store)
+        return {'before': before, 'policy': save(store, data.get('policy'))}
+    if action == 'decide':
+        if not isinstance(data.get('approve'), bool):
+            raise ValueError('approve must be true or false')
+        return {'request': decide(store, data.get('id'), data['approve'], 'Monitor')}
+    raise ValueError('Unknown AI access action')
+
+
 def status(store, rid):
     return next((i for i in history(store) if i['id'] == rid), None)
 

@@ -11,16 +11,12 @@ On a new Global, as root, from the ATS checkout:
 
 ```sh
 sudo python3 app.py server configure --role global --name 'Build server' --api-domain https://api.example.com
-sudo python3 app.py server setup --apply --install-monitor
+sudo python3 app.py server setup --apply
 sudo python3 app.py server doctor
 ```
 
-`--install-monitor` is only needed when the Monitor companion is not installed yet. The
-Global needs **only Flask** (plus optional `psutil`) for the companion: its adapter runs
-headless and does not import Socket.IO or gevent. If Flask is missing, setup stops *before
-changing anything* and names the exact package for the interpreter it will use, for example
-`apt-get install python3-flask python3-psutil`, or
-`<python> -m pip install -r /opt/ats-monitor/requirements-adapter.txt`.
+What the Monitor uses on this server comes with ATS (`companion/`), so nothing else has to be installed. A server that already
+has a separate copy keeps using it.
 
 Then copy the private pairing file to the Local operator and add it in Monitor
 **Settings → Servers** (you can paste the whole file; the fields fill themselves).
@@ -81,7 +77,7 @@ See [Cloudflare configuration documentation](https://developers.cloudflare.com/t
 
 ## What setup checks before it changes anything
 
-1. The Monitor companion is found (standard paths) or installed with `--install-monitor`.
+1. The host adapter is there: the one that comes with ATS, or the separate copy this server already uses.
 2. `remote_host.py --check` runs under the daemon's interpreter with scratch state: Flask is
    importable, Monitor starts, the jobs directory is usable and the ATS CLI lists services.
 3. `cloudflared ... ingress validate` and `systemd-analyze verify` pass on the candidates.
@@ -89,12 +85,10 @@ See [Cloudflare configuration documentation](https://developers.cloudflare.com/t
    `--config`, or the file is one of cloudflared's default locations. Token-managed tunnels
    are refused (their routes live in the Cloudflare dashboard).
 
-`--install-monitor` clones `--monitor-repo` (default the `ats-monitor` repository) into a **new**
-root-owned directory (default `/opt/ats-monitor`, change with `--monitor-dir`) with hooks
-disabled, checks out `--monitor-ref` (default `origin/main`) and prints the resulting revision.
-It refuses an existing directory and a parent that is not root-owned. A private repository
-needs read access on the Global first (deploy key or `gh auth login`). It never installs
-Python packages. The companion runs as root, so only install from a repository you control.
+The adapter runs as root, like ATS. It is a copy of files from the `ats-monitor` repository; `companion/SOURCE.json` names the
+commit, and `python3 tools/sync_companion.py ../ats-monitor` refreshes it. `--monitor-adapter PATH` uses another copy instead.
+`--install-monitor` and its options are still accepted and do nothing. ATS never installs Python packages: the adapter needs
+Flask (and psutil for figures) for the Python that runs ATS.
 
 An existing route for the API hostname is accepted when it already points at the same
 loopback port, whether spelled `localhost` or `127.0.0.1`; it is narrowed to `^/v1/request$`.

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ats_adapter
 import ats_cluster as cluster
 
 log = logging.getLogger("ats.remote")
@@ -39,9 +40,9 @@ def adapter_failure(stderr_text):
     return PublicError('Monitor adapter failed; run "server doctor" on the Global and inspect its journal.')
 
 
-def execute(argv, value, timeout=60):
+def execute(argv, value, timeout=60, env=None):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
         deadline = time.monotonic()+timeout
         first = True
         try:
@@ -89,7 +90,7 @@ def _dispatch(store, data, authenticated=None):
         import ats_agent
         joined = ats_agent.monitor(store)
         return {'server_id': store.node()['id'], 'role': 'global', 'terminal': terminal, 'terminal_reason': reason,
-                'management_ready': Path(os.environ.get('ATS_MONITOR_ADAPTER', '')).is_file(), 'ai_sessions': True, 'ai_launch': True,
+                'management_ready': ats_adapter.path() is not None, 'ai_sessions': True, 'ai_launch': True,
                 'agent_protocol': ats_agent.PROTOCOL, 'monitor': {'id': joined['id'], 'name': joined['name']} if joined else None}
     if kind == 'revoke':
         with store.db() as db:
@@ -124,11 +125,10 @@ def _dispatch(store, data, authenticated=None):
             pass
         return {'secret': fresh, 'grace_seconds': cluster.KEY_GRACE}
     if kind == 'http':
-        adapter = os.environ.get('ATS_MONITOR_ADAPTER')
-        if not adapter or not Path(adapter).is_file():
-            raise PublicError('Monitor host adapter is not configured on this Global server; '
-                              'run "server setup --apply" on it')
-        return execute([sys.executable, adapter], data)
+        adapter = ats_adapter.path()
+        if not adapter:
+            raise PublicError('Monitor host adapter is missing on this server; update ATS on it')
+        return execute([sys.executable, adapter], data, env=ats_adapter.environment(store, adapter))
     if kind in ('ai.start', 'ai.stop', 'ai.send', 'ai.adopt'):
         import ats_ai_launch
         try:
@@ -148,6 +148,13 @@ def _dispatch(store, data, authenticated=None):
         source = data.get('source') if isinstance(data.get('source'), dict) else {}
         return {'result': ats_ai_access.run_remote(data.get('op'), data.get('args'), str(data.get('who') or '')[:64],
                                                    str(source.get('name') or '')[:64])}
+    if kind == 'ai.access':
+        # The owner reads and changes this server's own AI rules, and answers its waiting requests, from the Monitor.
+        import ats_ai_access
+        try:
+            return ats_ai_access.manage(store, data)
+        except ValueError as exc:
+            raise PublicError(str(exc)[:300]) from None
     if kind in ('ai.sessions', 'ai.session'):
         # Claude Code, Codex and Antigravity (agy) sessions on this server, for the Monitor's AI Sessions tab: summaries, or one session's
         # latest messages as masked, clipped text. Read-only; ATS's own reader, so no Monitor companion is needed.
@@ -164,7 +171,7 @@ def _dispatch(store, data, authenticated=None):
             raise PublicError(str(exc)[:200]) from None
     if kind == 'status':
         import ats_status
-        return ats_status.collect(os.environ.get('ATS_MONITOR_ADAPTER'), ops_db=OPS_DB)
+        return ats_status.collect(ats_adapter.separate(), ops_db=OPS_DB)
     if kind == 'update':
         import ats_update
         if not isinstance(data.get('restart', True), bool):
@@ -179,7 +186,7 @@ def _dispatch(store, data, authenticated=None):
             return ats_terminal.handle(kind, data)
         except ats_terminal.TerminalError as exc:
             raise PublicError(str(exc)) from None
-    raise ValueError('Unsupported request kind')
+    raise PublicError('Unsupported request: update ATS on this server')
 
 
 FAILED = 422  # a signed request that reached this Global and failed here; the body carries the reason

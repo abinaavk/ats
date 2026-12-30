@@ -9,6 +9,7 @@ import logging
 import os
 import time
 
+import ats_adapter
 import ats_cluster as cluster
 import ats_mutes
 import ats_notify
@@ -248,7 +249,7 @@ def present_keys(data):
 def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db=None):
     now = int(now or time.time())
     if local is None:
-        local = lambda: ats_status.collect(os.environ.get('ATS_MONITOR_ADAPTER'), ops_db=ops_db)
+        local = lambda: ats_status.collect(ats_adapter.separate(), ops_db=ops_db)
     config = ats_notify.load(store)
     thresholds, watch = config['thresholds'], config['watch']
     state = store.kv_get('fleet_state', {})
@@ -366,7 +367,7 @@ def snapshot(store, probe=probe, local=None, workers=4, now=None, ops_db=None):
     from concurrent.futures import ThreadPoolExecutor
     now = int(now or time.time())
     if local is None:
-        local = lambda: ats_status.collect(os.environ.get('ATS_MONITOR_ADAPTER'), ops_db=ops_db)
+        local = lambda: ats_status.collect(ats_adapter.separate(), ops_db=ops_db)
     result, jobs = {}, []
     for summary in store.servers():
         sid = summary['id']

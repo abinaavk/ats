@@ -135,7 +135,7 @@ class LocalDoctorTests(unittest.TestCase):
 
     def test_missing_adapter_is_reported_with_the_setup_command(self):
         self.pair()
-        with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER': str(self.root / 'absent.py')}):
+        with patch.dict(os.environ, {'ATS_MONITOR_ADAPTER': str(self.root / 'absent.py')}), patch('ats_adapter.INCLUDED', self.root / 'absent'):
             text = doctor.run(self.local).text()
         self.assertIn('Monitor adapter is not configured', text)
         self.assertIn('server setup --apply', text)

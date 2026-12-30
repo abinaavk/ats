@@ -13,6 +13,7 @@ import stat
 import subprocess
 import time
 
+import ats_adapter
 import ats_cluster
 import ats_global_setup as gs
 import ats_server_cli as cli
@@ -144,12 +145,12 @@ def check_outbound(report, store, node, poll=None):
         report.add(OK, 'Monitor connection', 'a signed check reached the Monitor and it answered for the same ID')
     except ats_agent.AgentError as exc:
         report.add(FAIL, 'Monitor connection', str(exc), 'check this server can reach the Monitor over HTTPS; if the key was rejected, join again with a new code')
-    adapter = os.environ.get('ATS_MONITOR_ADAPTER', '')
-    if adapter and Path(adapter).is_file():
-        report.add(OK, 'Monitor adapter', adapter)
+    adapter = ats_adapter.path()
+    problem = ats_adapter.problem() if ats_adapter.included(adapter) or not adapter else None
+    if problem:
+        report.add(FAIL, 'Management from the Monitor', problem, 'fix it with the Python that runs the ATS service, then restart ATS')
     else:
-        report.add(WARN, 'Monitor adapter', 'not set for this shell; the daemon\'s environment may still have it',
-                   'set ATS_MONITOR_ADAPTER to the companion remote_host.py in the ATS service')
+        report.add(OK, 'Management from the Monitor', 'comes with ATS' if ats_adapter.included(adapter) else adapter)
 
 
 def check_global(report, store, node, port=None, cloudflare_config=None, **plan_options):
@@ -180,7 +181,7 @@ def check_global(report, store, node, port=None, cloudflare_config=None, **plan_
     try:
         plan = gs.build_plan(store, **options)
     except gs.MonitorMissing as exc:
-        report.add(FAIL, 'Global API service', str(exc), 'run: sudo python3 app.py server setup --apply --install-monitor')
+        report.add(FAIL, 'Global API service', str(exc), 'run: sudo python3 app.py server setup --apply')
         return
     except (ValueError, OSError) as exc:
         report.add(FAIL, 'Global API service and tunnel', str(exc), 'fix the item above, then run: sudo python3 app.py server setup --apply')

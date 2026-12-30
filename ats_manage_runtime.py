@@ -1079,6 +1079,22 @@ def tolerant(argv, what, timeout=60):
     return None if GONE.search(text) else f'{what} failed: {text[-300:]}'
 
 
+def still_answering(port, patience=5):
+    """True when a program listens on the port of a service that was just stopped: the service moved out of ATS (into a container of
+    its own, say) and its address now belongs to that program. A listener that is only slow to go away gets a few seconds."""
+    import socket
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            with socket.create_connection(('127.0.0.1', int(port)), timeout=2):
+                pass
+        except (OSError, ValueError, OverflowError):
+            return False
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.5)
+
+
 def delete(a, args):
     """Delete a service as a series of idempotent steps.
 
@@ -1119,6 +1135,10 @@ def delete(a, args):
         step(a, 'disable', disable)
 
         def route():
+            if s.get('port') and still_answering(s['port']):
+                warn(f"Something else on this server answers on port {s['port']}, so {s['domain']} keeps its Cloudflare route and DNS record. "
+                     'Remove them in the tunnel settings if nothing should answer there.')
+                return
             try:
                 import ats_tunnels
                 cf = cf_for(a, s)
