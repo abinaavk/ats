@@ -119,6 +119,7 @@ OPS = [(m, re.compile(p), kind, op) for m, p, kind, op in (
     ('POST', r'/api/manage/tunnels', None, 'tunnels.create'),
     ('POST', r'/api/manage/tunnels/setup', None, 'tunnels.setup'),
     ('DELETE', r'/api/manage/tunnels/([^/]+)', None, 'tunnels.delete'),
+    ('POST', r'/api/manage/tunnels/([^/]+)/move', None, 'tunnels.routes.move'),
     ('POST', r'/api/manage/tunnels/([^/]+)/([a-z]+)', None, 'tunnels.{}'),
     ('POST', r'/api/docker/images/pull', None, 'docker.pull'),
     ('DELETE', r'/api/manage/cloudflare/accounts/([^/]+)', None, 'cloudflare.account.remove'),

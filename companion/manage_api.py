@@ -82,7 +82,7 @@ RANGES = {
 ENTRYPOINT_RE = re.compile(r'[A-Za-z_./][A-Za-z0-9_./]{0,150}:[A-Za-z_][A-Za-z0-9_]{0,60}(?:\(\))?')
 INSTALLABLE = ('cloudflared', 'docker', 'git', 'node', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
 DEPLOY_KEYS = {'name', 'domain', 'port', 'repo_url', 'branch', 'runtime', 'storage_root', 'workers', 'database_mode',
-               'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'entrypoint'}
+               'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'new_tunnel', 'entrypoint'}
 PATCH_KEYS = {'domain', 'port', 'branch', 'repo_url', 'workers', 'max_memory_mb', 'cpu_quota',
               'container_port', 'env', 'auto_update', 'tunnel', 'entrypoint'}
 TUNNEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')       # a tunnel's ID (UUID) or name on its ATS server
@@ -284,6 +284,14 @@ def _validate_deploy(src):
         out['database_mode'] = src['database_mode']
     if src.get('tunnel') not in (None, ''):
         out['tunnel'] = _tunnel(src['tunnel'])
+    if src.get('new_tunnel') is not None:
+        wanted = src['new_tunnel']
+        if not isinstance(wanted, dict):
+            raise ApiError('new_tunnel must give the name of the new tunnel and its Cloudflare account')
+        _reject_unknown(wanted, {'name', 'account'}, 'new tunnel')
+        if 'tunnel' in out:
+            raise ApiError('Choose a tunnel or a new one, not both')
+        out['new_tunnel'] = {'name': _tunnel(wanted.get('name'), 'new tunnel name'), 'account': _account(wanted.get('account'))}
     if src.get('entrypoint') not in (None, ''):
         out['entrypoint'] = _entrypoint(src['entrypoint'])
     return out
@@ -1259,20 +1267,55 @@ def tunnels_default(ident):
     return _sync('tunnels.default', {'id': _tunnel(ident, 'id')})
 
 
+def _server_link_yes(src, args):
+    """`confirm_server_link: true` is the clear yes to stop, restart or delete the tunnel that carries the server's link."""
+    if 'confirm_server_link' in src:
+        args['confirm_server_link'] = _bool(src['confirm_server_link'], 'confirm_server_link')
+    return args
+
+
 @bp.route('/tunnels/<ident>/action', methods=['POST'])
 def tunnels_action(ident):
+    """A job, so that it finishes on the server even when restarting the tunnel cuts this very connection."""
     src = _body()
-    _reject_unknown(src, {'action'}, 'tunnel action')
+    _reject_unknown(src, {'action', 'confirm_server_link'}, 'tunnel action')
     if src.get('action') not in TUNNEL_ACTIONS:
         raise ApiError('action must be start, stop or restart')
-    return _sync('tunnels.action', {'id': _tunnel(ident, 'id'), 'action': src['action']}, timeout=150)
+    args = _server_link_yes(src, {'id': _tunnel(ident, 'id'), 'action': src['action']})
+    return _job_accepted(start_job('tunnels.action', args['id'], args, lock='system:cloudflare'), 'tunnels.action', args['id'])
+
+
+@bp.route('/tunnels/<ident>/impact', methods=['GET'])
+def tunnels_impact(ident):
+    return _sync('tunnels.impact', {'id': _tunnel(ident, 'id')})
+
+
+@bp.route('/tunnels/<ident>/server', methods=['POST'])
+def tunnels_server(ident):
+    """Make this the server tunnel: the server address (and, on the Monitor's own server, the Monitor) move onto it."""
+    src = _body()
+    _reject_unknown(src, set(), 'server tunnel')
+    args = {'id': _tunnel(ident, 'id')}
+    return _job_accepted(start_job('tunnels.server', args['id'], args, lock='system:cloudflare'), 'tunnels.server', args['id'])
+
+
+@bp.route('/tunnels/<ident>/move', methods=['POST'])
+def tunnels_move(ident):
+    """Move routes to another tunnel: the new one is working before the old one lets go. The result says how to move them back."""
+    src = _body()
+    _reject_unknown(src, {'to', 'hostnames'}, 'route move')
+    hosts = src.get('hostnames')
+    if not isinstance(hosts, list) or not hosts or len(hosts) > 200:
+        raise ApiError('hostnames must list the routes to move')
+    args = {'from': _tunnel(ident, 'id'), 'to': _tunnel(src.get('to'), 'to'), 'hostnames': [_host(h) for h in hosts]}
+    return _job_accepted(start_job('tunnels.routes.move', args['from'], args, lock='system:cloudflare'), 'tunnels.routes.move', args['from'])
 
 
 @bp.route('/tunnels/<ident>', methods=['DELETE'])
 def tunnels_delete(ident):
     src = _body()
-    _reject_unknown(src, {'confirm'}, 'tunnel delete')
-    args = {'id': _tunnel(ident, 'id'), 'confirm': _tunnel(src.get('confirm'), 'confirm')}
+    _reject_unknown(src, {'confirm', 'confirm_server_link'}, 'tunnel delete')
+    args = _server_link_yes(src, {'id': _tunnel(ident, 'id'), 'confirm': _tunnel(src.get('confirm'), 'confirm')})
     return _job_accepted(start_job('tunnels.delete', args['id'], args, lock='system:cloudflare'), 'tunnels.delete', args['id'])
 
 

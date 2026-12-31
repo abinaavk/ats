@@ -61,10 +61,15 @@ including the tunnel in Cloudflare.
 | `tunnels.rename {id, name}` | rename it here and, with an account, in Cloudflare |
 | `tunnels.account {id, account}` | say which added account a tunnel belongs to (checked with Cloudflare first); `null` takes it off one ATS did not create |
 | `tunnels.default {id}` | the tunnel new services use; existing services stay where they are |
-| `tunnels.action {id, action}` | start, stop or restart its unit |
-| `tunnels.delete {id, confirm}` | refused while a service uses it or while it is the default of several |
+| `tunnels.action {id, action, confirm_server_link?}` | start, stop or restart its unit |
+| `tunnels.delete {id, confirm, confirm_server_link?}` | refused while a service uses it or while it is the default of several |
+| `tunnels.impact {id}` | what goes offline while it is down: services, other routes, the server address, the Monitor |
+| `tunnels.server {id}` | make it the server tunnel and move the server link onto it (see below); answers `undo` |
+| `tunnels.routes.move {from, to, hostnames}` | move routes from one tunnel to another; answers `moved`, `kept`, `warnings`, `undo` |
+| `tunnels.discover` | cloudflared units and config files on this server that are not in the list (also in `tunnels.list` as `found`) |
 | `cloudflare.accounts.list/check/add/update/refresh/remove` | Cloudflare accounts and their tokens |
 | `services.deploy {…, tunnel}` / `services.config.set {name, tunnel}` | choose or change a service's tunnel |
+| `services.deploy {…, new_tunnel: {name, account}}` | make a tunnel for this service while deploying it (deleted again if the deploy fails); others can use it later |
 | `cloudflare.status/sync/restart/config.*  {tunnel}` | the existing route panel and config editor, for one tunnel |
 
 Moving a service to another tunnel adds its route to the new tunnel, points its DNS record there (only a record that pointed at
@@ -77,3 +82,31 @@ route, so the site stays up; the answer's `warnings` say where to point the reco
 
 Deleting a tunnel ATS created stops it, removes its unit, config and credentials and the DNS records that point at it, and deletes
 it in Cloudflare. Deleting one ATS did not create only removes it from the list.
+
+## The server link
+
+A joined server reaches its Monitor over a connection it opens itself; that needs no tunnel on the server. Two routes do depend on
+a tunnel, and every deploy, port or domain change restarts the tunnel that holds them:
+
+- this server's own address (`ats_address.py`, port 9997), the Monitor's second way in;
+- on the server that runs the Monitor, the Monitor's own hostname (port 9998). Every server's connection goes there, so a restart of
+  that tunnel briefly cuts all of them off. (Servers try again at least every 15 seconds.)
+
+The **server tunnel** (`server_tunnel` in config.yml; the default tunnel until one is chosen) is the tunnel for these routes. Choose a
+tunnel of their own with `tunnels.server` and apps (which go to the default tunnel, or the one picked when deploying) never restart it.
+`tunnels.list` marks what each tunnel carries in `server_link`, and stopping, restarting or deleting a tunnel that carries any of it
+is refused unless `confirm_server_link: true` is sent.
+
+## Moving routes without going dark
+
+`tunnels.routes.move` (and `tunnels.server`) adds every route to the new tunnel first, points its DNS record at the new tunnel, checks
+that Cloudflare answers for it through the new tunnel (up to 45 seconds; `ATS_TUNNEL_PROBE=off` skips the check), and only then removes
+it from the old tunnel. A route whose record ATS cannot change, or that does not answer, stays on the old tunnel and is said in
+`warnings`. Running the same move again after it was cut off finishes it. `undo` holds the arguments that move the routes back.
+
+## Tunnels made outside ATS
+
+`found` in `tunnels.list` lists cloudflared systemd units and config files (in /etc/cloudflared, ~/.cloudflared of root and users) that
+are not in the list yet. Add one with `tunnels.adopt` to see its routes and start, stop or restart it here; ATS changes nothing else in
+it, and deleting it only removes it from the list. A tunnel run with `--token` is managed in the Cloudflare dashboard: it is shown
+with `remote: true`, and its token is never read or shown.

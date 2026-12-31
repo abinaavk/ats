@@ -133,7 +133,7 @@ def logrotate(a, s):
 
 
 STEP_TITLES = {
-    'clone': 'Getting the code', 'deps': 'Installing dependencies', 'build': 'Building the Docker image', 'unit': 'Writing the systemd unit',
+    'tunnel': 'Making its own tunnel', 'clone': 'Getting the code', 'deps': 'Installing dependencies', 'build': 'Building the Docker image', 'unit': 'Writing the systemd unit',
     'cloudflare': 'Adding the Cloudflare route', 'start': 'Starting the service', 'health': 'Checking that the service is healthy',
     'backup': 'Backing up', 'stop': 'Stopping the service', 'disable': 'Disabling at boot', 'container': 'Removing the container and image',
     'files': 'Deleting service files', 'backups': 'Deleting backups', 'record': 'Removing the service from ATS', 'reload': 'Reloading systemd',
@@ -347,24 +347,38 @@ def deploy(a, args):
     with global_lock(a), a.service_lock(name):
         if a.db.query('SELECT id FROM services WHERE name=?', (name,), fetch_one=True):
             raise a.ServiceOpError('Service already exists', 'conflict')
-        s = validate(a, args)
+        wanted_tunnel = new_tunnel_args(a, args)
+        s = validate(a, {k: v for k, v in args.items() if k != 'new_tunnel'})
         if hasattr(a, 'ensure_unit_name_free'):
             try:
                 a.ensure_unit_name_free(name)
             except ValueError as exc:
                 raise a.ServiceOpError(str(exc), 'conflict') from None
-        cf = cf_for(a, s)
-        if not s['tunnel'] and not os.path.isfile(cf.config_path):
+        cf = cf_for(a, s) if wanted_tunnel is None else None
+        if wanted_tunnel is not None:
+            import ats_tunnels
+            try:
+                ats_tunnels.ensure_hostname_free(a, s['domain'], None)
+            except ValueError as exc:
+                raise a.ServiceOpError(str(exc), 'conflict') from None
+        elif not s['tunnel'] and not os.path.isfile(cf.config_path):
             # Without this the clone and the install would run for minutes first, only to fail at the route.
             raise a.ServiceOpError('This server has no Cloudflare tunnel yet, so the site could not be reached. Set one up first (Monitor: Settings > '
                                    'This server > Tunnels, or run sudo python3 app.py and choose T).', 'conflict')
-        hostname_free(a, s, cf)
+        if cf is not None:
+            hostname_free(a, s, cf)
         directory, database = paths(a, s)
         log_path = os.path.join(getattr(a, 'LOGROTATE_DIR', '/etc/logrotate.d'), 'ats-' + name)
         locations = [directory, database, a._unit_path(name), log_path]
         if any(os.path.lexists(path) for path in locations):
             raise a.ServiceOpError('A service path already exists; resolve it before deploying', 'conflict')
         route_created = False
+        made_tunnel = None
+        if wanted_tunnel is not None:
+            # A tunnel of its own for this service, made last of all checks: a deploy that fails from here on deletes it again.
+            made_tunnel = step(a, 'tunnel', lambda: own_tunnel(a, wanted_tunnel))
+            s['tunnel'] = made_tunnel['id']
+            cf = cf_for(a, s)
         import ats_operations as ops
         record = ops.begin(a, s, 'deploy')
         a.audit_log('DEPLOY_START', name, {'runtime': s['runtime']})
@@ -433,10 +447,56 @@ def deploy(a, args):
                     try: a.run_root(command)
                     except Exception: pass
             a.run_root(['systemctl','daemon-reload'])
+            if made_tunnel:
+                drop_own_tunnel(a, made_tunnel)
             a.audit_log('DEPLOY_FAILED', name, {'error': a.redact_repo_url(str(error))})
             if evidence:
                 raise error from None
             raise
+
+
+def new_tunnel_args(a, args):
+    """`new_tunnel: {name, account}` in a deploy: make a tunnel for this service. None when it is not asked for."""
+    wanted = args.get('new_tunnel')
+    if wanted is None:
+        return None
+    if args.get('tunnel'):
+        raise a.ServiceOpError('Choose a tunnel or a new one, not both', 'validation')
+    if not isinstance(wanted, dict) or set(wanted) - {'name', 'account'} or not isinstance(wanted.get('name'), str) \
+            or not isinstance(wanted.get('account'), str):
+        raise a.ServiceOpError('new_tunnel must give the name of the new tunnel and the Cloudflare account it is made in', 'validation')
+    import ats_tunnels
+    try:
+        name = ats_tunnels._name(wanted['name'])
+        cfg = a._ats_load_config_file()
+        if not any(x['id'] == wanted['account'] for x in ats_tunnels.accounts(cfg)):
+            raise ats_tunnels.TunnelError('Choose one of the Cloudflare accounts added here', 'validation')
+        if any(t['name'].lower() == name.lower() for t in ats_tunnels.tunnels(a, cfg)):
+            raise ats_tunnels.TunnelError('This server already has a tunnel named %s; choose it instead, or another name' % name, 'conflict')
+        if not ats_tunnels.cloudflared_binary():
+            raise ats_tunnels.TunnelError('cloudflared is not installed on this server, so no tunnel can be made here yet', 'unsupported')
+    except ats_tunnels.TunnelError as error:
+        raise a.ServiceOpError(str(error), error.code) from None
+    return {'name': name, 'account': wanted['account']}
+
+
+def own_tunnel(a, wanted):
+    import ats_tunnels
+    try:
+        return ats_tunnels.create(a, {'name': wanted['name'], 'account': wanted['account'], 'default': False})
+    except ats_tunnels.TunnelError as error:
+        raise a.ServiceOpError('The new tunnel could not be made: ' + str(error), error.code) from None
+
+
+def drop_own_tunnel(a, made):
+    """Delete the tunnel a failed deploy made for itself. Never raises: a leftover tunnel is listed in Tunnels, where it can be deleted."""
+    import ats_tunnels
+    try:
+        result = ats_tunnels.delete(a, {'id': made['id'], 'confirm': made['name']})
+        for warning in result.get('warnings') or []:
+            log(a, warning, 'warn')
+    except Exception as error:
+        log(a, 'The tunnel %s made for this deploy is still there (%s). Delete it in Tunnels.' % (made['name'], str(error)[:160]), 'warn')
 
 
 def note_data(a, name):

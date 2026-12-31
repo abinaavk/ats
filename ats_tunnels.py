@@ -45,7 +45,8 @@ TUNNEL_NEED = 'Account > Cloudflare Tunnel > Edit for the account (and Zone > Zo
 ACTIONS = ('start', 'stop', 'restart')
 OPS = {'cloudflare.accounts.list', 'cloudflare.accounts.check', 'cloudflare.accounts.add', 'cloudflare.accounts.update',
        'cloudflare.accounts.remove', 'cloudflare.accounts.refresh', 'tunnels.list', 'tunnels.get', 'tunnels.create',
-       'tunnels.adopt', 'tunnels.rename', 'tunnels.default', 'tunnels.action', 'tunnels.delete', 'tunnels.setup', 'tunnels.account'}
+       'tunnels.adopt', 'tunnels.rename', 'tunnels.default', 'tunnels.action', 'tunnels.delete', 'tunnels.setup', 'tunnels.account',
+       'tunnels.impact', 'tunnels.server', 'tunnels.routes.move', 'tunnels.discover'}
 
 
 class TunnelError(Exception):
@@ -264,7 +265,8 @@ def services_on(a, ident, default):
     import ats_cluster
     address = ats_address.current(ats_cluster.Store())   # and so is this server's own
     if address:
-        rows.append({'name': 'this server (ATS)', 'domain': address, 'tunnel': None})
+        import ats_tunnel_links
+        rows.append({'name': 'this server (ATS)', 'domain': address, 'tunnel': ats_tunnel_links.address_tunnel(a, address)})
     return [r for r in rows if (r['tunnel'] or default) == ident]
 
 
@@ -370,6 +372,13 @@ def view(a, t, cfg, default, with_status=False):
            'account_missing': bool(t.get('account')) and acct is None,
            'routes': [{'hostname': r.get('hostname'), 'service': r.get('service'), 'owner': services.get(r.get('hostname'))} for r in routes if r.get('hostname')],
            'services': sorted(services.values())}
+    import ats_tunnel_links
+    link = ats_tunnel_links.carries(a, t['id'])
+    out['server_link'] = {'server_tunnel': t['id'] == ats_tunnel_links.server_tunnel_id(a, cfg), 'server_address': link['server'],
+                          'monitor': link['monitor']}
+    for route in out['routes']:
+        if route['hostname'] in link['monitor']:
+            route['owner'] = 'the Monitor (this server)'
     if with_status and acct and acct.get('token') and UUID_RE.fullmatch(t['id']):
         try:
             out['cloud'] = cloud_status(acct['token'], acct['account_id'], t['id'])
@@ -382,7 +391,14 @@ def listing(a, with_status=False):
     cfg = a._ats_load_config_file()
     listed = tunnels(a, cfg)
     default = default_id(a, cfg, listed)
-    return {'tunnels': [view(a, t, cfg, default, with_status) for t in listed], 'default': default,
+    import ats_tunnel_links
+    try:
+        found = ats_tunnel_links.discover(a)
+    except Exception as error:                            # an odd file somewhere must not hide the tunnels that are listed
+        a.logger.warning('Looking for other tunnels failed: %s', error)
+        found = []
+    return {'tunnels': [view(a, t, cfg, default, with_status) for t in listed], 'default': default, 'found': found,
+            'server_tunnel': ats_tunnel_links.server_tunnel_id(a, cfg) if listed else None,
             'accounts': [_public_account(a, x, listed) for x in accounts(cfg)],
             'cloudflared': bool(cloudflared_binary()), 'setup_needed': not listed,
             'legacy_dns_token': bool(cfg.get('cloudflare_api_token'))}
@@ -745,6 +761,9 @@ def action(a, args):
         raise TunnelError('action must be start, stop or restart')
     if act != 'restart':
         not_shared(t, 'Take this server out of rotation or put it back')
+    if act != 'start':
+        import ats_tunnel_links
+        ats_tunnel_links.guard(a, t, act, args)
     if act == 'restart':
         a.restart_cloudflared_resilient(service_name=t['service'])
     elif act == 'start':
@@ -772,6 +791,8 @@ def delete(a, args):
                           % (t['name'], ', '.join(using)), 'conflict')
     if t['id'] == default and len(listed) > 1:
         raise TunnelError('%s is the default tunnel. Make another tunnel the default first.' % t['name'], 'conflict')
+    import ats_tunnel_links
+    ats_tunnel_links.guard(a, t, 'delete', args)
     warnings = []
     account = next((x for x in listed_accounts if x['id'] == t.get('account')), None)
     if t.get('created_by_ats'):
@@ -823,6 +844,10 @@ def delete(a, args):
                         'Cloudflare tunnel are unchanged.')
     listed = [x for x in listed if x['id'] != t['id']]
     _save(a, cfg, listed_accounts, listed, listed[0]['id'] if t['id'] == default and listed else None)
+    cfg = a._ats_load_config_file()
+    if cfg.get('server_tunnel') == t['id']:
+        cfg.pop('server_tunnel')
+        a._ats_save_config_file(cfg)
     a.audit_log('TUNNEL_DELETED', 'SYSTEM', {'tunnel': t['id'], 'created_by_ats': bool(t.get('created_by_ats'))})
     return {'deleted': t['id'], 'name': t['name'], 'warnings': warnings}
 
@@ -841,6 +866,9 @@ def setup(a, args):
 
 
 def run(a, op, args):
+    import ats_tunnel_links
+    if op in ats_tunnel_links.LINK_OPS:
+        return ats_tunnel_links.run(a, op, args)
     try:
         if op == 'tunnels.list':
             return listing(a, args.get('status') is True)

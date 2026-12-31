@@ -51,7 +51,8 @@ def change(a, store, host):
         if any(service.rstrip('/') not in ours for _, service in ats_tunnels.routed_by(a, host)):
             raise AddressError(f'{host} is already used by something else in the tunnel. Choose another address.')
         try:
-            if ats_tunnels.manager(a).add_route(host, PORT) is None:
+            import ats_tunnel_links
+            if ats_tunnel_links.server_manager(a).add_route(host, PORT) is None:
                 notes.append(f'Add the DNS record for {host} yourself (a CNAME to the tunnel): no Cloudflare token is saved here.')
         except AddressError:
             raise
@@ -61,7 +62,8 @@ def change(a, store, host):
         db.execute('UPDATE node SET domain=? WHERE id=?', ('https://' + host if host else None, node['id']))
     if before and before != host:
         try:
-            warning = ats_tunnels.manager(a).remove_route(before)
+            import ats_tunnel_links
+            warning = ats_tunnels.manager(a, ats_tunnel_links.address_tunnel(a, before)).remove_route(before)
         except Exception as error:
             warning = f'The old address {before} is still in the tunnel: ' + str(error).strip().splitlines()[0][:160]
         if warning:
