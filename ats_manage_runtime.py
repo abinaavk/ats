@@ -17,6 +17,7 @@ import time
 
 import ats_github
 import ats_old_receiver
+import ats_turn
 
 
 def row(a, name):
@@ -240,10 +241,12 @@ def global_lock(a):
     # Domain/port uniqueness and Cloudflare writes must be serialized across services.
     with open(os.path.join(a.ATS_HOME, 'manage.lock'), 'a') as lock:
         os.chmod(lock.name, 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise a.ServiceBusyError('Another deployment or configuration change is running')
+        def take():
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise a.ServiceBusyError('Another deployment or configuration change is running') from None
+        ats_turn.wait(take, a.ServiceBusyError, getattr(a, 'api_log', None))
         yield
 
 

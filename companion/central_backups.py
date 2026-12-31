@@ -36,6 +36,7 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request
 
 import cluster_support
+import outbox
 import security
 
 bp = Blueprint('central_backups', __name__, url_prefix='/api/central-backups')
@@ -143,7 +144,7 @@ def _record(store, server_id, service, mode, state, filename=None, size=None, me
 
 # ── talking to a server ─────────────────────────────────────────────────────
 def _call(server, method, path, body=None, timeout=None):
-    reply = cluster_support.remote(server, {'kind': 'http', 'method': method, 'path': path, 'body': body}, timeout=timeout)
+    reply = outbox.call(server, method, path, body, timeout)
     data = reply.get('body') if isinstance(reply, dict) else None
     status = reply.get('status') if isinstance(reply, dict) else None
     if not isinstance(data, dict) or status not in (200, 202) or data.get('ok') is False:

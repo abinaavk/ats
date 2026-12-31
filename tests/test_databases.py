@@ -309,6 +309,10 @@ class Databases(DatabaseCase):
             self.assertIn('Before=cricket.service', stream.read())
         self.assertIn('cricket', self.refused('conflict', 'delete', name='scores', confirm='scores'))
         self.refused('conflict', 'link', name='scores', service='cricket')
+        self.op('rename', name='scores', new_name='results')                   # the list of where services keep their data follows
+        import ats_datamap
+        self.assertEqual([(s['service'], s['database']) for s in ats_datamap.overview(self.a) if s['service'] == 'cricket'], [('cricket', 'results')])
+        self.op('rename', name='results', new_name='scores')
         self.op('unlink', name='scores', service='cricket')
         self.assertNotIn('DATABASE_URL', ats_api.read_env(self.a, ats_manage_runtime.row(self.a, 'cricket')))
         with self.assertRaises(pg.PgError):

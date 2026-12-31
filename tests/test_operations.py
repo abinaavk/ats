@@ -44,6 +44,34 @@ class OperationsTests(unittest.TestCase):
         ops.set_config(self.a, {'name': 'demo', 'backup_enabled': False})
         self.assertIsNone(ops.get(self.a, {'name': 'demo'})['schedule']['next_backup'])
 
+    def test_the_nightly_backup_has_a_next_run_and_a_last_backup(self):
+        # The page said "Next run: never, last backup: none" for every service, though each is backed up every night.
+        name = {'name': 'demo'}
+        schedule = ops.get(self.a, name)['schedule']
+        midnight = time.localtime(schedule['next_backup'])
+        self.assertEqual((midnight.tm_hour, midnight.tm_min), (0, 0))
+        self.assertTrue(0 < schedule['next_backup'] - time.time() <= 25 * 3600)
+        self.assertIsNone(schedule['last_backup'])
+        (Path(self.host.env.storage) / 'database' / 'demo' / 'db.sqlite').write_text('rows')
+        ats_api.backup_create(self.a, name)
+        self.assertLess(abs(ops.get(self.a, name)['schedule']['last_backup'] - time.time()), 120)
+        ops.set_config(self.a, dict(name, backup_enabled=False, nightly=False))
+        self.assertIsNone(ops.get(self.a, name)['schedule']['next_backup'])
+
+    def test_files_beside_the_code_are_not_changes_to_it(self):
+        # ATS's own venv, logs and settings lie in the service's folder, so every service was said to have uncommitted changes.
+        folder = Path(runtime.paths(self.a, self.s)[0])
+        def git(argv, cwd=None, **_):
+            r = subprocess.run(['/usr/bin/git', '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', *argv[1:]], cwd=cwd, text=True, capture_output=True)
+            return r.returncode, r.stdout, r.stderr
+        git(['git', 'init', '-b', 'main'], folder); (folder / 'code.txt').write_text('first')
+        git(['git', 'add', 'code.txt'], folder); git(['git', 'commit', '-m', 'first'], folder)
+        with mock.patch.object(self.a, 'run_as_gaia', side_effect=git):
+            self.assertTrue((folder / 'venv').exists() or (folder / 'logs').exists())
+            self.assertFalse(ats_api.detail(self.a, self.s)['git']['dirty'])
+            (folder / 'code.txt').write_text('second')
+            self.assertTrue(ats_api.detail(self.a, self.s)['git']['dirty'])
+
     def test_a_health_check_keeps_the_nightly_backup_until_backups_are_decided(self):
         name = {'name': 'demo'}
         ops.set_config(self.a, dict(name, health_enabled=True))
