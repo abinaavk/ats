@@ -93,7 +93,8 @@ def stop(n):
             if not pid(n): break
             time.sleep(.05)
         else: os.killpg(p, signal.SIGKILL)
-    if os.path.exists(pidfile(n)): os.unlink(pidfile(n))
+    try: os.unlink(pidfile(n))
+    except FileNotFoundError: pass                              # stopped by two at the same moment, which systemd allows too
 def start(n):
     if pid(n): return
     if os.path.exists(state + '/refuse_' + n): sys.exit('refused by the test')
