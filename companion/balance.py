@@ -552,7 +552,7 @@ def _state_of(g, sid):
     if s['state'] == 'adding':
         return 'working', 'Being set up'
     if s['state'] == 'removing' or g['state'] == 'stopping':
-        return 'working', 'Being removed'
+        return ('working', 'Being removed') if sid != g['main'] else ('working', 'Serves the site alone')       # its copies go, it stays
     if s['state'] in ('failed', 'failed_removal'):
         return 'bad', 'Not set up' if s['state'] == 'failed' else 'Not removed'
     if s.get('updating'):
