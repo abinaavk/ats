@@ -88,7 +88,7 @@ def poll():
     request.max_content_length = MAX_POLL_BODY
     raw = request.get_data(cache=False)
     try:
-        _, server = store.agent_authenticate(POLL_PATH, raw, _headers())
+        _, server = store.agent_authenticate(POLL_PATH, raw, _headers(), paused=True)
     except PermissionError:
         return jsonify(ok=False, error='unauthorized', server_time=int(time.time())), 401
     if request.headers.get('X-ATS-Monitor') != node['id']:
@@ -100,7 +100,7 @@ def poll():
     if not isinstance(data, dict):
         return jsonify(ok=False), 400
     store.agent_exchange(server['id'], data.get('results'), data.get('protocol'))
-    if 'address' in data and data['address'] != server['domain']:
+    if 'address' in data and data['address'] != server['domain'] and server['connected']:
         store.agent_address(server['id'], data['address'])        # changed on the server ("server address")
     deadline = time.time() + (HOLD if data.get('wait') else 0)
     pause = 0.05

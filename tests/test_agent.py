@@ -120,6 +120,29 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.monitor.results[0]['status'], 200)
         self.assertEqual(self.monitor.results[0]['reply'], {'ok': True, 'server_id': sid, 'data': {'pong': 7}})
 
+    def test_the_answer_to_a_request_that_changes_the_key_reaches_a_monitor_that_still_has_the_old_one(self):
+        # "Rotate key" and "Revoke" from a server's card: the answer used to be signed with the new key, which the Monitor learns only from
+        # that answer. It was refused, and the server was cut off until someone joined it again by hand.
+        self.joined()
+        sid, old = self.store.node()['id'], self.store.node()['secret']
+        agent = ats_agent.Agent(self.store)
+        for kind in ('rotate', 'revoke'):
+            self.monitor.results.clear()
+            rid = self.monitor.send(sid, {'kind': kind})
+            agent.spawn(agent._poll([], False))
+            deadline = time.time() + 5
+            while not self.monitor.results and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([(r['id'], r['status']) for r in self.monitor.results], [(rid, 200)], kind)
+            if kind == 'rotate':
+                fresh = self.monitor.results[0]['reply']['data']['secret']
+                self.assertTrue(fresh == self.store.node()['secret'] != old)
+                self.assertEqual(agent._poll([], False), [])                       # the Monitor has not saved it yet: still in touch
+                self.monitor.servers[sid]['secret'] = fresh
+                self.assertEqual(agent._poll([], False), [])
+        with self.assertRaisesRegex(ats_agent.AgentError, 'rejected this server'):  # revoked: the old key is gone for good
+            agent._poll([], False)
+
     def test_a_request_signed_with_another_key_or_replayed_is_refused_without_running(self):
         self.joined()
         sid = self.store.node()['id']

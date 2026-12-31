@@ -759,6 +759,18 @@ def alerts_test():
 
 
 # ── registry backups ────────────────────────────────────────────────────────
+def _restore_command(store):
+    """How to put a backup back, for the kind of installation this is."""
+    if store.node()['role'] != 'monitor':
+        return 'sudo python3 app.py server restore --input FILE'
+    start = 'docker compose exec monitor python docker/start.py' if os.path.exists('/.dockerenv') else f"sudo -u ats-monitor MONITOR_CONTROL_DB={store.path} python3 monitor_cli.py"
+    return f'{start} restore --input {backups_folder(store)}/FILE'
+
+
+def backups_folder(store):
+    return ats('ats_registry_backup').directory(store, False)
+
+
 @bp.get('/api/registry-backup')
 @guarded
 def backup_status():
@@ -766,7 +778,7 @@ def backup_status():
     backups = ats('ats_registry_backup')
     offsite = backups.offsite_status(store) if hasattr(backups, 'offsite_status') else {}
     destinations = [x['name'] for x in store.servers() if not x['local'] and x['paired'] and x['connected']]
-    return jsonify(status=backups.status(store), items=backups.listing(store)[:10], directory=str(backups.directory(store, False)),
+    return jsonify(status=backups.status(store), items=backups.listing(store)[:10], directory=str(backups.directory(store, False)), restore=_restore_command(store),
                    offsite=list(offsite.values()), destinations=destinations,
                    passphrase_configured=bool(os.environ.get('ATS_REGISTRY_BACKUP_PASSPHRASE_FILE')))
 

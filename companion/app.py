@@ -194,11 +194,17 @@ def table_exists(table_name):
     res = dbq("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,), fetch_one=True)
     return bool(res)
 
-def systemd_active(name):
+def systemd_state(name):
+    """What systemd says of a unit: active, inactive (stopped on purpose, or never started), failed, activating…; '' when it does not answer."""
     try:
-        r = subprocess.run(['systemctl', 'is-active', '--quiet', name], timeout=1)
-        return r.returncode == 0
-    except: return False
+        r = subprocess.run(['systemctl', 'is-active', name], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip().split('\n')[0]
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def systemd_active(name):
+    return systemd_state(name) == 'active'
 
 _NAIVE_LOCAL = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$')
 _LOG_STAMP = re.compile(r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:[,.]\d+)?\s')
@@ -248,11 +254,25 @@ def host_cpu_percent():
     _cpu_seen.update(at=now, value=value)
     return value
 
-def _ping(host):
-    """False, never a 500, when ping is missing (minimal servers) or hangs on DNS."""
+def _internet():
+    """Can this server reach the internet? A ping answers fastest. Where ping is missing (minimal servers, containers) or blocked,
+    a connection to the same address on port 443 decides, so that alone never reads as "no internet"."""
     try:
-        return subprocess.run(['ping', '-c', '1', '-W', '1', host], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+        if subprocess.run(['ping', '-c', '1', '-W', '1', '1.1.1.1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0:
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        with socket.create_connection(('1.1.1.1', 443), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def _dns():
+    """Does this server resolve names? Asked in a process of its own, because a lookup cannot be given a time limit here."""
+    try:
+        return subprocess.run(['getent', 'hosts', 'github.com'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -268,21 +288,61 @@ def disk_info_linux(path):
     except: return None
 
 _cache = {}
+HEADLESS = os.environ.get('ATS_MONITOR_HEADLESS') == '1'
+
+
+def _kept():
+    """On a server that joined a Monitor every request runs in a process of its own (remote_host.py), so what is remembered
+    between two of them is in a file, beside the jobs."""
+    return os.path.join(manage_api.jobs_dir(), '.host-checks.json')
+
 
 def cached(key, seconds, compute):
-    """Slow host checks (pings, the database integrity check) run at most every `seconds`, not on every 5-second poll."""
+    """Slow host checks (the network, the database integrity check) run at most every `seconds`, not on every 5-second poll."""
     now = datetime.datetime.now().timestamp()
-    hit = _cache.get(key)
-    if hit and now - hit[0] < seconds:
+    kept = _cache
+    if HEADLESS:
+        try:
+            with open(_kept()) as stream:
+                kept = json.load(stream)
+        except Exception:
+            kept = {}
+    hit = kept.get(key) if isinstance(kept, dict) else None
+    if isinstance(hit, (list, tuple)) and len(hit) == 2 and isinstance(hit[0], (int, float)) and 0 <= now - hit[0] < seconds:
         return hit[1]
     value = compute()
-    _cache[key] = (now, value)
+    if not HEADLESS:
+        _cache[key] = (now, value)
+        return value
+    try:
+        path = _kept()
+        temporary = f'{path}.{os.getpid()}'
+        with open(temporary, 'w') as stream:
+            json.dump(dict(kept if isinstance(kept, dict) else {}, **{key: [now, value]}), stream)
+        os.replace(temporary, path)
+    except Exception:
+        pass                                                   # a convenience: without it the check only runs again
     return value
+
 
 def _network_checks():
     with ThreadPoolExecutor(max_workers=2) as pool:            # in parallel: the page waits for one timeout, not two
-        internet, dns = pool.map(_ping, ['1.1.1.1', 'github.com'])
-    return internet, dns
+        internet, dns = pool.submit(_internet), pool.submit(_dns)
+        return internet.result(), dns.result()
+
+
+def host_tunnels():
+    """This server's Cloudflare tunnels and whether each runs. [] when it has none."""
+    listed = ats_config.tunnels()
+    if listed is None:
+        # ATS's settings are private to root and this Monitor is not: every cloudflared service there is on this machine.
+        try:
+            r = subprocess.run(['systemctl', 'list-unit-files', 'cloudflared*.service', '--no-legend', '--no-pager'], capture_output=True, text=True, timeout=5)
+            listed = [{'name': n, 'service': n} for n in (line.split()[0].removesuffix('.service') for line in r.stdout.splitlines() if line.split())
+                      if not n.endswith(('@', '-update'))]
+        except (OSError, subprocess.SubprocessError):
+            listed = []
+    return [{'name': t['name'], 'active': systemd_active(t['service'])} for t in listed]
 
 _PSEUDO_FS = {'tmpfs', 'devtmpfs', 'squashfs', 'overlay', 'proc', 'sysfs', 'cgroup', 'cgroup2', 'autofs', 'devpts', 'mqueue',
               'debugfs', 'tracefs', 'securityfs', 'pstore', 'bpf', 'fusectl', 'configfs', 'hugetlbfs', 'ramfs', 'nsfs', 'efivarfs'}
@@ -377,9 +437,11 @@ def host_snapshot():
     except Exception: uptime = "N/A"
     network = cached('network', 30, _network_checks)
     smart_supported, smart = host_smart()
+    tunnels = host_tunnels()
     snapshot = {'cpu': cpu, 'ram': ram, 'swap': swap, 'load': load, 'uptime': uptime, 'cores': cores,
             'disk_root': disk_info_linux('/'), 'disk_storage': disk_info_linux(ats_config.storage_root()), 'disks': host_disks(), 'mounts': host_mounts(), 'cpu_temp': host_cpu_temp(),
-            'internet': network[0], 'dns': network[1], 'cloudflare': systemd_active('cloudflared')}
+            'internet': network[0], 'dns': network[1], 'tunnels': tunnels,
+            'cloudflare': all(t['active'] for t in tunnels) if tunnels else None}          # None: no tunnel here, so nothing is broken
     if smart_supported:
         snapshot['smart'] = smart
     return snapshot
@@ -395,8 +457,9 @@ def api_overview():
     svcs = dbq('SELECT * FROM services ORDER BY name', fetch_all=True) or []
     svc_list = []
     for s in svcs:
+        state = systemd_state(s['name'])
         svc_list.append({
-            'name': s['name'], 'port': s['port'], 'status': 'online' if systemd_active(s['name']) else 'offline',
+            'name': s['name'], 'port': s['port'], 'status': 'online' if state == 'active' else 'offline', 'state': state,
             'runtime': s.get('runtime', 'python'), 'domain': s.get('domain', 'localhost')
         })
 
@@ -538,7 +601,7 @@ def api_stats():
             'total_deployments': total_deploys,
             'deployment_success_rate': round(total_success / total_deploys * 100, 1) if total_deploys > 0 else 0,
             'total_backups': total_backups,
-            'active_workers': sum(s.get('workers', 0) for s in svcs if s.get('workers'))
+            'active_workers': sum(s['workers'] or 0 for s in out if s['status'] == 'online')
         }
     })
 

@@ -1022,9 +1022,9 @@ def acquire_lock():
         print(f"{C_RED}CRITICAL: cannot use the ATS lock file {LOCK_FILE}: {exc.strerror or exc}{C_RESET}")
         sys.exit(1)
 
-def run_as_gaia(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300, capture: bool = False):
+def run_as_gaia(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300, capture: bool = False, quiet: bool = False):
     """
-    Execute command as the configured SERVICE_USER.
+    Execute command as the configured SERVICE_USER. `quiet`: a question whose "no" is a normal answer; it is not logged.
 
     Output is always captured internally (previously discarded to DEVNULL
     when capture=False), so that on failure the real stderr/stdout is
@@ -1037,7 +1037,8 @@ def run_as_gaia(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300, c
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     # git reaches github.com through gh when the service user is logged in to it (ats_github); other commands are unchanged
     full_cmd = ["sudo", "-u", SERVICE_USER] + ats_github.wrap(cmd, SERVICE_USER)
-    logger.info(f"EXEC(GAIA): {redact_repo_url(' '.join(cmd))}")
+    if not quiet:
+        logger.info(f"EXEC(GAIA): {redact_repo_url(' '.join(cmd))}")
 
     try:
         result = subprocess.run(
@@ -1049,7 +1050,8 @@ def run_as_gaia(cmd: List[str], cwd: Optional[str] = None, timeout: int = 300, c
             stderr_tail = (result.stderr or "").strip()[-1000:]
             stdout_tail = (result.stdout or "").strip()[-500:]
             detail = stderr_tail or stdout_tail or "(command produced no output)"
-            logger.error(f"Command failed: {' '.join(cmd)}\n{detail}")
+            if not quiet:
+                logger.error(f"Command failed: {' '.join(cmd)}\n{detail}")
             if capture:
                 return result.returncode, result.stdout, result.stderr
             raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{detail}")

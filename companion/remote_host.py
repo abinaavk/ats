@@ -23,12 +23,17 @@ def dispatch(value):
     if u.scheme or u.netloc or u.fragment or not allowed(u.path) or method not in ('GET','POST','PUT','PATCH','DELETE'):
         raise ValueError('Unsupported remote route')
     import app as host
+    from werkzeug.exceptions import HTTPException
     with host.app.test_request_context(path, method=method, json=value.get('body'),
                                        headers={'X-Requested-With':'ats-monitor'}):
         import access
         access.g.actor = _actor(value.get('actor'))          # who the Monitor says is asking, for this server's own log
         adapter = host.app.url_map.bind('localhost')
-        endpoint, arguments = adapter.match(u.path, method=method)
+        try:
+            endpoint, arguments = adapter.match(u.path, method=method)
+        except HTTPException:
+            # A newer Monitor asks for something this version does not have. Said as an answer, so the page can say "update ATS".
+            return {'status': 422, 'body': {'ok': False, 'code': 'unsupported', 'error': 'ATS on this server is too old for this. Update it in Settings, Servers.'}}
         if endpoint.startswith(('security.', 'cluster.')):
             raise ValueError('Forbidden remote route')
         if value.get('delivery'):
