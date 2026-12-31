@@ -29,6 +29,7 @@ import time
 from flask import Blueprint, jsonify, request
 
 import cluster_support
+import outbox
 import manage_api
 import security
 
@@ -127,7 +128,7 @@ def set_server(store, ident, sid, **values):
 
 # ── talking to a server ─────────────────────────────────────────────────────
 def _call(server, method, path, body=None, timeout=None):
-    reply = cluster_support.remote(server, {'kind': 'http', 'method': method, 'path': path, 'body': body}, timeout=timeout)
+    reply = outbox.call(server, method, path, body, timeout)
     data = reply.get('body') if isinstance(reply, dict) else None
     status = reply.get('status') if isinstance(reply, dict) else None
     if not isinstance(data, dict) or status not in (200, 202) or data.get('ok') is False:
@@ -161,7 +162,7 @@ def _finish(server, started, sleep=time.sleep, clock=time.monotonic):
             missed = 0
         except cluster_support.TransportError:
             missed += 1                             # the job goes on without us: a short gap in the connection does not end it
-            if missed > 30:
+            if missed > 300:
                 raise
             continue
         result = data.get('result') if isinstance(data.get('result'), dict) else {}

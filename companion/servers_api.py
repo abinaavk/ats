@@ -105,8 +105,12 @@ def initialize(app):
                 webhook = body.pop('webhook') is not False and CONTROL
             if isinstance(body, dict) and body.get('auto_update') is False:
                 webhook = False
+            result = None
+            if CONTROL:
+                import outbox
+                result = outbox.handle(store, server, request.method, request.full_path.rstrip('?'), body, request.get_json(silent=True))      # changes are jobs
             try:
-                result = remote(server, {'kind':'http', 'method':request.method,
+                result = result or remote(server, {'kind':'http', 'method':request.method,
                     'path':request.full_path.rstrip('?'), 'body':body})
             except TransportError as exc:
                 if exc.code in ('adapter', 'transport') and 'adapter failed' in str(exc) and request.path.startswith(NEWER_ROUTES):
@@ -114,7 +118,7 @@ def initialize(app):
                 if request.path != '/api/host':
                     raise
                 result = host_from_overview(server)
-            if request.method == 'POST' and request.path == '/api/manage/services' and result['status'] == 202 and webhook and g.account and g.account['admin']:
+            if request.method == 'POST' and request.path == '/api/manage/services' and result['status'] == 202 and result['body']['data'].get('status') not in ('waiting', 'confirm') and webhook and g.account and g.account['admin']:
                 import push_api
                 push_api.connect_when_deployed(current_app._get_current_object(), server, body['name'], result['body']['data']['job_id'], g.account)
             return jsonify(result['body']),result['status']

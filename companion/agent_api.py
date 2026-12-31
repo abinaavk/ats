@@ -19,6 +19,7 @@ import time
 from flask import Blueprint, jsonify, request
 
 import cluster_support
+import outbox
 
 bp = Blueprint('agent', __name__)
 
@@ -100,6 +101,7 @@ def poll():
     if not isinstance(data, dict):
         return jsonify(ok=False), 400
     store.agent_exchange(server['id'], data.get('results'), data.get('protocol'))
+    outbox.said(store, server['id'], data.get('jobs') is True)
     if 'address' in data and data['address'] != server['domain'] and server['connected']:
         store.agent_address(server['id'], data['address'])        # changed on the server ("server address")
     deadline = time.time() + (HOLD if data.get('wait') else 0)

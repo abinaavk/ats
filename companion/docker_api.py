@@ -21,7 +21,7 @@ import struct
 import subprocess
 import termios
 
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, g, jsonify, request, session
 import ptyutil
 import security
 
@@ -58,6 +58,19 @@ def _docker(*args, timeout=20):
         return False, '', f'docker {args[0]} timed out after {timeout}s'
     except Exception as e:  # pragma: no cover - defensive
         return False, '', str(e)
+
+
+def _change(*args, about, timeout=20):
+    """Like _docker, for a command that changes something. On a server that joined a Monitor it is a job (docs/jobs.md), so a lost
+    connection does not end a pull halfway, and no request has to last as long as it does."""
+    if not getattr(g, 'job', None):
+        return _docker(*args, timeout=timeout)
+    import manage_api
+    try:
+        done = manage_api.run_job('docker.' + args[0], about, {}, 'docker:' + about, argv=[DOCKER_BIN, *args])
+        return True, done.get('out', ''), ''
+    except manage_api.ApiError as error:
+        return False, '', error.error
 
 
 def _json_lines(out):
@@ -202,7 +215,7 @@ def container_action(cid, action):
         return _err('invalid container')
     if action not in CONTAINER_ACTIONS:
         return _err('unknown action', 404)
-    ok, _, err = _docker(*CONTAINER_ACTIONS[action], cid, timeout=60)
+    ok, _, err = _change(*CONTAINER_ACTIONS[action], cid, about=cid, timeout=60)
     print(f'[docker] {action} {cid} -> {"ok" if ok else err}', flush=True)
     return (jsonify({'ok': True}) if ok else _err(err or f'{action} failed', 502))
 
@@ -214,7 +227,7 @@ def container_remove(cid):
     args = ['rm']
     if request.args.get('force') == '1':
         args.append('-f')
-    ok, _, err = _docker(*args, cid, timeout=60)
+    ok, _, err = _change(*args, cid, about=cid, timeout=60)
     print(f'[docker] rm {cid} -> {"ok" if ok else err}', flush=True)
     return (jsonify({'ok': True}) if ok else _err(err or 'remove failed', 502))
 
@@ -256,7 +269,7 @@ def container_create():
             args += [flag, it]
 
     args.append(image)  # image last; nothing after it so no command override
-    ok, out, err = _docker(*args, timeout=300)
+    ok, out, err = _change(*args, about=name or image, timeout=300)
     print(f'[docker] run {image} -> {"ok" if ok else err}', flush=True)
     if not ok:
         return _err(err or 'docker run failed', 502)
@@ -288,7 +301,7 @@ def image_pull():
     image = _ref(_body().get('image'))
     if not image:
         return _err('a valid image reference is required')
-    ok, _, err = _docker('pull', image, timeout=600)
+    ok, _, err = _change('pull', image, about=image, timeout=600)
     print(f'[docker] pull {image} -> {"ok" if ok else err}', flush=True)
     return (jsonify({'ok': True}) if ok else _err(err or 'pull failed', 502))
 
@@ -297,7 +310,7 @@ def image_pull():
 def image_remove(iid):
     if not _ref(iid):
         return _err('invalid image')
-    ok, _, err = _docker('rmi', iid, timeout=60)
+    ok, _, err = _change('rmi', iid, about=iid, timeout=60)
     print(f'[docker] rmi {iid} -> {"ok" if ok else err}', flush=True)
     return (jsonify({'ok': True}) if ok else _err(err or 'remove failed', 502))
 
@@ -323,7 +336,7 @@ def volumes():
 def volume_remove(name):
     if not _ref(name):
         return _err('invalid volume')
-    ok, _, err = _docker('volume', 'rm', name)
+    ok, _, err = _change('volume', 'rm', name, about=name)
     print(f'[docker] volume rm {name} -> {"ok" if ok else err}', flush=True)
     return (jsonify({'ok': True}) if ok else _err(err or 'remove failed', 502))
 
@@ -346,7 +359,7 @@ def networks():
 def network_remove(nid):
     if not _ref(nid):
         return _err('invalid network')
-    ok, _, err = _docker('network', 'rm', nid)
+    ok, _, err = _change('network', 'rm', nid, about=nid)
     print(f'[docker] network rm {nid} -> {"ok" if ok else err}', flush=True)
     return (jsonify({'ok': True}) if ok else _err(err or 'remove failed', 502))
 

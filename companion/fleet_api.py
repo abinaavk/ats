@@ -18,7 +18,7 @@ import urllib.request
 
 from concurrent.futures import ThreadPoolExecutor
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 
 import activity
 import security
@@ -244,6 +244,22 @@ def update_global(sid):
     server = store.server(sid)
     if server['local']:
         return update_local(server)
+    if CONTROL:
+        import outbox
+        if outbox.knows_jobs(store, server):                 # as a job: it goes on, or waits, when the connection is lost
+            asked = request.headers.get('X-ATS-Job') or outbox.new_id()
+            if not outbox.JOB.fullmatch(asked):
+                raise ValueError('X-ATS-Job must be 16 hex characters')
+            who = {'account': g.account['id'], 'key': None, 'via': g.who.via}
+            reply = outbox.forward(store, server, 'POST', '/api/manage/ats/update', {'targets': targets}, asked, who)
+            # An ATS that systemd does not run cannot be updated from outside its daemon: that one is asked itself, below.
+            old_way = reply['body'].get('code') == 'unsupported'
+            if not old_way:
+                security.record('server_updated', activity.describe(server['name'], status=reply['status']))
+            if reply['status'] >= 400 and not old_way:
+                return jsonify(error=reply['body'].get('error') or 'The update failed'), reply['status']
+            if not old_way:
+                return jsonify(ok=True, result=reply['body']['data'], pending=reply['status'] == 202)
     try:
         result = remote(server, {'kind': 'update', 'targets': targets, 'restart': True}, timeout=100)
     except TransportError as exc:

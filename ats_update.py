@@ -402,6 +402,14 @@ def schedule_restart(delay=1.5):
     threading.Thread(target=restart, daemon=True).start()
 
 
+class NotUnderSystemd(UpdateError):
+    pass
+
+
+def schedule_units_restart_later(unit):
+    return schedule_units_restart([unit])
+
+
 def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
     if targets not in ('ats', 'companion', 'both'):
         raise UpdateError('Choose ats, companion or both')
@@ -433,6 +441,20 @@ def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
     finally:
         forget_access()
         LOCK.release()
+
+
+def server_update(targets='both', dirs=None, restarter=schedule_units_restart_later):
+    """update() from outside the daemon (`app.py --api ats.update.server`): the daemon's own unit is restarted by systemd. Also when
+    nothing new arrived but the daemon still runs older code, which an update that was cut off before its restart leaves behind."""
+    dirs = dirs or directories()
+    unit = local_state(dirs['ats'])['unit']
+    if not unit:
+        raise NotUnderSystemd('The ATS daemon was not found running under systemd, so nothing was updated')
+    result = update(targets, dirs=dirs, restarter=lambda: restarter(unit))
+    if not result['restart'] and targets != 'companion' and local_state(dirs['ats'])['stale']:
+        restarter(unit)
+        result['restart'] = True
+    return result
 
 
 # ── the primary Local: the Monitor's Update button on its own row ───────────────────────────────────────────────────────

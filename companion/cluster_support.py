@@ -63,10 +63,12 @@ from ats_cluster import Store, MAX_BODY
 from ats_cluster import remote as _remote
 
 
-def remote(server, payload, **options):
+def remote(server, payload, *, collect=None, **options):
     """ATS's signed request to a paired server, with who is behind it: that server's own log names them (ats_oplog.py there; an
     older ATS leaves the extra field alone)."""
     import access
+    if collect is not None and CONTROL:
+        options['collect'] = collect
     return _remote(server, payload if 'actor' in payload else dict(payload, actor=access.actor()), **options)
 
 

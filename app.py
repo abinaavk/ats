@@ -2937,8 +2937,9 @@ def release_service_lock(handle: Optional[ServiceLockHandle]) -> None:
 
 @contextlib.contextmanager
 def service_lock(name: str):
-    """Context manager around acquire/release_service_lock; raises ServiceBusyError if busy."""
-    handle = acquire_service_lock(name)
+    """Context manager around acquire/release_service_lock; raises ServiceBusyError if busy (a job waits a while first)."""
+    import ats_turn
+    handle = ats_turn.wait(lambda: acquire_service_lock(name), ServiceBusyError, globals().get("api_log"))
     try:
         yield handle
     finally:

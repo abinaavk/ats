@@ -259,18 +259,18 @@ def connect_when_deployed(app, server, name, job_id, account=None):
     threading.Thread(target=work, daemon=True, name='push-connect').start()
 
 
-def _deployed(server, job_id, limit=3600, pause=5):
-    end, silent = time.monotonic() + limit, 0
+def _deployed(server, job_id, limit=6 * 3600, pause=5):
+    import outbox
+    end, silent, store = time.monotonic() + limit, 0, cluster_support.Store()
     while time.monotonic() < end:
         time.sleep(pause)
         try:
-            reply = cluster_support.remote(server, {'kind': 'http', 'method': 'GET', 'path': f'/api/manage/jobs/{job_id}?since=999999999'})
-            status = (((reply.get('body') or {}).get('data')) or {}).get('status')
-        except (ValueError, OSError, AttributeError):
+            status = (outbox.view(store, server, job_id, 999999999) or outbox.look(server, job_id) or {}).get('status')
+        except (ValueError, OSError):
             status = None
-        if status in ('done', 'failed'):
+        if status in ('done', 'failed', 'cancelled', 'expired'):
             return status == 'done'
-        silent = 0 if status == 'running' else silent + 1
+        silent = 0 if status else silent + 1
         if silent >= 24:
             return False
     return False
