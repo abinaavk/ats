@@ -7,7 +7,7 @@ Linux service manager for Python, Node and Docker apps with systemd and Cloudfla
 **Status:** active. See the verification notes for current implementation limits.
 
 
-Root-only service manager for Python/Flask, Node and optional Docker services,
+Root-only service manager for Python, Node, static and optional Docker services,
 with systemd, Cloudflare tunnel routes and backups. An [ATS Monitor](https://github.com/abinaavk/ats-monitor)
 manages every server, receives the pushes from GitHub, Forgejo and Gitea, and hands each to the server that runs the site.
 
@@ -106,6 +106,8 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
   that belong to the repository are replaced and saved as a patch in `logs/`.
 - Python services run `app:app` with gunicorn unless you name another entry point (`module:object`) when deploying or in
   Configuration. An app's own `gunicorn.conf.py` is used when it has one.
+- Next.js, Vite and other apps with a build, plain HTML sites and FastAPI: see [docs/app-types.md](docs/app-types.md). A new version is built
+  beside the running one, so a build that fails changes nothing.
 - A push that arrives while the service is being updated, or while its server is offline, waits (up to an hour) and then runs.
 - Cloudflare sync repairs current service routes and preserves unrelated routes
   and catch-all rules. Unowned routes require manual review rather than automatic

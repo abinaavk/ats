@@ -651,7 +651,10 @@ def connections(a, name):
 def env_mark(a, s, tunnel_id):
     """A fingerprint of the service's environment, to see whether two copies have the same one without sending it."""
     import ats_api
+    import ats_apps
     env = ats_api.read_env(a, s)
+    # How it is built and started counts too; under names no variable can have, and only when set, so older copies agree with newer ones.
+    env.update({'(%s)' % k: s[k] for k in ats_apps.CARRIED if s.get(k)})
     return hashlib.sha256((tunnel_id + json.dumps(env, sort_keys=True)).encode()).hexdigest()[:16]
 
 

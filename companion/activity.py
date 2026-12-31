@@ -21,6 +21,7 @@ RULES = [
     ('PATCH', rf'/api/manage/services/{NAME}', 'service_edited', 'path'),
     ('DELETE', rf'/api/manage/services/{NAME}', 'service_deleted', 'path'),
     ('POST', rf'/api/manage/services/{NAME}/redeploy', 'service_redeployed', 'path'),
+    ('POST', rf'/api/manage/services/{NAME}/build', 'service_built', 'path'),
     ('POST', rf'/api/manage/services/{NAME}/rollback', 'service_rolled_back', 'path'),
     ('POST', rf'/api/manage/services/{NAME}/webhook', 'service_webhook_secret_changed', 'path'),
     ('POST', rf'/api/manage/services/{NAME}/webhook/test', 'service_webhook_tested', 'path'),

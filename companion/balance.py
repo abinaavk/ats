@@ -47,7 +47,8 @@ JOB_WAIT = 40 * 60
 LOG_LINES = 60
 JOB_OPS = ('start', 'open', 'sync', 'rekey')                              # may take longer than one request
 NOW_OPS = ('check', 'credentials', 'join', 'pause', 'resume', 'status', 'leave', 'stop')
-COPIED = ('runtime', 'branch', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'entrypoint')
+BUILD = ('build_command', 'start_command', 'static_dir', 'app_server')                 # how it is built and started
+COPIED = ('runtime', 'branch', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'entrypoint') + BUILD
 _busy, _busy_lock = set(), threading.Lock()
 
 
@@ -361,7 +362,12 @@ def follow(store, g, force=False):
         try:
             if settings:
                 note(store, ident, server['name'], 'Copying the settings of the main server')
-                _call(server, 'PATCH', '/api/manage/services/' + service, {'env': _settings(store.server(g['main']), service)['env']}, 120)
+                wanted = _settings(store.server(g['main']), service)
+                _call(server, 'PATCH', '/api/manage/services/' + service, {'env': wanted['env']}, 120)
+                now = _call(server, 'GET', '/api/manage/services/' + service)
+                build = {k: wanted.get(k) for k in BUILD if (now.get(k) or None) != wanted.get(k)}
+                if build:
+                    _finish(server, _call(server, 'POST', '/api/manage/services/' + service + '/build', build))
             if copy['commit'] != commit:
                 note(store, ident, server['name'], f'Updating to {commit[:7]}')
                 _op(server, 'sync', {'name': service, 'commit': commit})

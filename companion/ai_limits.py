@@ -95,7 +95,7 @@ def from_server(never, op, args):
             yield 'databases'
         if op == 'services.env.set' or args.get('env') or args.get('rotate_secret'):
             yield 'secrets_edit'
-        if op in ('services.redeploy', 'deployments.rollback') or op == 'services.action' and args.get('action') not in ('start', 'stop', 'restart'):
+        if op in ('services.redeploy', 'services.build', 'deployments.rollback') or op == 'services.action' and args.get('action') not in ('start', 'stop', 'restart'):
             yield 'deploy'
         if op == 'services.deploy':
             yield 'create'

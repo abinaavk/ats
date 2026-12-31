@@ -643,6 +643,7 @@ def _policy():
     declare(m + 'services_deploy', _deploy)
     declare(m + 'service_patch', _patch)
     declare(m + 'service_redeploy', _redeploy)
+    declare(m + 'service_build', service('deploy'))
     declare(m + 'service_rollback', service('deploy'))
     declare(m + 'service_action', _action)
     declare(m + 'service_logs_clear', service('delete'))

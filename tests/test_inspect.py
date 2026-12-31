@@ -71,9 +71,9 @@ class InspectTree(unittest.TestCase):
         self.assertEqual(entry({'run.py': 'def create_app(config):\n    pass\n'})[0], None)                      # needs an argument
         self.assertEqual(entry({'site/wsgi.py': 'application = get_wsgi_application()\n', 'manage.py': ''}), ('site.wsgi:application', None))
         self.assertEqual(entry({'app.py': flask, 'Procfile': 'web: gunicorn --workers 2 web.start:server\n'}), ('web.start:server', None))
-        self.assertEqual(entry({'main.py': 'app = FastAPI()\n'}), ('main:app', 'main:app is an ASGI app (F'[:25]))
+        self.assertEqual(entry({'main.py': 'app = FastAPI()\n'}), ('main:app', None))
         self.assertEqual(entry({'main.py': 'app: FastAPI = FastAPI()\n', 'gunicorn.conf.py': 'worker_class = "x"'}), ('main:app', None))
-        self.assertEqual(entry({'x.py': ''}), (None, 'No Flask, Django or other'))
+        self.assertEqual(entry({'x.py': ''}), (None, 'No Flask, Django, FastAPI'))
 
     def test_nothing_found(self):
         r = self.check({'README.md': '# hello'})

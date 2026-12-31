@@ -35,6 +35,7 @@ import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
+import ats_apps
 import ats_balance
 import ats_databases
 import ats_datamap
@@ -180,7 +181,7 @@ def may_start(a, name):
 
 
 # ── what a service is made of ────────────────────────────────────────────
-SETTINGS = ('runtime', 'branch', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'entrypoint', 'database_mode')
+SETTINGS = ('runtime', 'branch', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'entrypoint', 'database_mode') + ats_apps.CARRIED
 
 
 def _databases(a, name):
@@ -220,10 +221,10 @@ def _app_paths(a, directory):
         return []
     listed = runtime.user(a, ['git', 'ls-files', '-z', '--others', '--directory'], directory, timeout=60).split('\0')
     listed += runtime.user(a, ['git', 'ls-files', '-z', '--modified'], directory, timeout=60).split('\0')
-    out = []
+    out, made = [], ats_apps.made_before(directory)                              # a build is made again on the other server
     for path in listed:
         path = os.path.normpath(path) if path else ''
-        if path and not (runtime.REBUILT & set(path.split(os.sep))) and os.path.lexists(os.path.join(directory, path)):
+        if path and not (runtime.REBUILT & set(path.split(os.sep))) and not ats_apps.is_built(path, made) and os.path.lexists(os.path.join(directory, path)):
             out.append(path)
     return sorted(set(out))
 
@@ -318,7 +319,7 @@ def describe(a, names, copy=False):
         except a.ServiceOpError:
             branch = ''                                       # on an exact commit, after a rollback
         t = ats_balance.shared(a).get(name)
-        services.append({'name': name, 'domain': s['domain'], 'repo_url': s['repo_url'], 'settings': {k: s.get(k) for k in SETTINGS}, 'auto_update': bool(s.get('auto_update', 1)),
+        services.append({'name': name, 'domain': s['domain'], 'repo_url': s['repo_url'], 'settings': {k: s.get(k) for k in SETTINGS if s.get(k) is not None or k not in ats_apps.CARRIED}, 'auto_update': bool(s.get('auto_update', 1)),
                          'env': ats_api.read_env(a, s), 'commit': ats_operations.commit(a, s), 'detached': not branch, 'operations': ats_operations.config(a, name),
                          'tunnel': t['id'] if t else None, 'data': {k: v for k, v in (ats_datamap.records(a).get(name) or {}).items() if k in ('kind', 'engine', 'server', 'database', 'confirmed')}})
         for d, _ in _databases(a, name):
@@ -497,6 +498,10 @@ def ask(a, args):
     if what == 'state':
         return dict(_public(rec), final=rec.get('final'), work=_work(a, rec), dumps={k: {x: v[x] for x in ('size', 'sha256')} for k, v in (rec.get('dumps') or {}).items()})
     if what == 'describe':
+        for name in rec['names']:
+            missing = ats_apps.features(runtime.row(a, name)) - set(args.get('features') or ())
+            if missing:                                                       # it would come up there without its build, or not at all
+                raise MoveError(f"{name} {' and '.join(sorted(ats_apps.FEATURES[x] for x in missing))}. The ATS on the other server is too old for that. Update it there first.", 'conflict')
         return describe(a, rec['names'], copy=bool(rec.get('copy')))
     if what == 'credentials':
         if args.get('name') not in rec['names']:
@@ -1103,11 +1108,15 @@ def _take_service(a, ask, rec, about, service, note=None):
     else:
         s = dict(here)
         directory, _ = runtime.paths(a, s)
-        if ats_operations.commit(a, s) != service['commit']:
+        fresh = dict(s, **{k: service['settings'].get(k) for k in ats_apps.CARRIED})
+        moved_on = ats_operations.commit(a, s) != service['commit']
+        if moved_on:
             runtime.step(a, 'clone', lambda: runtime.git_remote(a, ['git', 'fetch', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url')))
             runtime.step(a, 'checkout', lambda: runtime.at_commit(a, directory, service))
-            runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, s))
-        wanted = {k: v for k, v in service['settings'].items() if v is not None and k not in ('runtime', 'database_mode')}
+        if moved_on or any(fresh[k] != s.get(k) for k in ats_apps.CARRIED):
+            runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, fresh))
+            ats_apps.adopt(a, s, fresh)
+        wanted = {k: v for k, v in service['settings'].items() if v is not None and k not in ('runtime', 'database_mode') + ats_apps.CARRIED}
         runtime.configure(a, dict(wanted, name=name, domain=service['domain'], repo_url=service['repo_url'], env=env, auto_update=service['auto_update'], tunnel=given['tunnel']), balancing=True)
         runtime.sql(a, 'UPDATE services SET database_mode=? WHERE name=?', (service['settings']['database_mode'], name))
     ats_operations.init(a)
@@ -1198,7 +1207,7 @@ def take(a, args, send=None):
         with awake(*names), ats_copies.placed(a, rec):
             _stop_here(a, names)
             runtime.step(a, 'move_tunnel', lambda: ask.work('tunnel'))
-            about = ask('describe')
+            about = ask('describe', features=sorted(ats_apps.FEATURES))
             _set(a, ident, phase='services', databases=sorted(d['record']['name'] for d in about['databases']))
             if not copy:
                 _check_databases(a, about)
@@ -1233,7 +1242,7 @@ def take(a, args, send=None):
                         _set(a, ident, until=asked + hold_for - spare)
                 began = time.time()
                 runtime.step(a, 'move_hold', hold)
-                before, about = about, ask('describe')
+                before, about = about, ask('describe', features=sorted(ats_apps.FEATURES))
                 for service, old in zip(about['services'], before['services']):
                     if service != old:                                         # a push or a changed setting since the first look
                         _take_service(a, ask, rec, about, service)

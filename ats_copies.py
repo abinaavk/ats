@@ -36,6 +36,7 @@ import subprocess
 import threading
 import time
 
+import ats_apps
 import ats_balance
 import ats_databases
 import ats_datamap
@@ -902,7 +903,7 @@ def create(a, args):
             _gate_later(a, rec)
             _line_for(a, rec)
             with ats_databases.on(rec['engine']):
-                about = ask('describe')
+                about = ask('describe', features=sorted(ats_apps.FEATURES))
                 _settings(a, ask, rec, about)
                 if rec['engine']:
                     runtime.step(a, 'move_databases', lambda: _seed(a, rec))
@@ -1626,7 +1627,7 @@ def _round(a, rec, ask=None):
     """What does not stream: settings, code, files, SQLite. On the secondary, with the set's turn."""
     ask = ask or _asker(a, rec, 20)
     with ats_move.awake(*rec['names']):
-        about = ask('describe')                               # the other one is the primary and answers: only now is anything here replaced
+        about = ask('describe', features=sorted(ats_apps.FEATURES))                               # the other one is the primary and answers: only now is anything here replaced
         if rec.get('aside'):
             rec = _set_aside(a, rec)
         with ats_databases.on(rec['engine']):

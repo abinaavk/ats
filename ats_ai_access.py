@@ -62,7 +62,7 @@ GROUPS = {
     'create': ('Deploy a new service from a repository', ('services.deploy',)),
     'edit': ('Change settings and environment variables', (
         'services.config.set', 'services.env.set', 'services.resources', 'webhook.set', 'cloudflare.dns.set')),
-    'deploy': ('Pull and redeploy, or roll back', ('services.redeploy', 'deployments.rollback')),
+    'deploy': ('Pull and redeploy, or roll back', ('services.redeploy', 'services.build', 'deployments.rollback')),
     'control': ('Start, stop, restart, back up', ('services.action', 'backups.create')),
     'delete': ('Remove a service', ('services.delete', 'services.logs.clear')),
 }

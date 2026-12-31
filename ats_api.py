@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+import ats_apps
 import ats_manage_runtime as runtime
 
 LIMITS={'workers':[1,32],'max_memory_mb':[64,65536],'cpu_quota':[5,800]}
@@ -48,7 +49,7 @@ def set_settings(a,args):
         if new['main_domain'] not in domains:raise ValueError('main_domain must be one of the saved domains')
         new['storage_root']=runtime.safe_path(a.validate_storage(new['storage_root']))
         if set(defaults)-{'runtime','branch','workers','max_memory_mb','cpu_quota','container_port'}:raise ValueError('Unknown default field')
-        if defaults['runtime'] not in ('python','node','docker'):raise ValueError('Invalid default runtime')
+        if defaults['runtime'] not in ats_apps.RUNTIMES+('auto',):raise ValueError('Invalid default runtime')
         a.validate_branch(defaults['branch']);a.validate_workers(defaults['workers']);a.validate_memory(defaults['max_memory_mb']);a.validate_cpu(defaults['cpu_quota'])
         cp=defaults['container_port']
         if isinstance(cp,bool) or not isinstance(cp,int) or not 1<=cp<=65535:raise ValueError('Invalid container port')
@@ -216,6 +217,9 @@ def dependencies(a):
         if not good and key in runtime.INSTALLABLE:
             manager=runtime.package_manager()
             result[key].update(installable=bool(manager),package_manager=manager,hint='Install '+key+' on this server from the '+manager+' packages' if manager else result[key]['hint'])
+    own=ats_apps.installed_nodes()              # Node.js that ATS installed beside the server's own
+    result['nodejs-lts']={'ok':bool(own),'version':', '.join(own.values()),'optional':True,'installable':ats_apps.node_major() and str(ats_apps.node_major()) not in own,'label':'Node.js '+str(ats_apps.node_major())+' for newer apps',
+                          'hint':'' if own else 'Only needed when an app asks for a newer Node.js than this server has. It comes from nodejs.org and leaves the server\'s own alone.'}
     try:result['venv']={'ok':command(['python3','-m','venv','--help']).returncode==0}
     except (OSError,subprocess.SubprocessError):result['venv']={'ok':False}
     try:
