@@ -162,6 +162,9 @@ def _status(server, ident):
 def answer(store, caller, data):
     """What a server asks about a move it takes part in, given to the old server. Returns the reply for ats_agent.move_request."""
     ident, what, args = data.get('id'), data.get('what'), data.get('args')
+    if what == 'copy.who':
+        import copies
+        return copies.who(copies._store(), caller, data)
     try:
         m = move(store, ident)
     except ValueError:

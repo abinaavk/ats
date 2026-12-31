@@ -84,10 +84,13 @@ app.register_blueprint(ai_rules_api.bp)
 import central_backups
 app.register_blueprint(central_backups.bp)
 import balance
+import copies
 import moves
 app.register_blueprint(balance.bp)
 app.register_blueprint(balance.remote_bp)      # answers only the Monitor's signed requests, never a browser
 app.register_blueprint(moves.bp)
+app.register_blueprint(copies.bp)
+app.register_blueprint(copies.remote_bp)       # for the Monitor's signed requests to a server only
 app.register_blueprint(moves.remote_bp)        # the same
 import servers_api
 servers_api.initialize(app)

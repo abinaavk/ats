@@ -1456,7 +1456,7 @@ class CloudflareManager:
     @classmethod
     def _set_rule(cls, ingress: List, domain: str, port: int) -> bool:
         """Send `domain` to a local port. True when the rules changed."""
-        domain, service = domain.strip().lower(), f'http://localhost:{port}'
+        domain, service = domain.strip().lower(), port if isinstance(port, str) else f'http://localhost:{port}'     # a whole address: the link between servers (ats_copies.py)
         existing = next((rule for rule in ingress if cls._host(rule) == domain), None)
         if existing is not None:
             if existing.get('service') == service:
@@ -7320,6 +7320,8 @@ async def run_daemon():
     registry = ats_cluster.Store()
     node = registry.node()
     _daemon_task(ats_balance.worker(sys.modules[__name__]))   # load-balanced sites: this server checks its own copies
+    import ats_copies
+    _daemon_task(ats_copies.worker(sys.modules[__name__]))    # live copies on a second server: hear the other one, follow it, or be followed
     _daemon_task(ats_move.worker(sys.modules[__name__]))      # a move that was cut off ends with exactly one server serving
     _daemon_task(ats_fleet.backup_worker(registry))      # the registry holds every key: back it up daily
     if node and node['role'] == 'global':

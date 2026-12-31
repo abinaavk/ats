@@ -1,6 +1,6 @@
 # Two servers for one site: live copies and taking over
 
-The plan for the parts that come after [moving a site](moving.md). Nothing in this file is built yet unless a line says so.
+The plan for the parts that come after [moving a site](moving.md). The live copies are built: [live-copies.md](live-copies.md). Taking over without a person ("Who decides" below) is not built yet.
 [Load balancing](load-balancing.md) (built) already runs a site on several servers when the site keeps no data of its own.
 
 ## What is promised, and what is not
