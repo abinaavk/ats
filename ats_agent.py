@@ -29,7 +29,7 @@ import ats_cluster as cluster
 
 log = logging.getLogger('ats.agent')
 
-PROTOCOL = 1
+PROTOCOL = 2      # 2: a request that changes this server's key (rotate, revoke) is answered with the key it came in with
 JOIN_PATH = '/agent/v1/join'
 POLL_PATH = '/agent/v1/poll'
 AI_PATH = '/agent/v1/ai'
@@ -210,20 +210,27 @@ class Agent:
             dispatch = ats_remote.dispatch
         self.dispatch = dispatch
         self.stop = threading.Event()
+        self.answering = threading.local()      # the key of the request this thread is working on
         self.last_ok = None
         self.last_error = None
 
-    def _poll(self, results, wait):
+    def _poll(self, results, wait, secret=None):
+        """One signed poll. `secret` is the key the answered request came in with: after "rotate" or "revoke" the Monitor still has
+        that one until it reads the answer, so an answer signed with the new key would be refused and never arrive."""
         node = self.store.node()
         target = monitor(self.store)
         if not node or node['role'] != 'global' or not target:
             raise AgentError('This server has not joined a Monitor')
         body = json.dumps({'protocol': PROTOCOL, 'jobs': knows_jobs(), 'results': results, 'wait': wait, 'address': node.get('domain')}, separators=(',', ':')).encode()
-        headers = cluster.signed_headers(node['secret'], node['id'], body, path=POLL_PATH)
-        headers['X-ATS-Monitor'] = target['id']
-        status, reply = _post(target['url'], POLL_PATH, body, headers, timeout=(self.hold + 20) if wait else 30)
+        # The key before the last change is tried too while it is valid (KEY_GRACE): the Monitor may not have saved the new one yet.
+        for key in dict.fromkeys(k for k in (secret, node['secret'], self.store.previous_key()) if k):
+            headers = cluster.signed_headers(key, node['id'], body, path=POLL_PATH)
+            headers['X-ATS-Monitor'] = target['id']
+            status, reply = _post(target['url'], POLL_PATH, body, headers, timeout=(self.hold + 20) if wait else 30)
+            if status != 401:
+                break
         if status == 401:
-            raise AgentError('The Monitor rejected this server\'s key. It may have been removed or rotated there; join again with a new code.')
+            raise AgentError('The Monitor rejected this server\'s key. It may have been disconnected or removed there; if it was removed, join again with a new code.')
         if status == 409:
             raise AgentError('The address answered for a different Monitor than the one this server joined.')
         if status != 200 or reply.get('ok') is not True or reply.get('monitor_id') != target['id']:
@@ -245,6 +252,7 @@ class Agent:
             authenticated = cluster.authenticate(self.store, 'POST', '/v1/request', raw, {str(k): str(v) for k, v in headers.items()})
         except ValueError:
             return {'id': rid, 'status': 401, 'reply': {'ok': False, 'error': 'unauthorized', 'server_time': int(time.time())}}
+        self.answering.secret = authenticated['secret']
         import ats_remote
         try:
             data = self.dispatch(self.store, json.loads(raw), authenticated)
@@ -269,7 +277,7 @@ class Agent:
                 result = {'id': result['id'], 'status': 502, 'reply': {'ok': False, 'error': 'Response too large'}}
             for attempt in range(3):
                 try:
-                    self.spawn(self._poll([result], False))
+                    self.spawn(self._poll([result], False, getattr(self.answering, 'secret', None)))
                     return
                 except AgentError as exc:
                     self.last_error = str(exc)

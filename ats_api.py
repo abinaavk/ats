@@ -99,12 +99,14 @@ def read_env(a,s):
 
 
 def detail(a,s):
+    # "dirty" is about files of the repository that were changed here. What ATS and the app put beside them (venv, logs, .ats.env) is
+    # not: an update keeps it, and counting it called every service changed.
     result=summary(a,s);directory,_=runtime.paths(a,s)
     def git(args):
         try:return runtime.user(a,['git']+args,directory,timeout=10)
         except Exception:return ''
     counts=git(['rev-list','--left-right','--count','HEAD...@{upstream}']).split()
-    result['git']={'commit':git(['rev-parse','--short','HEAD']),'subject':git(['log','-1','--format=%s']),'branch':s.get('branch') or 'main','dirty':bool(git(['status','--porcelain'])),'ahead':int(counts[0]) if counts and counts[0].isdigit() else 0,'behind':int(counts[1]) if len(counts)>1 and counts[1].isdigit() else 0}
+    result['git']={'commit':git(['rev-parse','--short','HEAD']),'subject':git(['log','-1','--format=%s']),'branch':s.get('branch') or 'main','dirty':bool(git(['status','--porcelain','--untracked-files=no'])),'ahead':int(counts[0]) if counts and counts[0].isdigit() else 0,'behind':int(counts[1]) if len(counts)>1 and counts[1].isdigit() else 0}
     import ats_tunnels
     try:
         cf=ats_tunnels.for_service(a,s);own=ats_tunnels.routes_of(cf.config_path)
@@ -217,7 +219,8 @@ def dependencies(a):
     try:result['venv']={'ok':command(['python3','-m','venv','--help']).returncode==0}
     except (OSError,subprocess.SubprocessError):result['venv']={'ok':False}
     try:
-        rc,_,_=a.run_as_gaia(['docker','info','--format','{{.ServerVersion}}'],capture=True,timeout=10)
+        # A question, asked each time the page opens: "no" is an answer and not a failed command, so it does not go into ATS's log as one.
+        rc,_,_=a.run_as_gaia(['docker','info','--format','{{.ServerVersion}}'],capture=True,timeout=10,quiet=True)
         result['docker_access']={'ok':rc==0,'hint':'' if rc==0 else 'The service user needs access to the Docker daemon'}
     except Exception:result['docker_access']={'ok':False,'hint':'Docker is unavailable to the configured service user'}
     return result
