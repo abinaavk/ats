@@ -1,6 +1,6 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "6d5205561ca11b9bb207f5c22f5a690693c66b05",
+ "commit": "2aa86caf65928f2c638f48cdae3b46134db0de4e",
  "files": {
   "access.py": "ccf062e41e5f0a6a8ab6d19c486d0e384d9475d97c17e35c263925915ff2b46c",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
@@ -30,7 +30,7 @@
   "mcp_server.py": "13bb4c744bf9c4dec9c7e843ebd1da3bb53b35f7f10cbd8dc670f4ca3da4f2e9",
   "oauth.py": "0a86f931ab75c562d73f493e7c8df7c2dd9ec21eb2662c0937dc9f188ab8cb4e",
   "operations.py": "e3d1efea1c9c1137b730ed1b8d3aa0f4d1c56e30d6b55f4b6388a05ebd813a0e",
-  "outbox.py": "5db4b40f4cb00b74f35b17f5e5ce8a2f8bd563d89e6a86020568e5080e1fd4c9",
+  "outbox.py": "49f267ba522f88f6acba3660caa76951cbd71b48e20d8aa4ba5ef09494bb0ba8",
   "ptyutil.py": "d337fa96a986b930835c8d3c99434aba1ea600ea4f897039c18ab4b8d16f58cd",
   "public_url.py": "2ea9ef0464c71b96933263d2d2da1b925df9e783379acf1c8ff34818dcfe7afb",
   "push_api.py": "ad5a5a6ae1fa70a986fe66065aa2a8f5f9dc1de3ff2a67091a2c34db6f711f66",
