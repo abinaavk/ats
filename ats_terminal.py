@@ -9,6 +9,8 @@ Safety properties:
 * At most MAX_SESSIONS sessions exist at once; idle sessions are closed after IDLE_SECONDS.
 * Output is buffered in memory only (bounded); keystrokes and output are never logged or stored.
 * ATS_TERMINAL=off disables the feature entirely.
+* Someone the Monitor's administrator let use a terminal without being one gets target "limited": a sandboxed shell as a powerless
+  user of its own (ats_limited_shell.py). It never becomes one of the others, also when it cannot be made.
 * Reads are idempotent: the caller acknowledges what it received by asking for the next offset, so a
   lost response is simply requested again.
 """
@@ -31,6 +33,8 @@ import time
 SID = re.compile(r'[0-9a-f]{32}\Z')
 REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:@/\-]{0,254}\Z')
 MAX_SESSIONS = 3
+MAX_LIMITED = 4            # of all limited accounts together, beside the ones above
+MAX_LIMITED_EACH = 2
 IDLE_SECONDS = 600
 BUFFER_LIMIT = 256 * 1024
 READ_CHUNK = 64 * 1024
@@ -122,8 +126,9 @@ def _dimension(value, default, low=1, high=1000):
 
 
 class Session:
-    def __init__(self, process, master, owner, kind):
+    def __init__(self, process, master, owner, kind, ended=None):
         self.process, self.master, self.owner, self.kind = process, master, owner, kind
+        self.ended, self.opened = ended, time.monotonic()        # ended(seconds): called once, when the shell is gone
         self.cond = threading.Condition()
         self.buffer = bytearray()
         self.base = 0              # absolute offset of buffer[0]
@@ -162,6 +167,11 @@ class Session:
         with self.cond:
             self.exited, self.status = True, status
             self.cond.notify_all()
+        if self.ended:
+            try:
+                self.ended(round(time.monotonic() - self.opened))
+            except Exception as exc:
+                log(f'terminal end could not be handled: {type(exc).__name__}')
 
     def read(self, since, wait):
         deadline = time.monotonic() + wait
@@ -261,11 +271,41 @@ def _session(sid):
     return session
 
 
-def open_session(data):
+def _write_end(data, entry_name, label):
+    """The log says when a terminal ended and whose it was; what happened in it is never kept."""
+    def ended(seconds):
+        import ats_oplog
+        import ats_remote
+        if ats_remote.LOG_APP is not None:
+            ats_oplog.event(ats_remote.LOG_APP, 'TERMINAL_ENDED', metadata={'kind': label, 'user': entry_name, 'seconds': seconds},
+                            who=ats_oplog.actor(data.get('actor'), {'kind': 'system', 'name': 'Monitor', 'via': 'monitor'}))
+    return ended
+
+
+def open_limited(data, store):
+    import ats_limited_shell as limited
+    if store is None:
+        raise TerminalError('A limited terminal is opened by the Monitor only')
+    try:
+        argv, env, unit, user = limited.command(store, data.get('account'))
+    except (limited.ShellError, OSError, subprocess.SubprocessError) as exc:
+        raise TerminalError(str(exc) if isinstance(exc, limited.ShellError) else 'The limited terminal could not be prepared on this server') from None
+    written = _write_end(data, user, 'limited')
+
+    def ended(seconds):
+        limited.stop(unit)              # and whatever it left in the background
+        written(seconds)
+    root = pwd.getpwuid(0)              # systemd-run needs it to make the sandbox; the shell inside is `user`
+    return dict(_spawn(root, argv, env, 'limited', data, owner=user, ended=ended), user=user)
+
+
+def open_session(data, store=None):
     global _reaper
     kind = data.get('target', 'shell')
     if switched_off():          # "off" means no interactive terminal of any kind, attaching to an AI session included
         raise TerminalError('Disabled on this server (ATS_TERMINAL=off)')
+    if kind == 'limited':
+        return open_limited(data, store)
     if kind == 'ai':
         # A Claude Code or Codex session that ATS keeps in tmux (ats_ai_launch): this terminal only attaches to it, as
         # the AI sessions account, and closing the terminal detaches without ending the session.
@@ -301,12 +341,15 @@ def open_session(data):
     return _spawn(entry, argv, env, label, data)
 
 
-def _spawn(entry, argv, env, label, data):
+def _spawn(entry, argv, env, label, data, owner=None, ended=None):
     global _reaper
+    ended = ended or _write_end(data, entry.pw_name, label)
     with _lock:
-        live = [s for s in _sessions.values() if not s.exited and not s.closing]
-        if len(live) >= MAX_SESSIONS:
-            raise TerminalError(f'Too many terminals are open on this server (limit {MAX_SESSIONS}); close one first')
+        live = [s for s in _sessions.values() if not s.exited and not s.closing and (s.kind == 'limited') == (label == 'limited')]
+        if len(live) >= (MAX_LIMITED if label == 'limited' else MAX_SESSIONS):
+            raise TerminalError(f'Too many terminals are open on this server (limit {MAX_LIMITED if label == "limited" else MAX_SESSIONS}); close one first')
+        if owner and sum(s.owner == owner for s in live) >= MAX_LIMITED_EACH:
+            raise TerminalError(f'You already have {MAX_LIMITED_EACH} terminals open on this server; close one first')
         import pty
         master, slave = pty.openpty()
         try:
@@ -322,18 +365,26 @@ def _spawn(entry, argv, env, label, data):
         flags = fcntl.fcntl(master, fcntl.F_GETFL)
         fcntl.fcntl(master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         sid = secrets.token_hex(16)
-        _sessions[sid] = Session(process, master, entry.pw_name, label)
+        _sessions[sid] = Session(process, master, owner or entry.pw_name, label, ended)
         if _reaper is None:
             _reaper = threading.Thread(target=_reap_loop, daemon=True)
             _reaper.start()
-    log(f'terminal {sid[:8]} opened ({label}) as {entry.pw_name}')
+    log(f'terminal {sid[:8]} opened ({label}) as {owner or entry.pw_name}')
     return {'sid': sid, 'user': entry.pw_name}
 
 
-def handle(kind, data):
+def handle(kind, data, store=None):
     action = kind.split('.', 1)[1] if '.' in kind else ''
     if action == 'open':
-        return open_session(data)
+        return open_session(data, store)
+    if action in ('allow', 'forbid', 'accounts'):          # who may have a limited one: the Monitor's administrator decides
+        import ats_limited_shell as limited
+        try:
+            if action == 'accounts':
+                return limited.listing(store)
+            return limited.allow(store, data.get('account')) if action == 'allow' else _forbid(limited, store, data.get('account'))
+        except (limited.ShellError, OSError, subprocess.SubprocessError) as exc:
+            raise TerminalError(str(exc) if isinstance(exc, limited.ShellError) else 'This could not be done on the server') from None
     session = _session(data.get('sid'))
     if action == 'read':
         since, wait = data.get('since', 0), data.get('wait', MAX_WAIT)
@@ -369,6 +420,15 @@ def handle(kind, data):
         log(f"terminal {data['sid'][:8]} closed")
         return {'closed': True}
     raise TerminalError('Unsupported terminal request')
+
+
+def _forbid(limited, store, account):
+    done = limited.forbid(store, limited._account(account)[0])
+    with _lock:
+        mine = [sid for sid, s in _sessions.items() if s.kind == 'limited' and s.owner == done['user']]
+        for sid in mine:
+            _sessions.pop(sid).close()
+    return done
 
 
 def close_all():

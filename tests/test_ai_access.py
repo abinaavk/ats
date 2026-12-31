@@ -35,7 +35,7 @@ class Base(unittest.TestCase):
         self.store.configure('local', 'Local', webhook='hooks.example.com')
 
     def enable(self, **rules):
-        ai.save(self.store, {'enabled': True, 'rules': rules})
+        ai.save(self.store, {'enabled': True, 'rules': rules, 'never': []})
 
 
 class RulesTests(Base):
@@ -120,7 +120,7 @@ class ServerTests(Base):
         self.assertEqual(events[-1]['data']['env'], {'KEY': ai.HIDDEN})
         self.assertEqual(events[-1]['data']['webhook']['secret'], ai.HIDDEN)
         last = ai.history(self.store)[0]
-        self.assertEqual((last['op'], last['status'], last['who'], last['service']), ('services.get', 'done', 'claude-code', 'shop'))
+        self.assertEqual((last['op'], last['status'], last['who'], last['service']), ('services.get', 'done', 'AI session "claude-code"', 'shop'))
 
     def test_secrets_allowed_shows_values(self):
         self.enable(secrets='allow')
@@ -274,7 +274,7 @@ class ThroughTheMonitorTests(Base):
             return {'t': 'result', 'ok': True, 'data': {'via': 'monitor'}}
         events = self.run_one(ai.Server(self.store, runner, {os.getuid()}, relay=relay),
                               {'op': 'services.list', 'server': 'web-2', 'who': 'claude-code'})
-        self.assertEqual(seen, [('services.list', {}, 'web-2', 'claude-code')])
+        self.assertEqual(seen, [('services.list', {}, 'web-2', 'AI session "claude-code"')])
         self.assertEqual(events[-1]['data'], {'via': 'monitor'})
         self.assertEqual(runner.calls, [])                      # nothing ran here
 

@@ -22,7 +22,7 @@ MISSING_MODULE = re.compile(r"No module named '([A-Za-z0-9_.]+)'")
 
 
 LOG_APP = None     # the daemon sets this to ATS itself so requests from the Monitor are written to the log (ats_oplog.py)
-LOGGED = {'update', 'rotate', 'revoke', 'ai.start', 'ai.stop', 'ai.send', 'ai.adopt', 'term.open', 'term.close', 'backup.put', 'backup.get'}
+LOGGED = {'update', 'rotate', 'revoke', 'ai.start', 'ai.stop', 'ai.send', 'ai.adopt', 'term.open', 'term.close', 'term.allow', 'term.forbid', 'backup.put', 'backup.get'}
 OPS_DB = None      # the daemon sets this to ATS's own database so `status` can report collector alerts
 
 
@@ -75,6 +75,10 @@ def dispatch(store, data, authenticated=None):
         return _dispatch(store, data, authenticated)
     import ats_oplog
     args = {key: data.get(key) for key in ('tool', 'targets', 'name') if data.get(key)}
+    if data['kind'].startswith('term.') and isinstance(data.get('account'), dict):
+        args['name'] = str(data['account'].get('name') or '')[:80]
+    if data.get('target') == 'limited':
+        args['kind'] = 'limited'
     with ats_oplog.operation(LOG_APP, 'monitor.' + data['kind'], 'SYSTEM', args,
                              ats_oplog.actor(data.get('actor'), {'kind': 'system', 'name': 'Monitor', 'via': 'monitor'})):
         return _dispatch(store, data, authenticated)
@@ -89,7 +93,10 @@ def _dispatch(store, data, authenticated=None):
         terminal, reason = ats_terminal.available()
         import ats_agent
         joined = ats_agent.monitor(store)
+        import ats_limited_shell
+        cannot = ats_limited_shell.problem()
         return {'server_id': store.node()['id'], 'role': 'global', 'terminal': terminal, 'terminal_reason': reason,
+                'limited_terminal': not cannot, 'limited_reason': cannot,
                 'management_ready': ats_adapter.path() is not None, 'ai_sessions': True, 'ai_launch': True,
                 'agent_protocol': ats_agent.PROTOCOL, 'monitor': {'id': joined['id'], 'name': joined['name']} if joined else None}
     if kind == 'revoke':
@@ -132,12 +139,14 @@ def _dispatch(store, data, authenticated=None):
     if kind in ('ai.start', 'ai.stop', 'ai.send', 'ai.adopt'):
         import ats_ai_launch
         try:
+            asked = data.get('actor') if isinstance(data.get('actor'), dict) else {}
+            by = str(asked.get('name') or '')[:80] or None
             if kind == 'ai.start':
-                return ats_ai_launch.start(data.get('tool'), data.get('cwd'), data.get('resume'), data.get('rows', 40), data.get('cols', 120))
+                return ats_ai_launch.start(data.get('tool'), data.get('cwd'), data.get('resume'), data.get('rows', 40), data.get('cols', 120), by)
             if kind == 'ai.send':
                 return ats_ai_launch.send(data.get('name'), data.get('text'))
             if kind == 'ai.adopt':
-                return ats_ai_launch.adopt(data.get('pid'), data.get('resume'), data.get('cwd'), data.get('tool'), data.get('rows', 40), data.get('cols', 120))
+                return ats_ai_launch.adopt(data.get('pid'), data.get('resume'), data.get('cwd'), data.get('tool'), data.get('rows', 40), data.get('cols', 120), by)
             return ats_ai_launch.stop(data.get('name'))
         except ats_ai_launch.LaunchError as exc:
             raise PublicError(str(exc)[:300]) from None
@@ -183,7 +192,7 @@ def _dispatch(store, data, authenticated=None):
     if isinstance(kind, str) and kind.startswith('term.'):
         import ats_terminal
         try:
-            return ats_terminal.handle(kind, data)
+            return ats_terminal.handle(kind, data, store)
         except ats_terminal.TerminalError as exc:
             raise PublicError(str(exc)) from None
     raise PublicError('Unsupported request: update ATS on this server')

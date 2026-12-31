@@ -2,6 +2,7 @@
 """ats-ai: manage this server's ATS services from an AI session, within the owner's AI access rules.
 
   ats-ai ai.policy                                     what AI sessions may do here (Allow / Ask / Off per kind)
+  ats-ai ai.whoami                                     whose account this session works for, and what it may and may never do
   ats-ai services.list
   ats-ai services.get '{"name": "shop"}'
   ats-ai services.logs '{"name": "shop", "source": "error", "lines": 80}'

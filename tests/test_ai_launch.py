@@ -34,7 +34,7 @@ class Base(unittest.TestCase):
         self.entry = pwd.struct_passwd((me.pw_name, 'x', me.pw_uid, me.pw_gid, '', str(self.home), '/bin/sh'))
         bins = root / 'bin'
         bins.mkdir()
-        env = {'ATS_AI_SCOPE': '0', 'ATS_AI_ALLOW_ROOT': '1'}
+        env = {'ATS_AI_SCOPE': '0', 'ATS_AI_ALLOW_ROOT': '1', 'ATS_AI_NOTE': 'off'}         # the note has tests of its own: test_ai_note.py
         for tool in launch.TOOLS:
             path = bins / tool
             path.write_text(FAKE.format(tool=tool))

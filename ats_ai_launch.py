@@ -332,8 +332,36 @@ def _check_folder(entry, cwd):
     return cwd
 
 
-def start(tool, cwd=None, resume=None, rows=40, cols=120):
-    """Start `tool` in `cwd` (or resume a session) in a new detached tmux session; returns what was started."""
+def _note_arguments(entry, tool, program, name, resume, by):
+    """The options that tell the session who it works for and what it never does (ats_ai_note.py). "ai_note: off" in the
+    settings file leaves them out. A note that cannot be made is left out too: the rules are enforced without it."""
+    if _off(option('note')):
+        return []
+    try:
+        import ats_ai_access
+        import ats_ai_note
+        server, never = ats_ai_access.for_note()
+        return ats_ai_note.arguments(
+            tool, ats_ai_note.text(tool, server, by, never), resume=bool(resume),
+            read=lambda path: _run(entry, ['cat', '--', os.path.join(entry.pw_dir, path)]).stdout,
+            tool_version=lambda: _run(entry, [program, '--version']).stdout,
+            folder=ats_ai_note.folder_maker(lambda argv: _run(entry, argv), state_dir(entry), name))
+    except Exception as exc:
+        print(f'AI session {name} starts without its note: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+        return []
+
+
+def _remember(entry, name, tool, by):
+    import ats_ai_access
+    import ats_ai_note
+    shown = _run(entry, _tmux(entry, 'display-message', '-p', '-t', f'={name}:', '#{pane_pid}')).stdout.strip()
+    if shown.isdigit():
+        ats_ai_note.remember(ats_ai_access.SOCKET_DIR, name, tool, int(shown), by)
+
+
+def start(tool, cwd=None, resume=None, rows=40, cols=120, by=None):
+    """Start `tool` in `cwd` (or resume a session) in a new detached tmux session; returns what was started. `by`: the name of the
+    Monitor account that asked, for the note the session gets and for the log."""
     if _off(option('launch')):
         raise LaunchError('Starting sessions is turned off on this server (ai_launch is off in /etc/ats/config.yml or ATS_AI_LAUNCH=off)')
     if tool not in TOOLS:
@@ -353,7 +381,7 @@ def start(tool, cwd=None, resume=None, rows=40, cols=120):
         raise LaunchError(f'{len(running)} sessions started from the Monitor are already running here (limit {max_sessions()}); close one first')
     conf = _prepare(entry)
     name = f'ai-{tool}-{secrets.token_hex(4)}'
-    argv = [program] + (RESUME_ARGS[tool] + [resume] if resume else [])
+    argv = [program] + _note_arguments(entry, tool, program, name, resume, by) + (RESUME_ARGS[tool] + [resume] if resume else [])
     env = _env(entry, [os.path.dirname(program)])
     inner = 'exec ' + shlex.join(['env'] + [f'{k}={v}' for k, v in env.items() if k != 'TERM'] + argv)
     command = _tmux(entry, 'new-session', '-d', '-s', name, '-x', str(cols), '-y', str(rows), '-c', cwd, inner, conf=conf)
@@ -379,6 +407,7 @@ def start(tool, cwd=None, resume=None, rows=40, cols=120):
     if result.returncode:
         detail = (result.stderr or result.stdout or '').strip().splitlines()
         raise LaunchError('The session could not be started' + (': ' + detail[-1][:200] if detail else ''))
+    _remember(entry, name, tool, by)
     _run(entry, _tmux(entry, 'source-file', conf))          # an older tmux server picks up the current settings
     _settle(entry, name, tool)
     return {'name': name, 'tool': tool, 'cwd': cwd, 'user': entry.pw_name, 'resume': resume,
@@ -541,7 +570,7 @@ def send(name, text):
     return {'sent': True, 'name': name, 'chars': len(text)}
 
 
-def adopt(pid, resume, cwd=None, tool=None, rows=40, cols=120):
+def adopt(pid, resume, cwd=None, tool=None, rows=40, cols=120, by=None):
     """Move a session started outside ATS into a session ATS keeps: end its process (it saves as it goes) and resume the
     same conversation here. For a session in a plain terminal, whose screen cannot be opened from anywhere else."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
@@ -578,5 +607,5 @@ def adopt(pid, resume, cwd=None, tool=None, rows=40, cols=120):
         except ProcessLookupError:
             pass
         time.sleep(0.5)
-    started = start(info['kind'], cwd or info['cwd'] or None, resume, rows, cols)
+    started = start(info['kind'], cwd or info['cwd'] or None, resume, rows, cols, by)
     return dict(started, adopted=pid)
