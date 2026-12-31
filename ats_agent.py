@@ -44,6 +44,15 @@ class AgentError(ValueError):
     """A failure whose message is written here and safe to show an operator."""
 
 
+def knows_jobs():
+    """Does this server take changes as jobs with an id that never runs twice (docs/jobs.md in ats-monitor)? That is the adapter's work: a
+    separate, older copy of it (ATS_MONITOR_ADAPTER) does not, and a Monitor that thought it did would send a request twice."""
+    import ats_adapter
+    from pathlib import Path
+    adapter = ats_adapter.path()
+    return bool(adapter) and (Path(adapter).parent / 'job_run.py').is_file()
+
+
 def monitor_origin(value):
     """The Monitor's HTTPS origin. Plain http is accepted only for a loopback address when ATS_AGENT_ALLOW_HTTP=1 (tests)."""
     if not isinstance(value, str):
@@ -209,7 +218,7 @@ class Agent:
         target = monitor(self.store)
         if not node or node['role'] != 'global' or not target:
             raise AgentError('This server has not joined a Monitor')
-        body = json.dumps({'protocol': PROTOCOL, 'results': results, 'wait': wait, 'address': node.get('domain')}, separators=(',', ':')).encode()
+        body = json.dumps({'protocol': PROTOCOL, 'jobs': knows_jobs(), 'results': results, 'wait': wait, 'address': node.get('domain')}, separators=(',', ':')).encode()
         headers = cluster.signed_headers(node['secret'], node['id'], body, path=POLL_PATH)
         headers['X-ATS-Monitor'] = target['id']
         status, reply = _post(target['url'], POLL_PATH, body, headers, timeout=(self.hold + 20) if wait else 30)

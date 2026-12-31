@@ -290,7 +290,8 @@ def check():
                 raise Denied(f"Your account may not do this: it needs “{GROUPS[group].split(':')[0]}”{what}." if not who.key else
                              f"This key may not do this: it needs “{group}”{what}.", need=group)
         g.needs = needs
-        if who.key and not getattr(wanted, 'quiet', False):
+        # A job that waited for its server keeps the approval it was given; everything else is checked again (outbox.py).
+        if who.key and not getattr(wanted, 'quiet', False) and not request.environ.get('ats.job'):
             waiting = [x for x in needs if who.asks(x[0])]
             if waiting:
                 import api_keys
@@ -354,7 +355,7 @@ def hide(value):
 
 def filtered(response):
     who = getattr(g, 'who', None)
-    if who is None or who.admin or request.endpoint in PUBLIC or not response.is_json:
+    if who is None or who.admin or request.endpoint in PUBLIC or not response.is_json or getattr(g, 'pending', False):
         return response
     payload = response.get_json(silent=True)
     if response.status_code >= 400 or request.endpoint is None:
@@ -453,9 +454,18 @@ def _job_seen(who, server, job):
 
 
 def _job(who, server, d):
-    if not _job_seen(who, server, d):
+    import outbox
+    if not _job_seen(who, server, d) and outbox.asked_by(d.get('id')) != who.account['id']:
         raise Denied('job not found', 404, 'notfound')
     return d if who.allows('secrets', kind_of(d.get('op')), str(d.get('name')), server) else hide(d)
+
+
+def _own_job(ask):
+    """Taking back a job, or saying yes again to one that waited (outbox.py): whoever asked for it. The yes is a person's, not a key's."""
+    import outbox
+    if outbox.asked_by(ask.args.get('job_id')) != g.who.account['id'] or (g.who.key and ask.endpoint.endswith('confirm')):
+        raise Denied('Only the person who asked for this job, or an administrator, can do that.')
+    return [('read', 'service', ANY, ask.server)] if g.who.allows('read', 'service', ANY, ask.server) else [('read', 'database', ANY, ask.server)]
 
 
 def _settings(who, server, d):
@@ -650,6 +660,8 @@ def _policy():
     declare(m + 'operations_overview', SERVER, keep=_data(_operations))
     declare(m + 'jobs_list', SERVER, keep=_data(lambda who, server, d: {'jobs': [j for j in d.get('jobs') or [] if _job_seen(who, server, j)]}))
     declare(m + 'job_get', SERVER, keep=_data(_job))
+    declare(m + 'job_cancel', _own_job)
+    declare(m + 'job_confirm', _own_job)
     # what the forms ask while they are filled in
     declare(m + 'settings_get', SERVER, keep=_data(_settings))
     declare(m + 'dependencies', SERVER, keep=_data(_dependencies))

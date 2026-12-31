@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 from urllib.parse import urlsplit
 import cluster_support
 
@@ -23,9 +24,46 @@ def dispatch(value):
     if u.scheme or u.netloc or u.fragment or not allowed(u.path) or method not in ('GET','POST','PUT','PATCH','DELETE'):
         raise ValueError('Unsupported remote route')
     import app as host
+    job = value.get('job') if method != 'GET' and not value.get('delivery') else None
+    if job is None:
+        return _answer(host, value, u, path, method, None)
+    # A change asked for by a Monitor that knows jobs (docs/jobs.md). The same id is never carried out twice.
+    until = value.get('until')
+    if not isinstance(job, str) or not host.manage_api.JOB_ID_RE.fullmatch(job) or not isinstance(until, (int, float)):
+        raise ValueError('Invalid job')
+    known = _known(host.manage_api, job)
+    if known:
+        return dict(known, job=job)
+    if time.time() > until:
+        return {'status': 410, 'job': job, 'body': {'ok': False, 'code': 'expired', 'error': 'This was asked for too long ago, so it was not done. Ask again.'}}
+    answer = _answer(host, value, u, path, method, job)
+    _remember(host.manage_api, job, answer)
+    return dict(answer, job=job)
+
+
+def _known(manage, job):
+    """What was answered to this job before, or that it is running, or None if it never arrived."""
+    meta = manage._read_meta(job)
+    if not meta:
+        return None
+    try:
+        with open(manage._job_path(job, 'reply.json')) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {'status': 202, 'body': {'ok': True, 'data': {'job_id': job, 'op': meta['op'], 'name': meta['name'], 'pending': True}}}
+
+
+def _remember(manage, job, answer):
+    meta = manage._read_meta(job)
+    if meta and answer['status'] != 202 and meta['op'] not in manage.SHOWN_ONCE:
+        manage._write_json(manage._job_path(job, 'reply.json'), answer)
+
+
+def _answer(host, value, u, path, method, job):
     with host.app.test_request_context(path, method=method, json=value.get('body'),
                                        headers={'X-Requested-With':'ats-monitor'}):
         import access
+        access.g.job = job                                   # taken by manage_api.start_job
         access.g.actor = _actor(value.get('actor'))          # who the Monitor says is asking, for this server's own log
         adapter = host.app.url_map.bind('localhost')
         endpoint, arguments = adapter.match(u.path, method=method)
