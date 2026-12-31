@@ -45,6 +45,11 @@ TRIES = 5                     # times a move that was cut off is started again w
 LOG_LINES = 60
 MoveError = balance.BalanceError
 ERRORS = (MoveError, ValueError, cluster_support.TransportError)
+try:                          # with jobs (docs/jobs.md): a server that has not answered yet is no failure either
+    from outbox import Unfinished
+    LOST = (cluster_support.TransportError, Unfinished)
+except ImportError:
+    LOST = (cluster_support.TransportError,)
 STEPS = (('start', 'Preparing'), ('services', 'Code and settings'), ('copy', 'Copying while the site runs'), ('last', 'Short stop: copying the last changes'), ('opening', 'Taking over'))
 _busy, _busy_lock = set(), threading.Lock()
 
@@ -116,10 +121,24 @@ def forget(store, ident):
 
 
 # ── talking to a server ─────────────────────────────────────────────────────
+def _question(server, method, path, body, timeout):
+    """balance._call for a question that changes nothing on the server."""
+    reply = cluster_support.remote(server, {'kind': 'http', 'method': method, 'path': path, 'body': body}, timeout=timeout)
+    data, status = reply.get('body'), reply.get('status')
+    if not isinstance(data, dict) or status not in (200, 202) or data.get('ok') is False:
+        message = data.get('error') if isinstance(data, dict) else None
+        if message == 'Unsupported operation':
+            message = 'its ATS cannot move sites yet. Update that server first (Overview > Update)'
+        raise MoveError(f"{server['name']}: {message or f'HTTP {status}'}")
+    return data.get('data') if isinstance(data.get('data'), dict) else {}
+
+
 def _op(server, op, args, timeout=None):
     """One operation. A job op returns the job's id; the caller looks how it went."""
     try:
-        data = balance._call(server, 'POST', '/api/manage/move/' + op, args, timeout)
+        # What only looks is asked as it is. What changes something goes the way of every change, which looks a lost answer up.
+        call = _question if op in ('check', 'room', 'read', 'status') else balance._call
+        data = call(server, 'POST', '/api/manage/move/' + op, args, timeout)
     except cluster_support.TransportError as error:
         if 'adapter failed' in str(error):
             raise MoveError(f"{server['name']}: its ATS cannot move sites yet. Update that server first (Overview > Update).") from None
@@ -276,7 +295,7 @@ def work(store, ident):
         WORK[m['state']](store, m)
         with contextlib.suppress(ValueError):
             put(store, ident, unseen=None, looked=time.time())
-    except cluster_support.TransportError as error:             # the work goes on without us
+    except LOST as error:                                       # the work goes on without us
         put(store, ident, unseen=str(error)[:300], looked=time.time() + (LOOK if m['state'] == 'moving' else RETRY))
     except ERRORS as error:
         text = balance._error_text(error)

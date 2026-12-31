@@ -192,7 +192,7 @@ class MoveTests(MoveCase):
         parts = []
 
         def hook(asked, args, moment):
-            if asked == 'work' and args['do'] == 'hold' and moment == 'before':         # the last things that happen while the site still runs
+            if asked == 'work' and args['do'] == 'hold' and moment == 'before' and None not in parts:         # the last things that happen while the site still runs
                 with open(data / 'big.bin', 'r+b') as stream:
                     stream.seek(7 * 1024 ** 2)
                     stream.write(b'changed')
