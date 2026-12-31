@@ -276,6 +276,8 @@ class Agent:
             threading.Thread(target=self._run, args=(item,), daemon=True, name='ats-agent-request').start()
 
     def run(self):
+        # At most 15 seconds between tries: a restart of the Monitor's tunnel takes a few seconds, and a longer wait after it
+        # only keeps the server cut off.
         delay = 1
         while not self.stop.is_set():
             try:
@@ -286,11 +288,11 @@ class Agent:
                     log.warning('Monitor connection: %s', exc)
                 self.last_error = str(exc)
                 self.stop.wait(delay)
-                delay = min(delay * 2, 60)
+                delay = min(delay * 2, 15)
             except Exception:
                 log.exception('Monitor connection failed')
                 self.stop.wait(delay)
-                delay = min(delay * 2, 60)
+                delay = min(delay * 2, 15)
 
 
 def start(store):
