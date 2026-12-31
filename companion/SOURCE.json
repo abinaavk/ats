@@ -1,6 +1,6 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "1f58fb7f2a2387e557896519b97d0ebc10192a71",
+ "commit": "ced7559f663e9085f8e4c024354411fe61069eb7",
  "files": {
   "access.py": "ccf062e41e5f0a6a8ab6d19c486d0e384d9475d97c17e35c263925915ff2b46c",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
