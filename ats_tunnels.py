@@ -260,6 +260,11 @@ def services_on(a, ident, default):
     gateway = ats_databases.tunnel_user(a)               # the databases' address is served by a tunnel too, like a service
     if gateway:
         rows.append({'name': 'databases (ATS)', 'domain': gateway[0], 'tunnel': gateway[1]})
+    import ats_address
+    import ats_cluster
+    address = ats_address.current(ats_cluster.Store())   # and so is this server's own
+    if address:
+        rows.append({'name': 'this server (ATS)', 'domain': address, 'tunnel': None})
     return [r for r in rows if (r['tunnel'] or default) == ident]
 
 

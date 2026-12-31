@@ -155,7 +155,7 @@ class AgentTests(unittest.TestCase):
 
     def test_the_local_converts_to_a_global_with_the_same_identity_and_keeps_its_registry(self):
         local = self.store.configure('local', 'Primary', webhook='hooks.example.com')
-        with self.assertRaisesRegex(ats_agent.AgentError, 'convert-to-global'):
+        with self.assertRaisesRegex(ats_agent.AgentError, 'still a primary Local'):
             self.joined()
         converted = self.store.convert_to_global()
         self.assertEqual((converted['id'], converted['role'], converted['webhook']), (local['id'], 'global', None))

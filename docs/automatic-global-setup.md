@@ -5,6 +5,8 @@ an authenticated task executor: Local selects the server and forwards allowed
 operations over signed HTTPS; Global reuses ATS's existing operation engine.
 Global never starts a GitHub webhook receiver.
 
+For a Monitor in Docker none of this is needed: the server joins it with a code ([global-only.md](global-only.md)).
+
 ## Quick path
 
 On a new Global, as root, from the ATS checkout:

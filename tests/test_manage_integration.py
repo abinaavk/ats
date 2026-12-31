@@ -155,7 +155,7 @@ exit 0
         deployed=self.deploy();self.assertEqual(deployed['runtime'],'node')
         self.assertTrue((self.systemd/'demo.service').is_file())
         self.assertNotIn('token@',json.dumps(self.api('services.list')))
-        d=self.api('services.get',{'name':'demo'});self.assertEqual(d['env'],{'TOKEN':'private-value'});self.assertEqual(len(d['webhook']['secret']),64)
+        d=self.api('services.get',{'name':'demo'});self.assertEqual(d['env'],{'TOKEN':'private-value'});self.assertEqual(d['webhook']['secret'],'')
         d=self.api('services.config.set',{'name':'demo','workers':3,'max_memory_mb':1024,'cpu_quota':100,'branch':'release','env':{'FLAG':'yes'}})
         self.assertEqual(d['workers'],3);self.assertEqual(d['env'],{'FLAG':'yes'});self.assertTrue(d['restarted'])
         self.api('services.action',{'name':'demo','action':'update'});self.assertIn('git pull --ff-only origin release',self.env.calls())

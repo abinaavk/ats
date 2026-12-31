@@ -142,7 +142,7 @@ def join(store, origin, code=None, *, name=None, timeout=15):
     origin = monitor_origin(origin)
     node = store.node()
     if node and node['role'] == 'local':
-        raise AgentError('This ATS is still the primary Local. Run "server convert-to-global" first.')
+        raise AgentError('This ATS is still a primary Local. Move its Monitor into Docker first (docs/docker.md in ats-monitor); its last step joins this server.')
     if code is None and (not node or node['role'] != 'global'):
         raise AgentError('Only a configured Global the Monitor already knows can join without a code; pass --code')
     if not node:
@@ -209,7 +209,7 @@ class Agent:
         target = monitor(self.store)
         if not node or node['role'] != 'global' or not target:
             raise AgentError('This server has not joined a Monitor')
-        body = json.dumps({'protocol': PROTOCOL, 'results': results, 'wait': wait}, separators=(',', ':')).encode()
+        body = json.dumps({'protocol': PROTOCOL, 'results': results, 'wait': wait, 'address': node.get('domain')}, separators=(',', ':')).encode()
         headers = cluster.signed_headers(node['secret'], node['id'], body, path=POLL_PATH)
         headers['X-ATS-Monitor'] = target['id']
         status, reply = _post(target['url'], POLL_PATH, body, headers, timeout=(self.hold + 20) if wait else 30)

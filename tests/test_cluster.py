@@ -133,6 +133,8 @@ class ClusterTests(unittest.TestCase):
         env['ATS_CLUSTER_DB']=self.temp.name+'/local-cli.db'
         cf=Path(self.temp.name)/'cf.yml';cf.write_text('ingress:\n - hostname: hooks.example.com\n   service: http://localhost:9999\n')
         args=('configure','--role','local','--name','Local','--webhook-host','hooks.example.com','--cloudflare-config',str(cf))
+        refused=run(*args,'--confirm-existing-route');self.assertNotEqual(refused.returncode,0);self.assertIn('no longer becomes a primary Local',refused.stderr)
+        c.Store(self.temp.name+'/local-cli.db').configure('local','Local',webhook='hooks.example.com')     # one from an earlier version
         before=cf.read_text();self.assertNotEqual(run(*args).returncode,0)
         self.assertEqual(run(*args,'--confirm-existing-route').returncode,0)
         self.assertEqual(cf.read_text(),before)

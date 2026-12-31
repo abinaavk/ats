@@ -1,7 +1,8 @@
-# Joining a Monitor (global-only mode)
+# Joining a Monitor
 
-In global-only mode every ATS is a server paired with one Monitor, and none is a "Local". The ATS keeps an outbound
-HTTPS connection to its Monitor, so it needs no public API route (`/v1/request`) of its own. The Monitor side is described
+Every ATS is a server of one Monitor, which runs on its own in Docker. The Monitor shows and manages all of them and receives the
+pushes from GitHub, Forgejo and Gitea. The ATS keeps an outbound
+HTTPS connection to its Monitor, so it needs no open port. The Monitor side is described
 in the ats-monitor repository's `docs/global-only.md`.
 
 ## Commands
@@ -11,7 +12,8 @@ sudo python3 app.py server join --monitor https://monitor.example.com --code ABC
 sudo python3 app.py server join --monitor https://monitor.example.com                        # a Global the Monitor already has (migrated)
 sudo python3 app.py server monitor        # which Monitor this server joined, and how it is reached
 sudo python3 app.py server leave          # forget the Monitor (remove the server in the Monitor too)
-sudo python3 app.py server convert-to-global   # the old primary Local becomes a Global with the same ID
+sudo python3 app.py server address --domain web-2.example.com   # give this server another subdomain; --remove takes it away
+sudo python3 app.py server convert-to-global   # a primary Local of an earlier setup becomes a server like the others, with the same ID
 sudo python3 app.py server doctor         # checks the Monitor connection with a signed request
 ```
 
@@ -19,7 +21,23 @@ What the Monitor uses to manage this server comes with ATS (`companion/`, see `a
 Flask for the Python that runs ATS; `join` and `server doctor` say so when it is missing.
 
 Restart the ATS daemon after joining (`sudo systemctl restart ats`). The daemon starts the outbound connection
-(`ats_agent.py`) when a Monitor is saved, and also keeps the inbound listener when this server has an API address.
+(`ats_agent.py`) when a Monitor is saved. The first start of a new ATS asks for the Monitor's address and a code by itself.
+
+## The server's own subdomain
+
+Joining gives the server `<its name>.<the main domain>`, for example `gaiaserver.example.com`: a route in its Cloudflare tunnel, and
+the DNS record when a Cloudflare token is saved here. `--domain NAME` on `join` picks another one, `--no-address` none. Change it
+later with `server address`, or in the menu under Server Configuration. The Monitor learns the new one by itself, within half a minute.
+
+Only signed requests from the Monitor are answered on it. It is the second way to reach the server, for when its own connection to
+the Monitor is down; without an address everything else works the same. A name that a service or anything else in the tunnel already
+uses is refused, and a failure leaves the old address in place.
+
+## Pushes
+
+ATS receives no webhooks. The Monitor does, and hands each push to the server over the same connection. When it asks which pushes
+were missed (`push.heads`), this server looks at the newest commit of its services' branches with `git ls-remote`. Automatic updates
+can be turned off for each service, here or in the Monitor.
 
 ## What is checked
 
@@ -31,12 +49,15 @@ Restart the ATS daemon after joining (`sudo systemctl restart ats`). The daemon 
   Monitor already holds and sends no key.
 - Plain `http://` Monitor addresses are refused (loopback only with `ATS_AGENT_ALLOW_HTTP=1`, for tests).
 
-## Converting the primary Local
+## A primary Local from an earlier setup
 
-`server convert-to-global` keeps the server's ID, makes a fresh key, clears the webhook hostname and leaves the old
-registry (paired servers, mappings, mutes, alert settings) in place for the Monitor's `migrate` command. After the daemon
-restarts, this server no longer runs the webhook receiver, so have ats-webhook ready to take over its port. The ats-monitor
-repository's `docs/docker.md` has the whole move in order, without losing a push.
+It keeps working after the update: its old Monitor manages the servers and `ats_old_receiver.py` receives the pushes, until it
+moves. `docs/docker.md` in ats-monitor has the move. Its last step, `docker/move.py join`, makes this server join the new Monitor,
+which takes over the pushes on the same port, and goes back by itself if anything fails.
+
+By hand, `server convert-to-global` keeps the server's ID, makes a fresh key, clears the webhook hostname and leaves the old
+registry (paired servers, mappings, mutes, alert settings) in place for the Monitor's `migrate` command. From then on nothing here
+receives pushes. `server doctor` says when a server is still a primary Local. A new server cannot become one.
 
 A service whose program now runs elsewhere on this server (the Monitor in Docker, for one) can be deleted in ATS: when something
 else answers on its port, its Cloudflare route and DNS record are kept.
