@@ -7,6 +7,8 @@
     POST /agent/v1/ai     an AI session on a server (through that server's ATS) asks ATS on a target server to do something.
                           The Monitor checks its AI rules for that pair of servers, hands the request to the target, and
                           answers with the result, or with a job ID to ask about again when it takes longer.
+    POST /agent/v1/move   the server a site is being moved to asks the old one for what it needs. The Monitor passes on only
+                          questions of a move it started, from that move's new server to its old one (moves.py).
 
 Neither endpoint uses the browser sign-in: a join is authorized by its code, a poll by the server's key (same signature,
 120-second window and one-use nonce as every other signed request). They exist only in control mode
@@ -25,6 +27,7 @@ bp = Blueprint('agent', __name__)
 JOIN_PATH = '/agent/v1/join'
 POLL_PATH = '/agent/v1/poll'
 AI_PATH = '/agent/v1/ai'
+MOVE_PATH = '/agent/v1/move'
 HOLD = float(os.environ.get('MONITOR_AGENT_HOLD', '25'))
 MAX_POLL_BODY = 5 * 1024 * 1024
 
@@ -111,6 +114,38 @@ def poll():
         time.sleep(pause)                  # gevent-patched in the Monitor: other requests keep running
         pause = min(pause * 1.3, 0.25)
     return jsonify(ok=True, monitor_id=node['id'], requests=requests)
+
+
+def _signed(path, limit):
+    """(store, node, server, data) of a signed request, or the refusal to answer with."""
+    store, node = _store()
+    if not node:
+        return (jsonify(ok=False), 404), None, None, None
+    length = request.content_length
+    if length is None or not 0 < length <= limit:
+        return (jsonify(ok=False), 413), None, None, None
+    request.max_content_length = limit
+    raw = request.get_data(cache=False)
+    try:
+        _, server = store.agent_authenticate(path, raw, _headers())
+    except PermissionError:
+        return (jsonify(ok=False, error='unauthorized', server_time=int(time.time())), 401), None, None, None
+    if request.headers.get('X-ATS-Monitor') != node['id']:
+        return (jsonify(ok=False, error='This server joined a different Monitor'), 409), None, None, None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    return (None if isinstance(data, dict) else (jsonify(ok=False), 400)), node, (store, server), data
+
+
+@bp.post(MOVE_PATH)
+def move():
+    refused, node, who, data = _signed(MOVE_PATH, 300 * 1024)
+    if refused:
+        return refused
+    import moves
+    return jsonify(dict(moves.answer(*who, data), monitor_id=node['id']))
 
 
 def _run_ai(store, jid):

@@ -3006,6 +3006,8 @@ def _own_service_logs(name: str) -> None:
 def _systemctl(action: str, name: str) -> None:
     """Run `systemctl <action> <name>`; raise ServiceOpError on failure."""
     if action in ("start", "restart"):
+        import ats_move
+        ats_move.may_start(sys.modules[__name__], name)       # a copy that a move switched off must not run beside the live one
         _own_service_logs(name)
         # A deliberate start (deploy, webhook update, rollback, the Restart button) must not be refused because earlier
         # deliberate restarts used up systemd's start limit: merging four pull requests in a minute restarted the Monitor
@@ -6992,7 +6994,8 @@ async def _midnight_backup_run(done):
     if services:
         loop = asyncio.get_running_loop()
         for svc in services:
-            if svc['name'] in done:
+            import ats_move
+            if svc['name'] in done or ats_move.asleep(sys.modules[__name__], svc['name']):      # moved away: backed up where it runs
                 continue
             try:
                 # An explicit per-service schedule overrides the legacy midnight job,
@@ -7310,9 +7313,11 @@ async def run_daemon():
     import ats_cluster
     import ats_fleet
     import ats_balance
+    import ats_move
     registry = ats_cluster.Store()
     node = registry.node()
     _daemon_task(ats_balance.worker(sys.modules[__name__]))   # load-balanced sites: this server checks its own copies
+    _daemon_task(ats_move.worker(sys.modules[__name__]))      # a move that was cut off ends with exactly one server serving
     _daemon_task(ats_fleet.backup_worker(registry))      # the registry holds every key: back it up daily
     if node and node['role'] == 'global':
         import ats_operations

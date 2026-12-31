@@ -32,6 +32,7 @@ class FakeCloudflare:
         self.allow_edit = True
         self.fail = {}                       # 'POST'/'DELETE'/'GET'/'PATCH' -> HTTP status to answer with
         self.after_list = None               # callable run after a records listing (to simulate a race)
+        self.connected = lambda tunnel_id: self.tunnels[tunnel_id]['connections']      # who holds a tunnel open right now
         self._next = 0
         self._lock = threading.Lock()
         outer = self
@@ -120,6 +121,8 @@ class FakeCloudflare:
             return 200, {'success': True, 'errors': [], 'result': dict(tunnel, deleted_at='2026-01-01T00:00:00Z', status='down')}, None
         if tunnel is None or tunnel['account'] != account or tunnel['deleted']:
             return self._fail(404, 'Tunnel not found', 1003)
+        if connections and method == 'GET':
+            return 200, {'success': True, 'errors': [], 'result': self.connected(tunnel_id)}, None
         if connections:
             tunnel['connections'] = []
             return 200, {'success': True, 'errors': [], 'result': None}, None

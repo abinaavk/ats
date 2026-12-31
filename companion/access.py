@@ -39,7 +39,7 @@ GROUPS = {
 HIDDEN = '********'
 THIS = 'this'                  # the server's id where no registry is set up: this Monitor manages only its own server
 PUBLIC = {'login', 'static', 'pwa_worker', 'app_login', 'app_session',
-          'agent.join', 'agent.poll', 'agent.ai', 'push.receive',          # each of these authorizes its own requests
+          'agent.join', 'agent.poll', 'agent.ai', 'agent.move', 'push.receive',          # each of these authorizes its own requests
           'oauth.protected_resource', 'oauth.server_metadata', 'oauth.register', 'oauth.token', 'oauth.revoke'}
 
 # Who may use an endpoint, when it is not about one service or database.

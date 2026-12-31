@@ -1,17 +1,17 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "7df1e8a7cc934905f06d272d5d824aee19b31808",
+ "commit": "54bf2dc6c83bcfbae6783420f4dbd77722786dab",
  "files": {
-  "access.py": "fdfba92fbeaa4b0dbdcdfba662ef9a7e37c9192e4ad2dc5724e708dfe9c2ebe9",
+  "access.py": "a4d94129b57ae8fcba0b2fb9ba0257b4b03c498a96acca839bdf8dcaec28a2ec",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
   "activity.py": "0b15268ca4575a37866e9126d25390ddaf0dfa688a8cf7d685a2b1d5cb337540",
-  "agent_api.py": "c63165f2907aa28e92a67e7ae1bde9a31433e0ab3353a0a3b9ce4da9050039d8",
+  "agent_api.py": "5a0886645b1f1fa31168d3f454813469bd8276aa17f933922a0508c0c1ed49c6",
   "ai_limits.py": "4436c1b41bf3eb843b06c9c601418063cd5a498f72e6d8301eb7f8821c1c7f48",
   "ai_rules_api.py": "1231e4667ef0d170c2a40b2623555a1b79d9e9a5466bfd4556d0a3ac1877f8f5",
   "ai_sessions.py": "24b7a48db2e657c21aecb69c7a54f3f7816939de94897864a533519689dfc1b5",
   "api_keys.py": "e522f6a5f7be633d0930b670b0ddb6d6682b44c7c2e819cd12d231934ddbde56",
   "api_v1.py": "5df78534625dc898b334dc17cea5543cdc6d55e1c8ef0a7ec6e06a865b7e2485",
-  "app.py": "87802e32df59d1e3fc50cf1846958dddda95fc5f1f7c29b3991169afebd1b5d6",
+  "app.py": "05c78eea352ffc662f3a7b31f3187b97ef9de42b9985d98adfbda5ec154d5327",
   "ats_config.py": "086d34a3d228f78757f334ad00d01bfc6a1ea42e873622075975205bf58c69b9",
   "balance.py": "f3d89499ee5787849158e6185c104ccb81afc6066875acb28ca9abf5fcedeb3a",
   "central_backups.py": "90325ecc1c906b6030f13c2ff61d73c8024518be09d4e7bce46e6cc7a7ff4880",
@@ -27,6 +27,7 @@
   "log_api.py": "34868767f431f17ac28328f74328c4bfab5f375d432afd9c410ec03e1a51eb2d",
   "manage_api.py": "522805a27972595f78c51b0620523cc4b8fed18443b4f265e229ea914285c1e7",
   "mcp_server.py": "13bb4c744bf9c4dec9c7e843ebd1da3bb53b35f7f10cbd8dc670f4ca3da4f2e9",
+  "moves.py": "2f52f9dde496ab2d5ae26aec226c443e4209ec9d039a90c64a7b1a3982ae3633",
   "oauth.py": "0a86f931ab75c562d73f493e7c8df7c2dd9ec21eb2662c0937dc9f188ab8cb4e",
   "operations.py": "70ef7f45c37d984664d4ec6f3bdb8e6d0a87a86de3edae5ea6723179b748a105",
   "ptyutil.py": "d337fa96a986b930835c8d3c99434aba1ea600ea4f897039c18ab4b8d16f58cd",
@@ -35,6 +36,6 @@
   "remote_host.py": "aaa4fe77999497525bef5c099c365773e06e091fc2403cd30ef4341b79f52d69",
   "remote_terminal.py": "4c143d5daef0552051dfe0f9920e4f30b1bca33dbe08d3856b2d3ff9e515f5ec",
   "security.py": "fab2dbc365ad67d60484db0d6cd6e05f67ccda24ccec8f86cde150b6e81bcb82",
-  "servers_api.py": "575b73f5215aba86a0cdc8003750712f4ceb98b0ad94af220652b7b4fc9f53e2"
+  "servers_api.py": "431c5822725a069f561b84c26afeb8ccbd32ca4b39a58fb16dd02f2d5d49811b"
  }
 }

@@ -229,6 +229,10 @@ def verify_backup(a, args):
 
 
 def sample(a, s, now):
+    import ats_move
+    if ats_move.asleep(a, s['name']):                          # switched off on purpose: nothing to report
+        for kind in (':health', ':service'): alert(a, s['name'] + kind, s['name'], kind[1:], '', False)
+        return
     cfg = config(a, s['name'])
     status = 'unknown'
     cpu_ns = memory = cpu = latency = ok = error = None
@@ -313,12 +317,14 @@ def _apply_retention(a, name, keep_count):
 def scheduled_backups(a):
     """Make the backups that are due. Separate from the sampling, so a large backup never makes monitoring look stopped."""
     import ats_api
+    import ats_move
     init(a)
     made = 0
     with _single(a, '.operations-backups.lock') as mine:
         if not mine: return {'busy': True}
         for s in _services(a):
             name, now = s['name'], time.time()
+            if ats_move.asleep(a, name): continue               # moved away: backed up where it runs
             with connection(a) as c:
                 scheduled = c.execute('SELECT * FROM ops_config WHERE name=?', (name,)).fetchone()
             if not scheduled: continue
