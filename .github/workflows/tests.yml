@@ -44,3 +44,5 @@ jobs:
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_move 5
       - name: Live copies on a second server
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_copies 4
+      - name: The second server takes over by itself
+        run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_takeover 4

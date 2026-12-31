@@ -33,6 +33,9 @@ class FakeCloudflare:
         self.fail = {}                       # 'POST'/'DELETE'/'GET'/'PATCH' -> HTTP status to answer with
         self.after_list = None               # callable run after a records listing (to simulate a race)
         self.connected = lambda tunnel_id: self.tunnels[tunnel_id]['connections']      # who holds a tunnel open right now
+        self.d1 = {}                         # D1 databases: id -> (name, account, sqlite3 connection)
+        self.no_d1 = set()                   # tokens without the permission for D1
+        self.out = set()                     # tokens whose server cannot reach Cloudflare now
         self._next = 0
         self._lock = threading.Lock()
         outer = self
@@ -139,11 +142,49 @@ class FakeCloudflare:
             return 200, {'success': True, 'errors': [], 'result': dict(tunnel)}, None
         return self._fail(405, 'Method not allowed', 7001)
 
+    def d1_api(self, method, path, body, token, seen):
+        import sqlite3
+        import uuid
+        account, ident, query = re.fullmatch(r'/accounts/([^/]+)/d1/database(?:/([^/]+))?(/query)?', path).groups()
+        if account not in seen or token in self.no_d1:
+            return self._fail(403, 'Authentication error', 10000)
+        ok = lambda result: (200, {'success': True, 'errors': [], 'messages': [], 'result': result}, None)
+        if ident is None:
+            if method == 'GET':
+                return ok([{'uuid': k, 'name': v[0]} for k, v in self.d1.items() if v[1] == account])
+            if any(v[0] == body['name'] and v[1] == account for v in self.d1.values()):
+                return self._fail(400, 'A database with that name already exists', 7502)
+            ident = str(uuid.uuid4())
+            self.d1[ident] = (body['name'], account, sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None))
+            self.d1[ident][2].row_factory = sqlite3.Row
+            return ok({'uuid': ident, 'name': body['name']})
+        if ident not in self.d1 or self.d1[ident][1] != account:
+            return self._fail(404, 'The database could not be found', 7404)
+        if method == 'DELETE':
+            del self.d1[ident]
+            return ok(None)
+        db, out = self.d1[ident][2], []
+        try:
+            db.execute('BEGIN')                                # one request is one transaction
+            for one in body.get('batch') or [body]:
+                assert all(isinstance(p, str) for p in one.get('params') or []), 'D1 takes text'
+                cursor = db.execute(one['sql'], one.get('params') or [])
+                out.append({'success': True, 'results': [dict(r) for r in cursor.fetchall()], 'meta': {'changes': max(cursor.rowcount, 0)}})
+            db.execute('COMMIT')
+        except sqlite3.Error as error:
+            db.execute('ROLLBACK')
+            return self._fail(400, f'{error}: SQLITE_ERROR', 7500)
+        return ok(out)
+
     def dispatch(self, method, target, body, authorization):
         token = (authorization or '')[len('Bearer '):] if (authorization or '').startswith('Bearer ') else None
         if token not in self.tokens:
             return self._fail(401, 'Invalid API Token (got %s)' % (authorization or 'nothing'), 9109)
         seen = self.tokens[token]
+        if token in self.out:
+            return self._fail(503, 'cannot be reached (the test says so)')
+        if '/d1/database' in target:
+            return self.d1_api(method, urlsplit(target).path.replace('/client/v4', '', 1), body, token, seen)
         if method in self.fail:
             return self._fail(self.fail[method], 'injected failure', 1234)
         parts = urlsplit(target)

@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT)]
 import ats_cluster  # noqa: E402
+import ats_judge  # noqa: E402
 import database_env  # noqa: E402
 import fake_cloudflare  # noqa: E402
 import harness  # noqa: E402
@@ -154,6 +155,13 @@ def line(app, kept=[]):                                       # as ats_copies.wo
 threading.Thread(target=again, args=(.3, line), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.rounds), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.tick), daemon=True).start()
+threading.Thread(target=again, args=(.3, ats_copies.keep_out), daemon=True).start()
+def judged():
+    while True:
+        try: ats_copies.judge(app)
+        except Exception as error: print('judge', error, file=sys.stderr, flush=True)
+        ats_copies.WAKE.wait(4)
+threading.Thread(target=judged, daemon=True).start()
 again(.3, ats_move.tick, ats_balance.tick)
 '''
 
@@ -405,9 +413,26 @@ ats_databases.GATE_USER = 'nogroup'
                     yield config['tunnel'], config['ingress']
 
 
+def token(name):
+    """Each server has a Cloudflare token of its own."""
+    return (name + '-') * 8 + 'token'
+
+
 def children(pid):
     out = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()
     return {x for c in map(int, out) for x in {c, *children(c)}}
+
+
+def judge_table():
+    import sqlite3
+    db = sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.executescript(ats_judge.TABLES)
+    return db
+
+
+def judge_query(db, sql, params):
+    return [dict(r) for r in db.execute(sql, [str(p) for p in params])]
 
 
 _turn = itertools.count()
@@ -457,6 +482,7 @@ class World:
         self.record, self.wires = {}, {}                      # what the Monitor knows of who is primary; the network in front of each link
         self.down, self.asked = set(), []                     # names of servers the Monitor cannot reach now
         self.hook, self.real = None, None
+        self.away, self.judged, self.judging, self.table = False, [], threading.Lock(), judge_table()
         if monitor:
             self.url, self.real = monitor[0], list(monitor[1]) + ['']
             return
@@ -489,12 +515,14 @@ class World:
         """This server's line to the internet: visitors, the Monitor and the other server all go through it."""
         (self.offline.discard if up else self.offline.add)(name)
         (self.down.discard if up else self.down.add)(name)
+        (self.cf.out.discard if up else self.cf.out.add)(token(name))
         for wire in self.wires.values():                      # what it asks and what it is asked
             wire.set('up' if up else 'silent')
 
     def machine(self, name, **kw):
         self.machines[name] = Machine(self, name, **kw)
-        self.machines[name].api('cloudflare.accounts.add', {'token': fake_cloudflare.TOKEN})
+        self.cf.add_token(token(name), self.cf.accounts)
+        self.machines[name].api('cloudflare.accounts.add', {'token': token(name)})
         return self.machines[name]
 
     def push(self, version):
@@ -507,6 +535,10 @@ class World:
     def pass_on(self, headers, body):
         """What the Monitor does with /agent/v1/move."""
         caller = next(m for m in self.machines.values() if m.id == headers['X-ATS-Server'])
+        if self.away:                                         # the Monitor itself is off
+            return None
+        if body['what'] == 'copy.judge':
+            return None if caller.name in self.down or not caller.on else {'ok': True, 'result': {'ok': True, 'data': self.judge(caller, body['id'], body['args'])}}
         if body['what'] == 'copy.who':
             return None if caller.name in self.down or not caller.on else {'ok': True, 'result': {'ok': True, 'data': self.record.get(body['id']) or {}}}
         other = self.moves[body['id']][0 if self.moves[body['id']][1] is caller else 1]
@@ -529,6 +561,16 @@ class World:
         if caller.name in self.down or not caller.on:
             return None                                       # the answer was lost on the way back
         return {'ok': True, 'result': result}
+
+    def judge(self, caller, ident, args):
+        """What the Monitor answers: the same rules as the record at Cloudflare (ats_judge.py), on a table of its own."""
+        with self.judging:
+            answer = ats_judge.record(None, {'id': ident, 'backup': {}}, caller.id, args, ask=lambda sql, *params: judge_query(self.table, sql, params), later=2)
+        self.judged.append((caller.name, args['do'], answer))
+        return dict(answer or {'granted': False}, judge=True)
+
+    def switches_by_itself(self, ident, primary, secondary, table=None):
+        judge_query(table or self.table, "INSERT INTO sets(id, primary_id, secondary_id, epoch, auto, in_step, says) VALUES(?, ?, ?, '1', '1', '0', '0')", (ident, primary.id, secondary.id))
 
     moves = {}
 
