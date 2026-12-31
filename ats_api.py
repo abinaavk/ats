@@ -465,6 +465,9 @@ def backup_delete(a,args):
 
 
 def run(a,op,args):
+    import ats_move
+    if op in ats_move.OPS:return ats_move.run(a,op,args)
+    ats_move.guard(a,op,args)
     if op.startswith('log.'):
         import ats_oplog
         return ats_oplog.run(a,op,args)

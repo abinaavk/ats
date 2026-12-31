@@ -1,0 +1,468 @@
+"""Disposable servers that really run what ATS starts: the real headless CLI, the real daemon loops, real git, real PostgreSQL and a
+real small site that writes to SQLite, to PostgreSQL and to a folder. Only systemd, cloudflared, the Monitor's passing on of questions
+and Cloudflare itself are played here. A server can lose its power (everything on it dies at once) and boot again.
+
+Used by the tests of moving, copying and taking over (test_move.py). Needs root and PostgreSQL's server programs."""
+import os
+os.environ.setdefault('ATS_GITHUB_CLI', 'off')
+import http.client
+import http.server
+import json
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path[:0] = [str(HERE), str(ROOT)]
+import ats_cluster  # noqa: E402
+import database_env  # noqa: E402
+import fake_cloudflare  # noqa: E402
+import harness  # noqa: E402
+
+REPO = 'https://github.com/o/r.git'
+MONITOR = 'e' * 32
+
+# The site. Every write goes to all the places it has, and is answered only when all of them have it.
+SERVER = '''
+import http.server, json, os, sqlite3, sys, threading, urllib.parse
+sys.path.insert(0, %r)
+import ats_pgwire as pg
+data = os.environ['ATS_DATABASE_DIR']; url = os.environ.get('DATABASE_URL'); lock = threading.Lock()
+os.makedirs(data + '/uploads', exist_ok=True)
+lite = sqlite3.connect(data + '/app.db', check_same_thread=False); lite.execute('PRAGMA journal_mode=WAL')
+lite.execute('CREATE TABLE IF NOT EXISTS notes(n INTEGER PRIMARY KEY)'); lite.commit()
+def big(work):
+    u = urllib.parse.urlsplit(url)
+    with pg.Connection(u.hostname, u.port, u.username, u.path[1:], password=u.password) as c: return work(c)
+if url: big(lambda c: c.run('CREATE TABLE IF NOT EXISTS notes(n INTEGER PRIMARY KEY)'))
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def answer(self, value, status=200):
+        raw = json.dumps(value).encode(); self.send_response(status); self.send_header('Content-Length', str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        with lock:
+            self.answer({'home': data, 'version': VERSION, 'secret': os.environ.get('SECRET'), 'lite': [r[0] for r in lite.execute('SELECT n FROM notes ORDER BY n')],
+                         'big': big(lambda c: [int(r[0]) for r in c.query('SELECT n FROM notes ORDER BY n').rows]) if url else None,
+                         'files': sorted(int(x) for x in os.listdir(data + '/uploads'))} if self.path == '/state' else {})
+    def do_POST(self):
+        n = int(self.path[1:])
+        try:
+            with lock:
+                lite.execute('INSERT INTO notes VALUES (?)', (n,)); lite.commit()
+                if url: big(lambda c: c.run('INSERT INTO notes VALUES (%%d)' %% n))
+                with open(data + '/uploads/%%d' %% n, 'w') as f: f.write('x' * n)
+            self.answer({'saved': n})
+        except Exception as error:
+            self.answer({'error': str(error)}, 500)
+VERSION = 1
+class S(http.server.ThreadingHTTPServer): daemon_threads = True
+S(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()
+''' % str(ROOT)
+
+SYSTEMCTL = '''#!%(python)s
+import json, os, re, signal, subprocess, sys, time
+state, units = os.environ['FAKE_STATE'], %(units)r
+args = [x for x in sys.argv[1:] if not x.startswith('-')]
+now = '--now' in sys.argv
+verb, names = args[0], args[1:]
+with open(state + '/calls.log', 'a') as f: f.write('systemctl ' + ' '.join(sys.argv[1:]) + '\\n')
+pidfile = lambda n: state + '/pid_' + n
+def pid(n):
+    try:
+        p, began = open(pidfile(n)).read().split()
+        fields = open('/proc/%%s/stat' %% p).read().rsplit(')', 1)[1].split()
+        return int(p) if fields[19] == began and fields[0] != 'Z' else None
+    except (OSError, ValueError, IndexError): return None
+def stop(n):
+    p = pid(n)
+    if p:
+        os.killpg(p, signal.SIGINT if n == 'ats-postgres' else signal.SIGTERM)
+        for _ in range(600):
+            if not pid(n): break
+            time.sleep(.05)
+        else: os.killpg(p, signal.SIGKILL)
+    if os.path.exists(pidfile(n)): os.unlink(pidfile(n))
+def start(n):
+    if pid(n): return
+    if os.path.exists(state + '/refuse_' + n): sys.exit('refused by the test')
+    text = open(units + '/' + n + '.service').read() if n != 'cloudflared' else 'ExecStart=cloudflared'      # the one from before ATS
+    get = lambda k: re.findall('^' + k + '=(.*)$', text, re.M)
+    env = dict(os.environ)
+    for line in get('Environment'):
+        for k, v in re.findall(r'"?([A-Z_]+)=([^"\\n]*)"?', line)[:1]: env[k] = v
+    for path in get('EnvironmentFile'):
+        path = path.lstrip('-')
+        if os.path.exists(path):
+            for line in open(path):
+                if '=' in line:
+                    k, v = line.rstrip('\\n').split('=', 1); env[k] = json.loads(v) if v.startswith('"') else v
+    command, cwd = get('ExecStart')[0].split(), (get('WorkingDirectory') or ['/'])[0]
+    if n == 'ats-postgres': command = ['runuser', '-u', 'postgres', '--'] + command
+    elif 'cloudflared' in n: command = ['sleep', '1000000']
+    else: command = ['python3', 'server.py']
+    log = open(state + '/' + n + '.log', 'ab')
+    p = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    open(pidfile(n), 'w').write('%%d %%s' %% (p.pid, open('/proc/%%d/stat' %% p.pid).read().rsplit(')', 1)[1].split()[19]))
+def enabled(n, on):
+    path = state + '/enabled_' + n
+    if on: open(path, 'w').close()
+    elif os.path.exists(path): os.unlink(path)
+if verb == 'is-active': print('active' if pid(names[0]) else 'inactive'); sys.exit(0 if pid(names[0]) else 3)
+if verb == 'show': print('ActiveState=' + ('active' if pid(names[0]) else 'inactive')); sys.exit()
+for n in names:
+    n = n.removesuffix('.service')
+    if verb in ('enable', 'disable'): enabled(n, verb == 'enable')
+    if verb in ('stop', 'restart') or (verb == 'disable' and now): stop(n)
+    if verb in ('start', 'restart') or (verb == 'enable' and now): start(n)
+'''
+
+DAEMON = '''
+import sys, time, importlib.util
+sys.path.insert(0, %(root)r)
+spec = importlib.util.spec_from_file_location('ats_daemon_app', %(fixture)r)
+app = importlib.util.module_from_spec(spec); sys.modules['ats_daemon_app'] = app; spec.loader.exec_module(app)
+import ats_agent, ats_balance, ats_cluster, ats_move, ats_remote
+if %(real)r:                                                  # answers a real Monitor, as the daemon does
+    ats_remote.OPS_DB, ats_remote.LOG_APP = app.DB_FILE, app
+    ats_agent.start(ats_cluster.Store())
+while True:
+    for tick in (ats_move.tick, ats_balance.tick):
+        try: tick(app)
+        except Exception as error: print('tick', error, file=sys.stderr, flush=True)
+    time.sleep(.3)
+'''
+
+
+def git(cwd, *args):
+    return subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Machine:
+    """One server: its own ATS folder, storage, PostgreSQL and processes."""
+    def __init__(self, world, name, settings=''):
+        self.world, self.name = world, name
+        env = harness.load_app()
+        self.root, self.state = Path(env.root), Path(env.state)
+        env.close()                                           # only its files are wanted: every command here is a process of its own
+        self.root.mkdir(exist_ok=True)
+        os.chmod(self.root, 0o755)
+        world.case.addCleanup(self.destroy)
+        for folder in ('bin', 'state', 'ats_home', 'storage', 'units', 'rotate', 'lib', 'init.d', 'cloudflared', 'gate', 'gate-state', 'socket'):
+            (self.root / folder).mkdir(exist_ok=True)
+        import shutil
+        shutil.chown(self.root / 'socket', 'postgres')
+        for tool, body in harness._FAKES.items():
+            if tool not in ('git', 'systemctl', 'node'):
+                self.tool(tool, body)
+        self.tool('systemctl', SYSTEMCTL % {'python': sys.executable, 'units': str(self.root / 'units')})
+        self.tool('cloudflared', '#!/bin/sh\nexit 0\n')
+        self.config = self.root / 'config.yml'
+        self.config.write_text(yaml.safe_dump({'service_user': 'root', 'service_group': 'root', 'main_domain': 'example.com', 'default_storage': str(self.root / 'storage'),
+                                               'cloudflare_config': str(self.root / 'cloudflared.yml'), 'ats_home': str(self.root / 'ats_home')}))
+        tunnel = {'home': '1', 'cloud': '2', 'third': '3'}[name] * 8 + '-2222-3333-4444-555555555555'
+        (self.root / 'cloudflared.yml').write_text(f'tunnel: {tunnel}\ningress:\n  - service: http_status:404\n')
+        ports = world.base + {'home': 0, 'cloud': 40, 'third': 80}[name]
+        fixture = self.root / 'fixture.py'
+        fixture.write_text(f'''import os
+os.geteuid = lambda: 0
+exec(compile(open({str(ROOT / "app.py")!r}).read(), {str(ROOT / "app.py")!r}, "exec"), globals())
+SYSTEMD_DIR = {str(self.root / "units")!r}
+LOGROTATE_DIR = {str(self.root / "rotate")!r}
+SYSTEM_UNIT_DIRS = ({str(self.root / "lib")!r},)
+SYSV_INIT_DIR = {str(self.root / "init.d")!r}
+RESTART_SETTLE_SECONDS = .2
+import ats_api, ats_databases, ats_move
+ats_databases.FIRST_PORT = {ports}
+_run = ats_api.run                                            # every server here has ports of its own, as if it were alone on its machine
+ats_api.run = lambda a, op, args: {{'port': next(p for p in range({ports + 10}, {ports + 40}) if not a.db.query('SELECT 1 FROM services WHERE port=?', (p,), fetch_one=True))}} if op == 'ports.suggest' else _run(a, op, args)
+ats_databases.GATE_USER = 'nogroup'
+{settings}
+{world.settings}
+''')
+        self.fixture = fixture
+        (self.root / 'launch.py').write_text(f'import sys\nsys.path.insert(0, {str(ROOT)!r})\nfrom ats_headless import main\nsys.exit(main({str(fixture)!r}))\n')
+        (self.root / 'daemon.py').write_text(DAEMON % {'root': str(ROOT), 'fixture': str(fixture), 'real': bool(world.real)})
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(('ATS_', 'FAKE_', 'PG'))},
+                    'ATS_GITHUB_CLI': 'off', 'ATS_CONFIG_FILE': str(self.config), 'ATS_HOME': str(self.root / 'ats_home'), 'ATS_CLUSTER_DB': str(self.root / 'cluster.sqlite3'),
+                    'FAKE_STATE': str(self.state), 'ATS_RUN_DIR': str(self.state / 'run'), 'PATH': f'{self.root / "bin"}:{os.environ["PATH"]}',
+                    'ATS_CLOUDFLARE_API': world.cf.url, 'ATS_TUNNEL_DIR': str(self.root / 'cloudflared'), 'ATS_CLOUDFLARED_BIN': str(self.root / 'bin/cloudflared'),
+                    'ATS_DB_SOCKET_DIR': str(self.root / 'socket'), 'ATS_DB_GATE_DIR': str(self.root / 'gate'), 'ATS_DB_STATE': str(self.root / 'gate-state/gateway.json'),
+                    'ATS_AGENT_ALLOW_HTTP': '1', 'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': f'url.{world.origin}.insteadOf', 'GIT_CONFIG_VALUE_0': REPO,
+                    'GIT_CONFIG_KEY_1': 'safe.directory', 'GIT_CONFIG_VALUE_1': '*', 'NO_PROXY': '*', 'no_proxy': '*'}
+        store = ats_cluster.Store(self.env['ATS_CLUSTER_DB'])
+        self.id = store.configure_outbound(name)['id']
+        if world.real:
+            import ats_agent
+            ats_agent.join(store, world.url, world.real.pop(0), name=name)
+            self.env.update(ATS_CLI=f"{sys.executable} {self.root / 'launch.py'}", ATS_MONITOR_JOBS_DIR=str(self.root / 'jobs'), ATS_JOB_SCOPE='0')
+        else:
+            store.kv_set('monitor', {'url': world.url, 'id': MONITOR, 'name': 'Monitor', 'joined': 1})
+        self.jobs, self.daemon = [], None
+        self.api('settings.get')                              # the first start makes the records
+        subprocess.run(['systemctl', 'enable', '--now', 'cloudflared'], env=self.env, check=True)
+        self.boot()
+
+    def tool(self, name, body):
+        path = self.root / 'bin' / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    # ── power ───────────────────────────────────────────────────────────────
+    def boot(self):
+        """What systemd does: the enabled units, databases first, then the ATS daemon."""
+        names = sorted((p.name[len('enabled_'):] for p in self.state.glob('enabled_*')), key=lambda n: n != 'ats-postgres')
+        for name in names:
+            subprocess.run(['systemctl', 'start', name], env=self.env, capture_output=True, timeout=60)
+            if name == 'ats-postgres':
+                time.sleep(1)
+        with open(self.state / 'daemon.log', 'ab') as log:
+            self.daemon = subprocess.Popen([sys.executable, str(self.root / 'daemon.py')], env=self.env, stdout=log, stderr=log, start_new_session=True)
+        self.on = True
+
+    def power_off(self):
+        """Everything on this server ends in the same moment, with nothing written down."""
+        self.on = False
+        groups = [int(p.read_text().split()[0]) for p in self.state.glob('pid_*')]
+        for process in [p for p in self.jobs + [self.daemon] if p and p.poll() is None]:
+            groups.append(process.pid)
+        for sig in (signal.SIGSTOP, signal.SIGKILL):          # stopped first, so none sees another one end
+            for group in groups:
+                for victim in {group, *children(group)}:
+                    try:
+                        os.kill(victim, sig)
+                    except OSError:
+                        pass
+        for process in self.jobs + [self.daemon]:
+            if process:
+                process.wait(10)
+        for path in self.state.glob('pid_*'):
+            path.unlink()
+        for path in self.root.glob('storage/ats-postgres/*/postmaster.pid'):
+            path.unlink()                                     # a fresh boot has other process numbers; PostgreSQL would see that itself
+        for path in (self.root / 'socket').iterdir():
+            path.unlink()                                     # /run is empty after a boot
+        self.jobs = []
+
+    def destroy(self):
+        import shutil
+        if self.daemon:
+            self.power_off()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    # ── talking to it ─────────────────────────────────────────────────────────
+    def start_api(self, op, args=None, output=subprocess.PIPE):
+        process = subprocess.Popen([sys.executable, str(self.root / 'launch.py'), '--api', op], env=self.env, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE if output == subprocess.PIPE else output,
+                                   text=True, start_new_session=True)
+        process.stdin.write(json.dumps(args or {}))
+        process.stdin.close()
+        process.stdin = None
+        self.jobs.append(process)
+        return process
+
+    def result(self, process, timeout=120):
+        out, err = process.communicate(timeout=timeout)
+        self.log = [json.loads(line) for line in out.splitlines()]
+        found = [x for x in self.log if x['t'] == 'result']
+        return found[0] if found else {'ok': False, 'code': 'died', 'error': err[-2000:]}
+
+    def api(self, op, args=None, ok=True, timeout=120):
+        result = self.result(self.start_api(op, args), timeout)
+        if ok is not None and result['ok'] != ok:
+            raise AssertionError(f'{self.name}: {op}: {result}\n' + '\n'.join(x.get('m', '') for x in self.log if x['t'] == 'log'))
+        return result['data'] if result['ok'] else result
+
+    def move(self, ident):
+        return next((m for m in self.api('move.status')['moves'] if m['id'] == ident), None)
+
+    def running(self, unit):
+        return subprocess.run(['systemctl', 'is-active', unit], env=self.env, capture_output=True).returncode == 0
+
+    def connectors(self):
+        """The ingress of every tunnel this server holds open, unless its secret was changed at Cloudflare."""
+        if self.on and self.running('cloudflared'):
+            config = yaml.safe_load((self.root / 'cloudflared.yml').read_text())
+            yield config['tunnel'], config['ingress']
+        for unit in self.root.glob('units/cloudflared-ats-*.service'):
+            if self.on and self.running(unit.stem):
+                config = yaml.safe_load((self.root / 'cloudflared' / ('ats-' + unit.stem.rsplit('-', 1)[1] + '.yml')).read_text())
+                secret = json.loads(Path(config['credentials-file']).read_text())['TunnelSecret']
+                known = self.world.cf.tunnels.get(config['tunnel'])
+                if known and known['secret'] == secret:
+                    yield config['tunnel'], config['ingress']
+
+
+def children(pid):
+    out = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()
+    return {x for c in map(int, out) for x in {c, *children(c)}}
+
+
+class World:
+    """Cloudflare, GitHub, the Monitor and the visitors."""
+    def __init__(self, case, settings='', monitor=None):
+        """`monitor`: (address, join codes) of a real one, in place of the few lines below that play it."""
+        import tempfile
+        self.case, self.settings, self.machines = case, settings, {}
+        folder = tempfile.mkdtemp(prefix='ats-world-')
+        case.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
+        os.chmod(folder, 0o755)
+        self.origin = Path(folder) / 'origin'
+        self.origin.mkdir()
+        git(self.origin, 'init', '-q', '-b', 'main')
+        self.push(1)
+        self.cf = fake_cloudflare.FakeCloudflare(zones=('example.com',))
+        case.addCleanup(self.cf.close)
+        self.base = 12000 + os.getpid() % 160 * 120               # below the ports the kernel hands out
+        self.cf.connected = lambda ident: [{'id': m.name} for m in self.machines.values() for tunnel, _ in m.connectors() if tunnel == ident]
+        self.down, self.asked = set(), []                     # names of servers the Monitor cannot reach now
+        self.hook, self.real = None, None
+        if monitor:
+            self.url, self.real = monitor[0], list(monitor[1]) + ['']
+            return
+        world = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                reply = world.pass_on(self.headers, body)
+                if reply is None:
+                    self.close_connection = True              # cut off: no answer at all
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                raw = json.dumps(dict(reply, monitor_id=MONITOR)).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        self.http = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.http.daemon_threads = True
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.url = f'http://127.0.0.1:{self.http.server_port}'
+        case.addCleanup(self.http.server_close)
+        case.addCleanup(self.http.shutdown)
+
+    def machine(self, name, **kw):
+        self.machines[name] = Machine(self, name, **kw)
+        self.machines[name].api('cloudflare.accounts.add', {'token': fake_cloudflare.TOKEN})
+        return self.machines[name]
+
+    def push(self, version):
+        (self.origin / 'package.json').write_text('{}')
+        (self.origin / 'server.py').write_text(SERVER.replace('VERSION = 1', f'VERSION = {version}'))
+        git(self.origin, 'add', '-A')
+        git(self.origin, 'commit', '-q', '-m', f'v{version}')
+        return git(self.origin, 'rev-parse', 'HEAD')
+
+    def pass_on(self, headers, body):
+        """What the Monitor does with /agent/v1/move."""
+        caller = next(m for m in self.machines.values() if m.id == headers['X-ATS-Server'])
+        other = self.moves[body['id']][0 if self.moves[body['id']][1] is caller else 1]
+        self.asked.append(body['what'])
+        if self.hook:
+            self.hook(body['what'], body['args'], 'before')
+        if caller.name in self.down or not caller.on:
+            return None
+        if other.name in self.down or not other.on:
+            return {'ok': True, 'result': {'unreachable': True}}
+        args = dict(body['args'], id=body['id'], **{'from': caller.id})
+        if body['what'] == 'work':
+            other.start_api('move.work', args, output=subprocess.DEVNULL)
+            result = {'ok': True, 'data': {}}
+        else:
+            result = other.api('move.ask' if body['what'] in ('release', 'resume', 'done') else 'move.read', dict(args, what=body['what']), ok=None)
+            result = result if isinstance(result, dict) and result.get('ok') is False else {'ok': True, 'data': result}
+        if self.hook:
+            self.hook(body['what'], body['args'], 'after')
+        if caller.name in self.down or not caller.on:
+            return None                                       # the answer was lost on the way back
+        return {'ok': True, 'result': result}
+
+    moves = {}
+
+    # ── a visitor ─────────────────────────────────────────────────────────────
+    def serving(self, domain='demo.example.com'):
+        """[(server, port)] Cloudflare would send a visitor to, going by the DNS record."""
+        record = self.cf.named(domain)
+        found = []
+        for m in self.machines.values():
+            for tunnel, ingress in m.connectors():
+                if record and record[0]['content'].startswith(tunnel):
+                    found += [(m, int(r['service'].rsplit(':', 1)[1])) for r in ingress if r.get('hostname') == domain]
+        return found
+
+    def visit(self, method='GET', path='/state', domain='demo.example.com', timeout=5):
+        served = self.serving(domain)
+        if not served:
+            return 530, None
+        connection = http.client.HTTPConnection('127.0.0.1', served[0][1], timeout=timeout)
+        try:
+            connection.request(method, path)
+            answer = connection.getresponse()
+            return answer.status, json.loads(answer.read() or b'null')
+        except OSError:
+            return 502, None
+        finally:
+            connection.close()
+
+
+class Writer(threading.Thread):
+    """A visitor who saves something again and again, and remembers what was answered with "saved"."""
+    def __init__(self, world, first=1, pause=.05):
+        super().__init__(daemon=True)
+        self.world, self.n, self.pause = world, first, pause
+        self.saved, self.gaps, self.two, self.bad = [], [], 0, None
+        self.halt = threading.Event()
+        self.start()
+
+    def run(self):
+        while not self.halt.is_set():
+            served = self.world.serving()
+            self.two += len(served) > 1
+            status, value = self.world.visit('POST', f'/{self.n}')
+            now = time.monotonic()
+            if status == 200:
+                self.saved.append(self.n)
+                if self.bad:
+                    self.gaps.append(now - self.bad)
+                    self.bad = None
+            else:
+                self.bad = self.bad or now
+            self.n += 1
+            time.sleep(self.pause)
+
+    def end(self):
+        self.halt.set()
+        self.join(20)
+        return self
+
+
+def missing():
+    return 'turned off with ATS_WHOLE_SERVERS=off' if os.environ.get('ATS_WHOLE_SERVERS') == 'off' else database_env.missing()
+
+
+class WorldCase(unittest.TestCase):
+    settings = ''
+
+    def setUp(self):
+        if missing():
+            self.skipTest(missing())
+        self.world = World(self, self.settings)
+
+    def until(self, check, seconds=30, what='it'):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            value = check()
+            if value:
+                return value
+            time.sleep(.2)
+        self.fail(f'{what} did not happen in {seconds} seconds')

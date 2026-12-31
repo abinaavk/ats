@@ -27,4 +27,18 @@ jobs:
         run: python -m compileall -q .
       # ATS is root-only (it refuses to start otherwise), so its suite runs as root, as it does on a server.
       - name: Unit tests
-        run: sudo -E env "PATH=$PATH" python -m unittest discover -s tests
+        run: sudo -E env "PATH=$PATH" ATS_WHOLE_SERVERS=off python -m unittest discover -s tests
+
+  # Whole servers with real git and PostgreSQL, whose power and connection are cut (tests/machine.py). They mostly wait, so they run side by side.
+  servers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install test dependencies
+        run: python -m pip install pyyaml psutil prometheus_client flask
+      - name: Moving a site between two servers
+        run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_move 5

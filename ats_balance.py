@@ -602,6 +602,52 @@ def pause(a, args, paused=True):
     return _public(a, name, t)
 
 
+def own(a, name):
+    """This server becomes the main one of a shared tunnel: from now on it can change its DNS record and its secret."""
+    t = _entry(a, name)
+    if t.get('role') == 'owner':
+        return t
+    with open(credentials_path(t)) as stream:
+        tag = json.load(stream)['AccountTag']
+    cfg, s = a._ats_load_config_file(), runtime_row(a, name)
+    account = next((x for x in ats_tunnels.accounts(cfg) if x['account_id'] == tag), None)
+    if account is None:
+        raise _error(a, 'The Cloudflare account that holds the tunnel of %s is not added on this server. Add it in Settings > This server > Tunnels.' % name)
+    ats_dns.Client(account['token'], None, zone_filter=account['account_id']).zone_for(s['domain'])
+    return _role(a, t['id'], name, 'owner', account['id'])
+
+
+def hand_over(a, name):
+    """The other half of own(): this server only keeps the tunnel's credentials, like any copy."""
+    return _role(a, _entry(a, name, 'owner')['id'], name, 'member', None)
+
+
+def _role(a, tunnel_id, name, role, account):
+    import ats_manage_runtime as runtime
+    with runtime.global_lock(a):
+        cfg = a._ats_load_config_file()
+        listed_accounts, listed = ats_tunnels.materialized(a, cfg)
+        t = next(x for x in listed if x['id'] == tunnel_id)
+        t.update(role=role, account=account)
+        ats_tunnels._save(a, cfg, listed_accounts, listed)
+    with edit(a) as state:
+        if name in state:
+            state[name]['role'] = role
+    return t
+
+
+def connections(a, name):
+    """How many cloudflared processes, on any server, hold this tunnel open right now, as Cloudflare sees it."""
+    t = _entry(a, name)
+    with open(credentials_path(t)) as stream:
+        tag = json.load(stream)['AccountTag']
+    account = next((x for x in ats_tunnels.accounts(a._ats_load_config_file()) if x['account_id'] == tag), None)
+    if account is None:
+        raise _error(a, 'The Cloudflare account that holds the tunnel of %s is not added on this server' % name)
+    listed = ats_tunnels._call(ats_tunnels._api(account['token']), 'GET', '/accounts/%s/cfd_tunnel/%s/connections' % (tag, t['id']))
+    return len(listed.get('result') or [])
+
+
 def env_mark(a, s, tunnel_id):
     """A fingerprint of the service's environment, to see whether two copies have the same one without sending it."""
     import ats_api

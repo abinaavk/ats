@@ -33,6 +33,7 @@ PROTOCOL = 2      # 2: a request that changes this server's key (rotate, revoke)
 JOIN_PATH = '/agent/v1/join'
 POLL_PATH = '/agent/v1/poll'
 AI_PATH = '/agent/v1/ai'
+MOVE_PATH = '/agent/v1/move'
 AI_SECONDS = 50 * 60            # as long as the Monitor lets a target take (its own Ask, then a deploy)
 HOLD = 25                    # seconds the Monitor may hold a poll open when it has nothing to send
 WORKERS = threading.BoundedSemaphore(8)
@@ -142,6 +143,37 @@ def ai_request(store, op, args, server=None, who='', *, on_wait=None, deadline=A
         if on_wait and waited % 4 == 1:
             on_wait(f"Still working on {server or 'this server'}…")
         payload = {'kind': 'ai.result', 'id': reply.get('id')}
+
+
+class Refused(Exception):
+    """The other server answered, and the answer is no."""
+    def __init__(self, message, code='failed'):
+        super().__init__(message)
+        self.code = code
+
+
+def move_request(store, ident, what, args, timeout=150):
+    """One question to the server a service is being moved away from (ats_move.py), through the Monitor, which passes on only what
+    belongs to that move. AgentError: no answer, ask again. Refused: the other server said no."""
+    node, target = store.node(), monitor(store)
+    if not node or not target:
+        raise AgentError('This server has not joined a Monitor')
+    body = json.dumps({'kind': 'move', 'id': ident, 'what': what, 'args': args, 'timeout': timeout}, separators=(',', ':')).encode()
+    headers = cluster.signed_headers(node['secret'], node['id'], body, path=MOVE_PATH)
+    headers['X-ATS-Monitor'] = target['id']
+    status, reply = _post(target['url'], MOVE_PATH, body, headers, timeout=timeout + 15)
+    if status == 404 and reply.get('monitor_id') != target['id']:
+        raise Refused('The Monitor cannot move services yet. Update it first.', 'unsupported')
+    if reply.get('monitor_id') != target['id']:
+        raise AgentError(f'The Monitor answered HTTP {status} instead of a signed reply.')
+    if status != 200 or reply.get('ok') is not True:
+        raise Refused(str(reply.get('error') or f'The Monitor refused (HTTP {status})')[:300], 'conflict')
+    result = reply.get('result')
+    if not isinstance(result, dict) or result.get('unreachable'):
+        raise AgentError('The old server does not answer the Monitor right now')
+    if result.get('ok') is not True:
+        raise Refused(str(result.get('error') or 'The old server refused')[:900], result.get('code') or 'failed')
+    return result.get('data')
 
 
 def join(store, origin, code=None, *, name=None, timeout=15):

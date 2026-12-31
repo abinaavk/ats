@@ -482,7 +482,10 @@ def engine_action(a, args):
 def write_state(a):
     """What the gateway may open: only databases with outside access on, and hashes, never secrets."""
     e, opened = engine(a), {}
+    import ats_move
     for d in _rows(a, 'SELECT * FROM managed_databases WHERE public=1'):
+        if ats_move.asleep(a, d['name'], 'databases'):          # moved to another server: this copy answers nobody
+            continue
         web = [{'role': s['role'], 'access': s['access'], 'sha256': s['sha256']} for s in secrets_of(a, d) if s['web'] and s['sha256']]
         opened[d['name']] = {'id': d['id'], 'pg': d['pg'], 'seconds': d['seconds'], 'rows': d['rows'], 'secrets': web}
     path = state_path()
@@ -1009,9 +1012,12 @@ def nightly(a):
     import ats_operations
     if not engine(a).get('port'):
         return {'made': 0, 'failed': []}
+    import ats_move
     drive, made, failed = not a.drive_problem(), 0, []
     ats_operations.init(a)
     for d in _rows(a, 'SELECT * FROM managed_databases ORDER BY name'):
+        if ats_move.asleep(a, d['name'], 'databases'):          # moved to another server, which makes the backups now
+            continue
         try:
             with _lock(a, wait=600):
                 row = dump(a, d, 'nightly')
@@ -1146,6 +1152,100 @@ def _load(a, d, database, archive):
         _tool(a, 'pg_restore', ['--no-owner', '--no-privileges', '--exit-on-error', '--single-transaction', '--dbname=' + database, archive], env)
 
 
+def _replace(a, d, archive):
+    """Rebuild a database from a dump beside the live one and swap it in at the end."""
+    q, fresh, old = pg.name, d['pg'] + '_new', d['pg'] + '_old'
+    with admin(a, timeout=6 * 3600) as c:
+        names = [r[0] for r in c.query('SELECT datname::text FROM pg_database WHERE datname IN ($1,$2,$3)', [d['pg'], fresh, old]).rows]
+        if d['pg'] not in names and old in names:                         # cut short between the two renames
+            c.run(f"ALTER DATABASE {q(old)} RENAME TO {q(d['pg'])}")
+            names.remove(old)
+        for leftover in (fresh, old):                                     # from a restore that was cut short
+            if leftover in names:
+                c.run(f'DROP DATABASE {q(leftover)}')
+        try:
+            _make_empty(a, c, d, fresh)
+            runtime.step(a, 'restore', lambda: _load(a, d, fresh, archive))
+
+            def swap():
+                c.run(f"ALTER DATABASE {q(d['pg'])} ALLOW_CONNECTIONS false")
+                try:
+                    for _ in range(50):
+                        _end_sessions(c, 'datname', d['pg'])
+                        _end_sessions(c, 'datname', fresh)
+                        if not c.query('SELECT 1 FROM pg_stat_activity WHERE datname IN ($1,$2)', [d['pg'], fresh]).rows:
+                            break
+                        time.sleep(0.1)
+                    c.run(f"BEGIN; ALTER DATABASE {q(d['pg'])} RENAME TO {q(old)}; ALTER DATABASE {q(fresh)} RENAME TO {q(d['pg'])}; COMMIT")
+                except BaseException:
+                    with contextlib.suppress(pg.PgError):
+                        c.run('ROLLBACK')
+                    c.run(f"ALTER DATABASE {q(d['pg'])} ALLOW_CONNECTIONS true")
+                    raise
+                c.run(f'DROP DATABASE {q(old)}')
+            runtime.step(a, 'swap', swap)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                with admin(a, timeout=60) as cleaner:
+                    cleaner.run(f'DROP DATABASE IF EXISTS {q(fresh)}')
+            raise
+
+
+def arrive(a, given, archive):
+    """A database that moves here from another server (ats_move.py): the same names, users and secrets, so everything that has its
+    secret goes on working, and the dump's content in place of whatever was here before. The caller holds _lock."""
+    d, held, q = given['record'], given['secrets'], pg.name
+    if not ID_RE.fullmatch(d['id']) or not NAME_RE.fullmatch(d['name']) or not re.fullmatch(r'[a-z][a-z0-9_]{1,60}', d['pg']):
+        raise DatabaseError('The other server described a database this ATS cannot make')
+    r = _roles(d)
+    logins = {r['rw']: 'write', r['ro']: 'read', r['adm']: 'write'}
+    for s in held:
+        if s['access'] not in ('write', 'read') or not (s['role'] in logins or re.fullmatch(re.escape(d['pg']) + r'_l[0-9a-f]{6}', s['role'])):
+            raise DatabaseError('The other server described a database user this ATS cannot make')
+        logins[s['role']] = s['access']
+    same = _rows(a, 'SELECT * FROM managed_databases WHERE id=? OR name=? OR pg=?', (d['id'], d['name'], d['pg']))
+    if any(x['id'] != d['id'] or x['pg'] != d['pg'] for x in same):
+        raise DatabaseError(f"This server already has a database named {d['name']}", 'conflict')
+    known = bool(same)
+    if not known:
+        _drop(a, d)                                       # users left by an attempt that was cut short; ATS has no record of them
+    with admin(a, timeout=60) as c:
+        there = {x[0] for x in c.query('SELECT rolname::text FROM pg_roles').rows}
+        for role in (r['connect'], r['own']):
+            if role not in there:
+                c.run(f'CREATE ROLE {q(role)} NOLOGIN')
+        for role, access in logins.items():
+            if role not in there:
+                _login_role(c, d, role, access, None)
+        c.run(f"GRANT ats_maintenance TO {q(r['adm'])}")
+    with records(a) as store:
+        store.execute('INSERT INTO managed_databases(id,name,pg,public,seconds,rows,created,used_by) VALUES (?,?,?,0,?,?,?,?) '
+                      'ON CONFLICT(id) DO UPDATE SET seconds=excluded.seconds, rows=excluded.rows, name=excluded.name, used_by=excluded.used_by',
+                      tuple(d[k] for k in ('id', 'name', 'pg', 'seconds', 'rows', 'created', 'used_by')))
+        gone = [x['role'] for x in store.execute('SELECT role FROM managed_secrets WHERE database_id=?', (d['id'],)) if x['role'] not in logins]
+        store.execute('DELETE FROM managed_secrets WHERE database_id=?', (d['id'],))
+        for s in held:
+            row = {k: s[k] for k in ('database_id', 'role', 'access', 'sha256', 'hint', 'service', 'variable', 'web', 'created')}
+            store.execute('INSERT INTO managed_secrets(%s) VALUES (%s)' % (','.join(row), ','.join('?' * len(row))), tuple(row.values()))
+    d = find(a, d['id'])
+    with admin(a, timeout=60) as c:
+        if not c.query('SELECT 1 FROM pg_database WHERE datname IN ($1,$2)', [d['pg'], d['pg'] + '_old']).rows:
+            _make_empty(a, c, d, d['pg'])
+    _replace(a, d, archive)
+    with admin(a, timeout=60) as c:
+        for role in logins:
+            verifier = given['verifiers'].get(role) or ''
+            if role == r['adm'] or not verifier.startswith('SCRAM-SHA-256$'):
+                verifier = ''
+            c.run(f"ALTER ROLE {q(role)} LOGIN PASSWORD {pg.literal(verifier) if verifier else 'NULL'}")
+        for role in gone:                                  # unlinked on the other server since this copy was made
+            c.run(f'DROP OWNED BY {q(role)}')
+            c.run(f'DROP ROLE IF EXISTS {q(role)}')
+    write_state(a)
+    a.audit_log('DATABASE_ARRIVED', d['name'], {'id': d['id']})
+    return d
+
+
 def restore(a, args):
     """Put a database back to a backup. It is rebuilt beside the live one and swapped in at the end, so a backup that does not load
     changes nothing; the state from just before is backed up first."""
@@ -1154,39 +1254,9 @@ def restore(a, args):
         raise DatabaseError('Type the database name to confirm the restore')
     if row['database_id'] != d['id']:
         raise DatabaseError('That backup is of another database. Bring it back as a new database instead.')
-    q, fresh, old = pg.name, d['pg'] + '_new', d['pg'] + '_old'
     with _archive(a, row) as archive:
         before = runtime.step(a, 'backup', lambda: dump(a, d, 'before restore'))
-        with admin(a, timeout=6 * 3600) as c:
-            for leftover in (fresh, old):                                     # from a restore that was cut short
-                if c.query('SELECT 1 FROM pg_database WHERE datname=$1', [leftover]).rows:
-                    c.run(f'DROP DATABASE {q(leftover)}')
-            try:
-                _make_empty(a, c, d, fresh)
-                runtime.step(a, 'restore', lambda: _load(a, d, fresh, archive))
-
-                def swap():
-                    c.run(f"ALTER DATABASE {q(d['pg'])} ALLOW_CONNECTIONS false")
-                    try:
-                        for _ in range(50):
-                            _end_sessions(c, 'datname', d['pg'])
-                            _end_sessions(c, 'datname', fresh)
-                            if not c.query('SELECT 1 FROM pg_stat_activity WHERE datname IN ($1,$2)', [d['pg'], fresh]).rows:
-                                break
-                            time.sleep(0.1)
-                        c.run(f"BEGIN; ALTER DATABASE {q(d['pg'])} RENAME TO {q(old)}; ALTER DATABASE {q(fresh)} RENAME TO {q(d['pg'])}; COMMIT")
-                    except BaseException:
-                        with contextlib.suppress(pg.PgError):
-                            c.run('ROLLBACK')
-                        c.run(f"ALTER DATABASE {q(d['pg'])} ALLOW_CONNECTIONS true")
-                        raise
-                    c.run(f'DROP DATABASE {q(old)}')
-                runtime.step(a, 'swap', swap)
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    with admin(a, timeout=60) as cleaner:
-                        cleaner.run(f'DROP DATABASE IF EXISTS {q(fresh)}')
-                raise
+        _replace(a, d, archive)
     _retain(a, d, 'before restore', 'local', KEEP_BEFORE_RESTORE)
     a.audit_log('DATABASE_RESTORED', d['name'], {'filename': row['filename'], 'before': before['filename']})
     return {'name': d['name'], 'restored': row['filename'], 'before': before['filename']}

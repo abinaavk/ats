@@ -140,6 +140,9 @@ STEP_TITLES = {
     'validate': 'Validating the config', 'write': 'Writing the config', 'restart': 'Restarting', 'checkout': 'Checking out the commit',
     'recover': 'Restoring the previous code', 'prepare': 'Updating package lists', 'install': 'Installing packages', 'enable': 'Starting the service',
     'access': 'Granting access', 'verify': 'Verifying',
+    'move_tunnel': 'Preparing the address on the old server', 'move_copy': 'Copying the files while the site runs', 'move_databases': 'Copying the databases while they run',
+    'move_hold': 'Stopping the service on the old server', 'move_last': 'Copying what changed since', 'move_check': 'Starting it on this server and checking it',
+    'move_release': 'Taking over from the old server',
 }
 
 
@@ -341,7 +344,15 @@ def hostname_free(a, s, cf, port=None):
         raise a.ServiceOpError(str(exc), 'conflict') from None
 
 
-def deploy(a, args):
+def at_commit(a, directory, wanted):
+    """Put a clone on exactly the commit another server runs: on its branch, or on no branch when that server is on none."""
+    if not re.fullmatch(r'[0-9a-f]{40,64}', str(wanted.get('commit') or '')):
+        raise a.ServiceOpError('The commit to use is not known', 'validation')
+    user(a, ['git', 'checkout', '--force', '--detach', wanted['commit']] if wanted.get('detached') else ['git', 'reset', '--hard', wanted['commit']], directory)
+
+
+def deploy(a, args, staged=None):
+    """`staged` ({'commit', 'detached'}): a copy for a move, at that commit and switched off; ats_move.py fills it and starts it."""
     started = time.time()
     name = a.validate_service_name(args.get('name', ''))
     with global_lock(a), a.service_lock(name):
@@ -390,6 +401,8 @@ def deploy(a, args):
             for path in (directory, database):
                 shutil.chown(path, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
             step(a, 'clone', lambda: git_remote(a, ['git', 'clone', '--progress', '--branch', s['branch'], '--single-branch', '--', s['repo_url'], directory], os.path.dirname(directory), s['repo_url']))
+            if staged:
+                at_commit(a, directory, staged)
             logs = os.path.join(directory, 'logs')
             if os.path.lexists(logs):
                 if os.path.islink(logs) or not os.path.isdir(logs):
@@ -412,11 +425,12 @@ def deploy(a, args):
             def start():
                 a.run_root(['systemctl', 'enable', name])
                 a._systemctl_and_verify('start', name)
-            step(a, 'start', start)
             def health():
                 if not a.health_check_deployment(name, s['port']):
                     raise a.ServiceOpError('Service failed health checks')
-            step(a, 'health', health)
+            if not staged:
+                step(a, 'start', start)
+                step(a, 'health', health)
             secret = a.generate_webhook_secret()
             sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint)
                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']))
