@@ -34,8 +34,10 @@ NOT_SENT = {'unavailable', 'dns', 'refused', 'tls'}                 # the reques
 REFUSED = {'auth', 'clock', 'disabled', 'blocked', 'route'}        # nor did it here, and waiting changes nothing
 MAX_REPLY = 256 * 1024
 MOMENTARY = re.compile(r'/(action|restart)$')                      # start, stop, restart: nobody wants it hours later
-# Looks something up although it is a POST: useless later, so it never waits.
-LOOKS = re.compile(r'/api/manage/(repo/inspect|cloudflare/dns/check|cloudflare/accounts/check|cloudflare/accounts/[0-9a-f]+/refresh)')
+# Looks something up although it is a POST, some of them every few seconds: asked as before, never a job. Its answer can hold a site's data
+# or a tunnel's secret, which a job would write to disk.
+LOOKS = re.compile(r'/api/manage/(repo/inspect|cloudflare/dns/check|cloudflare/accounts/check|cloudflare/accounts/[0-9a-f]+/refresh|'
+                   r'balance/(check|credentials|status)|move/(check|room|status|read))')
 OVERWRITES = [(m, re.compile(p)) for m, p in (
     ('DELETE', r'.*'), ('POST', r'/api/manage/services/[^/]+/(redeploy|rollback|logs/clear)'), ('POST', r'/api/manage/backups/restore'),
     ('PUT', r'/api/manage/cloudflare/config'), ('POST', r'/api/manage/cloudflare/restore'), ('POST', r'/api/manage/databases/(db/[^/]+/(restore|secret)|revive)'),
@@ -197,7 +199,7 @@ def _final(data):
 
 def call(server, method, path, body=None, timeout=None):
     """remote() for the Monitor's own work: a change is a job, so a lost answer is looked up instead of taken for a failure."""
-    if method == 'GET' or not cluster_support.CONTROL:
+    if method == 'GET' or LOOKS.fullmatch(path) or not cluster_support.CONTROL:
         return cluster_support.remote(server, {'kind': 'http', 'method': method, 'path': path, 'body': body}, timeout=timeout)
     return run(cluster_support.Store(), server, method, path, body, timeout=max(timeout or 0, 300))
 
@@ -289,7 +291,7 @@ def forward(store, server, method, path, body, job, who, again=False, asked=None
             return _repeat(row, server)
         with store.db() as db:
             earlier = db.execute("SELECT 1 FROM outbox WHERE server_id=? AND id<>? AND (state='waiting' OR state='sending' AND note IS NOT NULL)", (server['id'], job)).fetchone()
-        if earlier and not LOOKS.fullmatch(path.split('?')[0]):          # or an older setting would be put back over this one
+        if earlier:        # or an older setting would be put back over this one
             _set(store, job, ('sending',), state='waiting', note='Changes asked for before this one are done first. It follows by itself.')
             _kick.set()
             return _pending(_get(store, job), server)
@@ -327,7 +329,7 @@ def _answered(store, server, row, reply):
 
 def _not_answered(store, server, row, error):
     job = row['id']
-    if error.code in REFUSED or LOOKS.fullmatch(row['path'].split('?')[0]):
+    if error.code in REFUSED:
         _set(store, job, ('sending',), state='failed', body=None, note=str(error)[:300])
         raise error
     if error.code in NOT_SENT and not row['arrived']:
@@ -460,7 +462,7 @@ def handle(store, server, method, path, body, original=None):
         if method == 'POST' and yes:
             return confirm(store, job)
         return None
-    if method == 'GET':
+    if method == 'GET' or LOOKS.fullmatch(request.path):
         return None
     asked = request.headers.get('X-ATS-Job') or new_id()
     if not JOB.fullmatch(asked):
