@@ -465,6 +465,14 @@ def run(a,op,args):
     if op.startswith('log.'):
         import ats_oplog
         return ats_oplog.run(a,op,args)
+    if op=='ats.update.server':
+        # A server that joined a Monitor updates itself, as a job: outside the daemon, which systemd restarts at the end.
+        import ats_update
+        try:return ats_update.server_update(args.get('targets','both'))
+        except ats_update.NotUnderSystemd as error:          # the Monitor then asks the daemon itself, as before
+            raise a.ServiceOpError(str(error),'unsupported') from None
+        except ats_update.UpdateError as error:
+            raise a.ServiceOpError(str(error),'conflict') from None
     if op in ('ats.update','ats.local_state'):
         # The Local Monitor's Update button: pull this checkout, then systemd restarts ATS and the Monitor a few seconds later.
         import ats_update

@@ -203,6 +203,8 @@ def _dispatch(who, method, path, body=None, server=None, headers=None):
         builder.close()
     environ['ats.principal'] = who
     environ['REMOTE_ADDR'] = request.remote_addr or ''
+    if method != 'GET' and request.headers.get('X-ATS-Job'):
+        environ['HTTP_X_ATS_JOB'] = request.headers['X-ATS-Job']            # so that a program may repeat a change safely (docs/jobs.md)
     if request.headers.get('CF-Connecting-IP'):
         environ['HTTP_CF_CONNECTING_IP'] = request.headers['CF-Connecting-IP']
     app = current_app._get_current_object()

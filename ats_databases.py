@@ -32,6 +32,7 @@ import time
 
 import ats_manage_runtime as runtime
 import ats_pgwire as pg
+import ats_turn
 
 NAME_RE = re.compile(r'[a-z][a-z0-9_-]{0,39}')
 ID_RE = re.compile(r'[0-9a-f]{8}')
@@ -115,7 +116,7 @@ def _lock(a, wait=60):
     """One change to databases at a time, whichever process makes it."""
     with open(os.path.join(a.ATS_HOME, 'databases.lock'), 'a') as lock:
         os.chmod(lock.name, 0o600)
-        deadline = time.monotonic() + wait
+        deadline = time.monotonic() + max(wait, ats_turn.patience())
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
