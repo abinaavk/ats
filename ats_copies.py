@@ -1796,7 +1796,16 @@ def _remove_copy(a, rec):
     """Delete the secondary's copy. Its databases are not dropped one by one: the whole instance is a copy."""
     ident, e = rec['id'], rec['engine']
     with ats_move.awake(*rec['names']):
-        _engine_down(a, rec)
+        _set(a, ident, state='stopping')                      # the daemon leaves it alone from now on; it may just be starting PostgreSQL again
+        for last in (False, False, True):
+            try:
+                _engine_down(a, rec)
+            except Failed:
+                if last:
+                    raise
+            time.sleep(1)
+            if not e or not a.check_systemd_active(e['unit']):
+                break
         for name in rec['names']:
             if a.db.query('SELECT 1 FROM services WHERE name=?', (name,), fetch_one=True):
                 with ats_databases.records(a) as c:           # its user is in the instance that goes
