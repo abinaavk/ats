@@ -37,7 +37,7 @@ MOMENTARY = re.compile(r'/(action|restart)$')                      # start, stop
 # Looks something up although it is a POST, some of them every few seconds: asked as before, never a job. Its answer can hold a site's data
 # or a tunnel's secret, which a job would write to disk.
 LOOKS = re.compile(r'/api/manage/(repo/inspect|cloudflare/dns/check|cloudflare/accounts/check|cloudflare/accounts/[0-9a-f]+/refresh|'
-                   r'balance/(check|credentials|status)|move/(check|room|status|read))')
+                   r'balance/(check|credentials|status)|move/(check|room|status|read)|copy/(check|room|reach|status|auto))')
 OVERWRITES = [(m, re.compile(p)) for m, p in (
     ('DELETE', r'.*'), ('POST', r'/api/manage/services/[^/]+/(redeploy|rollback|logs/clear)'), ('POST', r'/api/manage/backups/restore'),
     ('PUT', r'/api/manage/cloudflare/config'), ('POST', r'/api/manage/cloudflare/restore'), ('POST', r'/api/manage/databases/(db/[^/]+/(restore|secret)|revive)'),

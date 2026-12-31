@@ -34,6 +34,8 @@ Services that use the same database are always one set.
 (home network, Tailscale and the like, port 7843) and otherwise its Cloudflare tunnel, for which that server gets a tunnel and a name of its own (`link-<id>.<your domain>`). It leads only to the PostgreSQL of a set both are in, and to
 the questions of `ats_move.ask`. PostgreSQL itself never listens beyond its own machine.
 
+When a server gets another address in its network, it listens there within a minute, and the Monitor tells the other one.
+
 If a firewall runs on a server, open port 7843 to the other one, or leave it closed: the tunnel is used then.
 
 ## Changing places
@@ -49,7 +51,7 @@ can no longer take visitors, whatever it does.
 A primary that starts after a power cut runs nothing of the set until it knows that nobody took over: it asks the other server, then the Monitor. While it can reach neither, the site stays down and the page offers "Run it here anyway".
 If somebody did take over, it becomes the secondary. Its old database and files are renamed (`....aside-<date>`), never overwritten, because writes that the other server never had can only be there. Delete them on the same page when you no longer need them.
 
-Taking over without a person comes next: [two-servers.md](two-servers.md).
+The secondary can also take over without a person: [two-servers.md](two-servers.md).
 
 ## What can be lost, measured
 

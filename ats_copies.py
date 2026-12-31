@@ -20,6 +20,7 @@ An old primary that learns of a higher number (epoch) becomes the secondary, and
 State: ATS_HOME/copies.json. The daemon looks after it (tick every 2 seconds, files every minute).
 """
 import asyncio
+import collections
 import contextlib
 import fcntl
 import json
@@ -38,13 +39,14 @@ import time
 import ats_balance
 import ats_databases
 import ats_datamap
+import ats_judge
 import ats_link
 import ats_manage_runtime as runtime
 import ats_move
 import ats_tunnels
 
 pg = ats_databases.pg
-OPS = {'copy.' + x for x in ('check', 'room.check', 'link', 'peer', 'reach.check', 'host', 'offer', 'create', 'switch', 'takeover', 'mode', 'stop', 'status', 'alone', 'aside.delete')}
+OPS = {'copy.' + x for x in ('check', 'room.check', 'link', 'peer', 'reach.check', 'host', 'offer', 'create', 'switch', 'takeover', 'mode', 'stop', 'status', 'alone', 'aside.delete', 'auto')}
 READS = {'copy.check', 'copy.room.check', 'copy.reach.check', 'copy.status'}
 LINK_UNIT, LINK_USER, LINK_PORT = 'ats-link', 'ats-link', 7843
 FIRST_PORT = 5480                 # PostgreSQL of the sets; the ordinary one is at 5433 or after
@@ -54,6 +56,9 @@ SETTLE = 3                        # seconds for every PostgreSQL process to take
 NEAR = 16 * 1024 ** 2             # bytes of changes still to come at which the primary starts to wait for the secondary
 STUCK = 90                        # seconds a secondary may fail to stream over a working line before its database is copied anew
 HOLD, SPARE = 240, 40             # like ats_move's, for changing places: there is little left to copy
+PROMISE = 15                      # seconds the secondary promises not to take over, each time the primary asks
+MARGIN = 1                        # seconds a primary stops before a promise or lease runs out
+FILES_FRESH = 300                 # a set without a PostgreSQL is in step while its files were copied within this time
 STAY = '4GB'                      # changes kept for a secondary that is away; after that it gets a new copy
 Failed = ats_move.MoveError
 LOCAL = threading.local()
@@ -89,8 +94,13 @@ def _set(a, ident, **values):
     with edit(a) as state:
         if ident not in state:
             raise Failed('This set of copies is not known on this server any more', 'notfound')
-        state[ident].update(values)
-        return dict(state[ident])
+        rec = state[ident]
+        if values.get('in_step', rec.get('in_step')) != rec.get('in_step'):
+            rec['says'] = rec.get('says', 0) + 1              # what the judge has to hear (_lease)
+        rec.update(values)
+        if values.get('told') == 'known':                     # a new primary: the judge takes a copy as out of step until it hears otherwise
+            rec['told'] = rec.get('says', 0)
+        return dict(rec)
 
 
 def _get(a, ident, role=None):
@@ -116,8 +126,20 @@ def turn(a, ident, wait=0):
             except BlockingIOError:
                 if time.monotonic() >= end:
                     raise Failed('Something else is being done with these copies right now', 'busy') from None
+                with open(lock.name + '.want', 'w'):          # a round that waits for the other server ends at once (rounds)
+                    pass
                 time.sleep(.2)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(lock.name + '.want')
         yield
+
+
+def _wanted(a, ident):
+    """Somebody waits for the set's turn right now."""
+    try:
+        return time.time() - os.stat(os.path.join(a.ATS_HOME, 'moves', f'{ident}.lock.want')).st_mtime < 3
+    except OSError:
+        return False
 
 
 def of(a, name, kind='names'):
@@ -256,6 +278,23 @@ def private_addresses():
     return out[:8]
 
 
+def readdress(a):
+    """Now and then: a home network gives this machine another address, and the line listens there. The Monitor tells the other server."""
+    path, now = os.path.join(link_dir(), 'link.json'), private_addresses()
+    if now and os.path.exists(path):
+        with open(path) as stream:
+            listen = json.load(stream).get('listen')
+        if listen != ['127.0.0.1'] + now:
+            _link_file(a, lambda c: c.update(listen=['127.0.0.1'] + now))
+
+
+def _addresses():
+    with contextlib.suppress(OSError, ValueError, KeyError), open(os.path.join(link_dir(), 'link.json')) as stream:
+        conf = json.load(stream)
+        return [f"{x}:{conf['port']}" for x in conf['listen'] if x != '127.0.0.1']
+    return []
+
+
 def _link_file(a, change):
     """Rewrite link.json; the running service reads it again within a second."""
     path = os.path.join(link_dir(), 'link.json')
@@ -388,7 +427,11 @@ class Line:
         lines = LOCAL.__dict__.setdefault('lines', {})
         for again in (True, False):
             kept = lines.pop(self.path, None)
+            round_ = getattr(LOCAL, 'round', None) or {}
+            if round_.get('stop'):
+                raise Failed('This round makes room for something more urgent', 'busy')
             sock, answers = kept or self.open(timeout)
+            round_['sock'] = sock
             try:
                 sock.settimeout(timeout)
                 sock.sendall(body)
@@ -1121,7 +1164,7 @@ def arrived(a, moving):
 
 
 def _become_primary(a, rec, epoch, **more):
-    rec = _set(a, rec['id'], role='primary', epoch=epoch, sync=False, in_step=False, promoted=False, reseed=False, state='on', error=None, since=time.time(), **more)
+    rec = _set(a, rec['id'], role='primary', epoch=epoch, sync=False, in_step=False, told='known', promoted=False, reseed=False, state='on', error=None, since=time.time(), **more)
     _permit(rec, True)
     if rec['engine']:
         _engine_up(a, rec)
@@ -1141,7 +1184,7 @@ def left(a, moving):
 
 
 def _become_secondary(a, rec, epoch, **more):
-    rec = _set(a, rec['id'], role='secondary', epoch=epoch, sync=False, in_step=False, since=time.time(), files_at=None, **more)
+    rec = _set(a, rec['id'], role='secondary', epoch=epoch, sync=False, in_step=False, owes=None, since=time.time(), files_at=None, **more)
     _permit(rec, False)
     for leaf in (_about_path(a, rec['id']), *(ats_move._known_path(a, rec['id'], n, area) for n in rec['names'] for area in ('data', 'app'))):
         with contextlib.suppress(OSError):
@@ -1167,15 +1210,19 @@ def takeover(a, args):
         for name in rec['names']:
             if ats_balance.connections(a, name):
                 raise Failed(f"{name} is being served by {rec['peer']['name']} right now, so that server is not gone")
-        _take_over(a, rec)
+        _new_keys(a, rec)
+        _take_over(a, rec, rec['epoch'] + 1)
     return _public(a, _get(a, rec['id']))
 
 
-def _take_over(a, rec):
-    """Close the way for the old primary first (a new key for the tunnel), then open here."""
+def _new_keys(a, rec):
+    """Close the way to the old primary: with a new key for the tunnel it gets no visitors any more, whatever it does."""
     for name in rec['names']:
         ats_balance.own(a, name)
         ats_balance.rekey(a, {'name': name})
+
+
+def _take_over(a, rec, epoch):
     at = None
     if rec['engine']:
         _engine_up(a, rec)
@@ -1190,7 +1237,7 @@ def _take_over(a, rec):
             if set(r['names']) & set(rec['names']):
                 del moves[i]
     # `alone`: the old primary did not agree to this, so when it is back, what it holds is set aside.
-    _become_primary(a, rec, rec['epoch'] + 1, taken={'at': time.time(), 'lsn': at, 'epoch': rec['epoch'] + 1})
+    _become_primary(a, rec, epoch, taken={'at': time.time(), 'lsn': at, 'epoch': epoch})
     _start_services(a, _get(a, rec['id']))
     _publish(a, rec)
 
@@ -1271,6 +1318,14 @@ def delete_aside(a, args):
 
 # ── looking after a set ─────────────────────────────────────────────────────
 SEEN = {}                         # in the daemon: {set id: what the other server said last}
+MAY = {}                          # in the daemon of a primary: {set id: until when it may go on}, from the secondary's promise or the judge's lease
+PROMISED = {}                     # in the daemon of a secondary: {set id: until when it does not ask to take over}
+CLAIM, CLAIMING = threading.Lock(), set()
+OWN = collections.defaultdict(threading.RLock)      # changing what this server is for a set, in the daemon: one at a time
+ROUNDS = {}                       # the rounds that go on now: {set id: {sock, stop}}
+ASKING = set()                    # sets whose question to the judge is on its way
+WAKE = threading.Event()          # there is something the judge has to hear now
+BEGAN = time.monotonic()
 FLOW = {}                         # in the daemon: {set id: how the stream was at the last look}
 
 
@@ -1279,8 +1334,14 @@ def heard(a, peer_id, ident, args):
     rec = read(a).get(ident)
     if not rec or (rec.get('peer') or {}).get('id') != peer_id:
         return {'role': 'none', 'epoch': 0}
-    SEEN[ident] = dict(args, at=time.time())
-    return _mine(rec)
+    SEEN[ident] = dict(args, at=time.time(), heard=time.monotonic())
+    answer = _mine(rec)
+    if rec.get('auto') and rec['role'] == 'secondary' and args.get('role') == 'primary' and args.get('epoch') == rec['epoch']:
+        with CLAIM:
+            if ident not in CLAIMING:
+                PROMISED[ident] = time.monotonic() + PROMISE  # written down before it is said
+                answer['promise'] = PROMISE
+    return answer
 
 
 def _mine(rec):
@@ -1289,11 +1350,14 @@ def _mine(rec):
 
 
 def _beat(a, rec, timeout=6):
+    began = time.monotonic()
     try:
         answer = Line(rec['peer']['id'])(rec['id'], 'beat', _mine(rec), timeout)
     except Exception:
         return None
-    SEEN[rec['id']] = dict(answer, at=time.time())
+    SEEN[rec['id']] = dict(answer, at=time.time(), heard=time.monotonic())
+    if answer.get('promise') and answer.get('role') == 'secondary' and answer.get('epoch') == rec['epoch']:
+        MAY[rec['id']] = max(MAY.get(rec['id'], 0), began + answer['promise'] - MARGIN)
     return answer
 
 
@@ -1320,12 +1384,14 @@ def tick(a):
             if rec['state'] == 'making' and rec['role'] == 'secondary':
                 continue
             answer = _beat(a, rec) if rec.get('peer') and rec['state'] == 'on' else None
-            rec = _get(a, ident)
-            if rec['role'] == 'primary':
-                _tick_primary(a, rec, answer)
-            elif not _moving(a, ident):
-                _tick_secondary(a, rec, answer)
-            _note(a, _get(a, ident))
+            with OWN[ident]:
+                rec = _get(a, ident)
+                if rec['role'] == 'primary':
+                    _tick_primary(a, rec, answer)
+                elif not _moving(a, ident):
+                    _tick_secondary(a, rec, answer)
+                _note(a, _get(a, ident))
+            _owed(a, rec)
         except Exception as error:
             a.logger.error('Copies of %s: %s', rec['names'][0], a.redact_repo_url(str(error))[:300])
 
@@ -1334,7 +1400,11 @@ def _tick_primary(a, rec, answer):
     if answer and answer['role'] == 'primary' and answer['epoch'] > rec['epoch']:
         return _step_down(a, rec, answer['epoch'])
     if not allowed(rec):
-        if rec.get('peer') and rec['state'] == 'on' and not (answer and answer['role'] == 'secondary'):
+        if rec.get('auto') and rec.get('peer') and rec['state'] == 'on':
+            if not _may(rec):
+                WAKE.set()
+                return
+        elif rec.get('peer') and rec['state'] == 'on' and not (answer and answer['role'] == 'secondary'):
             word = _who(a, rec)
             if word is None:
                 return
@@ -1344,11 +1414,136 @@ def _tick_primary(a, rec, answer):
         _engine_up(a, rec)
         _start_services(a, rec)
         return
-    if _moving(a, rec['id']) or rec['state'] != 'on' or not rec['engine']:
+    if _moving(a, rec['id']) or rec['state'] != 'on':
         return
-    _engine_up(a, rec)
-    if rec.get('peer'):
-        _step(a, rec)
+    if rec['engine']:
+        _engine_up(a, rec)
+        if rec.get('peer'):
+            _step(a, rec)
+    elif rec.get('peer'):
+        fresh = bool(_free(rec) and answer and answer.get('files_at') and time.time() - answer['files_at'] < FILES_FRESH)
+        if fresh != rec['in_step']:
+            _set(a, rec['id'], in_step=fresh)
+
+
+def _may(rec):
+    """The secondary promised, or the judge granted, that nobody else takes over right now."""
+    return time.monotonic() < MAY.get(rec['id'], 0)
+
+
+def _free(rec):
+    """Being in step binds a primary that switches by itself, so it starts only while there is a promise or a lease."""
+    return not rec.get('auto') or _may(rec)
+
+
+def _step_aside(a, rec):
+    """Neither the other server nor the judge has been heard for a while, so the other one may be taking over right now. This one
+    stops, and goes on as soon as one of the two says that nothing changed."""
+    a.logger.warning('Copies: %s stops here, because neither %s nor the judge can be reached', rec['names'][0], rec['peer']['name'])
+    _permit(rec, False)
+    for name in rec['names']:
+        with contextlib.suppress(Exception), a.service_lock(name):
+            a._systemctl('stop', name)
+    _engine_down(a, rec)
+    a.audit_log('COPY_STEPPED_ASIDE', rec['names'][0], {'epoch': rec['epoch']})
+
+
+def _bound(rec):
+    """Whether this primary needs a promise or a lease to go on: yes, unless the judge has heard that the copy is not in step, for then it
+    lets nobody take over."""
+    return bool(rec.get('auto') and rec.get('peer')) and (rec['in_step'] or rec.get('told') != rec.get('says', 0))
+
+
+def keep_out(a):
+    """Every second, whatever else is going on: a primary that may not go on stops, and a round that is in the way ends."""
+    for ident, rec in read(a).items():
+        going = ROUNDS.get(ident)
+        if going and _wanted(a, ident):
+            going['stop'] = True
+            with contextlib.suppress(OSError, KeyError):
+                going['sock'].shutdown(socket.SHUT_RDWR)      # it may be waiting for a server that is gone
+        if not rec.get('auto'):
+            MAY.pop(ident, None)
+        if rec['role'] != 'primary' or rec['state'] != 'on' or not _bound(rec) or not allowed(rec) or _moving(a, ident):
+            continue
+        if ident not in MAY:                                  # switched on just now, or ATS started anew
+            MAY[ident] = _noted(ident) or time.monotonic() + PROMISE
+        if not _may(rec):
+            with OWN[ident]:
+                rec = _get(a, ident)
+                if rec['role'] == 'primary' and _bound(rec) and not _may(rec):
+                    _step_aside(a, rec)
+
+
+def _noted(ident):
+    with contextlib.suppress(OSError, ValueError), open(permit(ident) + '.json') as stream:
+        return json.load(stream).get('may')
+    return None
+
+
+def judge(a):
+    """Every few seconds, for the sets that switch by themselves: the primary keeps its lease, the secondary looks whether it is needed."""
+    WAKE.clear()
+
+    def one(rec):
+        try:
+            (_lease if rec['role'] == 'primary' else _claim)(a, rec)
+        except Exception as error:
+            a.logger.error('The judge of %s: %s', rec['names'][0], a.redact_repo_url(str(error))[:300])
+        finally:
+            ASKING.discard(rec['id'])
+    for ident, rec in read(a).items():
+        if rec.get('auto') and rec['state'] == 'on' and rec.get('peer') and ident not in ASKING and not _moving(a, ident):
+            ASKING.add(ident)
+            threading.Thread(target=one, args=(rec,), daemon=True).start()      # no set waits for another
+
+
+def _lease(a, rec):
+    began, says = time.monotonic(), rec.get('says', 0)
+    answer = ats_judge.ask(a, rec, _node()['id'], {'do': 'lease', 'epoch': rec['epoch'], 'in_step': rec['in_step'], 'says': says})
+    if not answer:
+        return
+    if answer.get('granted'):
+        MAY[rec['id']] = max(MAY.get(rec['id'], 0), began + answer['seconds'] - MARGIN)
+        if says != rec.get('told'):
+            _set(a, rec['id'], told=says)
+    elif answer.get('epoch', 0) > rec['epoch'] and answer.get('primary') != _node()['id']:
+        with OWN[rec['id']]:
+            _step_down(a, _get(a, rec['id'], 'primary'), answer['epoch'])
+
+
+def _claim(a, rec):
+    """The primary is not heard any more, and this server's own promise to it has run out: ask whether to take over."""
+    ident, now, other = rec['id'], time.monotonic(), SEEN.get(rec['id']) or {}
+    given = other.get('role') == 'secondary' and other.get('epoch', 0) > rec['epoch']      # the judge chose this server, and its answer was lost
+    if rec.get('reseed') or not given and now - max(other.get('heard', 0), BEGAN) < PROMISE:
+        return
+    with CLAIM:                                               # from here on it promises nothing
+        if now < PROMISED.get(ident, 0):
+            return
+        CLAIMING.add(ident)
+    try:
+        answer = ats_judge.ask(a, rec, _node()['id'], {'do': 'claim', 'epoch': rec['epoch']})
+        if answer and answer.get('granted'):
+            a.logger.warning('Copies: %s is gone, and this server takes over %s', rec['peer']['name'], rec['names'][0])
+            with turn(a, ident, 60), OWN[ident]:
+                rec = _set(a, ident, owes='keys')
+                try:
+                    _new_keys(a, rec)
+                    rec = _set(a, ident, owes=None)
+                except Exception as error:                    # the old primary has stopped by its own clock; the key is a second lock
+                    a.logger.error('The tunnel of %s has its old key still: %s', rec['names'][0], str(error)[:300])
+                _take_over(a, rec, answer['epoch'])
+    finally:
+        with CLAIM:
+            CLAIMING.discard(ident)
+
+
+def _owed(a, rec):
+    if rec['role'] == 'primary' and rec.get('owes') == 'keys' and time.monotonic() - FLOW.get('keys ' + rec['id'], 0) > 60:
+        FLOW['keys ' + rec['id']] = time.monotonic()
+        _new_keys(a, rec)
+        _set(a, rec['id'], owes=None)
 
 
 def _step(a, rec):
@@ -1367,6 +1562,9 @@ def _step(a, rec):
     safe = rec.get('mode') != 'fast'
     if rec['sync'] and (not safe or (not row and now - flow['seen'] >= GONE)):
         rec = _set(a, rec['id'], in_step=False)               # written down before the first write that only this server has
+        if _bound(rec):                                       # with the judge too: until it has it, writes wait
+            WAKE.set()
+            return
         rec = _set(a, rec['id'], sync=False)
         _configure(a, rec)
         flow.pop('mark', None)
@@ -1377,8 +1575,9 @@ def _step(a, rec):
         with contextlib.suppress(Exception):
             _slot(a, rec)                                     # it may need a new one after having been away for too long
     elif not safe:
-        if rec['in_step'] != (flow['behind'] < NEAR):
-            _set(a, rec['id'], in_step=flow['behind'] < NEAR)
+        near = flow['behind'] < NEAR and (rec['in_step'] or _free(rec))
+        if rec['in_step'] != near:
+            _set(a, rec['id'], in_step=near)
     elif not rec['sync'] and flow['behind'] < NEAR:
         rec = _set(a, rec['id'], sync=True)
         _configure(a, rec)
@@ -1387,7 +1586,7 @@ def _step(a, rec):
         if not flow.get('mark'):
             if now - flow.setdefault('asked', now) >= SETTLE:
                 flow['mark'] = here                           # every write after this one waits; the ones before are what is left to see arrive
-        elif lsn(row[1]) >= lsn(flow['mark']):
+        elif lsn(row[1]) >= lsn(flow['mark']) and _free(rec):
             _set(a, rec['id'], in_step=True)
             a.audit_log('COPY_IN_STEP', rec['names'][0], {'peer': rec['peer']['name']})
 
@@ -1396,7 +1595,7 @@ def _tick_secondary(a, rec, answer):
     if answer and answer['role'] == 'primary' and answer['epoch'] > rec['epoch']:
         _set(a, rec['id'], epoch=answer['epoch'])
     for name in rec['names']:                                 # whatever started it: only the primary runs it
-        if a.check_systemd_active(name):
+        if a.check_systemd_active(name) and _get(a, rec['id'])['role'] == 'secondary':
             a._systemctl('stop', name)
     if not rec['engine'] or rec.get('reseed') or rec['state'] != 'on':
         return
@@ -1418,7 +1617,7 @@ def _note(a, rec):
     path = permit(rec['id']) + '.json'
     os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
     with open(path + '.new', 'w') as stream:
-        json.dump({'at': time.time(), 'other': other, 'behind': flow.get('behind'), 'lag': flow.get('lag'),
+        json.dump({'at': time.time(), 'may': MAY.get(rec['id']), 'other': other, 'behind': flow.get('behind'), 'lag': flow.get('lag'),
                    'streaming': _streaming(a, rec) if rec['role'] == 'secondary' and rec['engine'] else flow.get('behind') is not None}, stream)
     os.replace(path + '.new', path)
 
@@ -1427,10 +1626,10 @@ def _round(a, rec, ask=None):
     """What does not stream: settings, code, files, SQLite. On the secondary, with the set's turn."""
     ask = ask or _asker(a, rec, 20)
     with ats_move.awake(*rec['names']):
+        about = ask('describe')                               # the other one is the primary and answers: only now is anything here replaced
         if rec.get('aside'):
             rec = _set_aside(a, rec)
         with ats_databases.on(rec['engine']):
-            about = ask('describe')
             _settings(a, ask, rec, about)
             _files(a, ask, rec)
         public = {d['record']['id']: bool(d['record']['public']) for d in about['databases']}
@@ -1448,6 +1647,7 @@ def rounds(a):
         if time.monotonic() < flow['next']:
             continue
         began = time.monotonic()
+        LOCAL.round = ROUNDS[ident] = {'stop': False}
         try:
             with turn(a, ident):
                 _round(a, _get(a, ident))
@@ -1458,6 +1658,9 @@ def rounds(a):
                 _set(a, ident, error=a.redact_repo_url(str(error) or type(error).__name__)[:600])
             if flow['failed'] in (3, 60):
                 a.logger.warning('Copies of %s: %s', rec['names'][0], a.redact_repo_url(str(error))[:300])
+        finally:
+            ROUNDS.pop(ident, None)
+            LOCAL.round = None
         took = time.monotonic() - began
         flow['next'] = time.monotonic() + (10 if flow['failed'] or rec.get('reseed') else max(ROUND, took * 5))      # large sites less often, so that copying is never most of the work
 
@@ -1495,7 +1698,15 @@ async def worker(a):
             except Exception:
                 a.logger.exception('The line between the servers does not work')
             await asyncio.sleep(2)
-    await asyncio.gather(line(), every(2, tick), every(2, rounds))
+    async def judged():
+        while True:
+            try:
+                if os.path.exists(_path(a)):
+                    await asyncio.to_thread(judge, a)
+            except Exception:
+                a.logger.exception('Asking the judge failed')
+            await asyncio.to_thread(WAKE.wait, 4)
+    await asyncio.gather(line(), every(2, tick), every(2, rounds), every(1, keep_out), every(60, readdress), judged())
 
 
 # ── what a person can do ────────────────────────────────────────────────────
@@ -1508,6 +1719,22 @@ def mode(a, args):
     return _public(a, rec)
 
 
+def auto(a, args):
+    """Whether the secondary takes over by itself, and where the backup judge is (None: only the Monitor decides). Says whether this
+    server can use the backup."""
+    rec, on, backup = _get(a, args.get('id')), args.get('auto'), args.get('backup')
+    if not isinstance(on, bool):
+        raise ValueError('auto must be true or false')
+    if backup is not None and not (isinstance(backup, dict) and re.fullmatch(r'[0-9a-f]{32}', str(backup.get('account'))) and re.fullmatch(r'[0-9a-f-]{36}', str(backup.get('database')))):
+        raise ValueError('Invalid backup judge')
+    backup = {k: backup[k] for k in ('account', 'database')} if backup else None
+    if on != bool(rec.get('auto')):
+        rec = _set(a, rec['id'], told=None)                   # the judge has not heard yet
+        a.audit_log('COPY_AUTO', rec['names'][0], {'on': on, 'backup': bool(backup)})
+    _set(a, rec['id'], auto=on, backup=backup)
+    return {'id': rec['id'], 'auto': on, 'problem': ats_judge.check(a, backup) if backup else None}
+
+
 def alone(a, args):
     """The primary came back and can ask nobody. A person says that the other server did not take over."""
     rec = _get(a, args.get('id'), 'primary')
@@ -1515,6 +1742,7 @@ def alone(a, args):
         raise ValueError('Type the name of the service to confirm')
     if allowed(rec):
         return _public(a, rec)
+    rec = _set(a, rec['id'], in_step=False, told='known')     # that person's word stands in for the judge's
     _permit(rec, True)
     _engine_up(a, rec)
     _start_services(a, rec)
@@ -1539,7 +1767,7 @@ def stop(a, args):
                 shutil.rmtree(rec['building']['data'], ignore_errors=True)
             name = rec['names'][0]
             other = rec.get('peer')
-            rec = _set(a, ident, peer=None, sync=False, in_step=False, state='on', building=None)
+            rec = _set(a, ident, peer=None, sync=False, in_step=False, state='on', building=None, auto=False, backup=None)
             if rec['engine']:
                 _engine_up(a, rec)
                 _configure(a, rec)
@@ -1613,13 +1841,16 @@ def forget(a, names):
 
 
 def _public(a, rec):
-    out = {k: rec.get(k) for k in ('id', 'names', 'role', 'epoch', 'mode', 'peer', 'state', 'in_step', 'sync', 'files_at', 'error', 'since', 'taken', 'kept')}
-    out.update(databases=[d['name'] for d in rec['databases']], waiting=rec['role'] == 'primary' and not allowed(rec), reseed=bool(rec.get('reseed')),
+    out = {k: rec.get(k) for k in ('id', 'names', 'role', 'epoch', 'mode', 'peer', 'state', 'in_step', 'sync', 'files_at', 'error', 'since', 'taken', 'kept', 'auto')}
+    out.update(backup=(rec.get('backup') or {}).get('database'), boot=boot(), accounts=[x['account_id'] for x in ats_tunnels.accounts(a._ats_load_config_file())], databases=[d['name'] for d in rec['databases']], waiting=rec['role'] == 'primary' and not allowed(rec), reseed=bool(rec.get('reseed')),
                port=(rec['engine'] or {}).get('port'))
     with contextlib.suppress(OSError, ValueError), open(permit(rec['id']) + '.json') as stream:
         out['now'] = json.load(stream)
+    if rec['role'] == 'primary':                              # what follows only once a minute
+        kinds = ats_datamap.records(a)
+        out['files'] = [n for n in rec['names'] if (kinds.get(n) or {}).get('kind') == 'files']
     if rec.get('peer'):
-        out['line'] = way(rec['peer']['id'])
+        out.update(line=way(rec['peer']['id']), addresses=_addresses())
     return out
 
 
@@ -1627,9 +1858,16 @@ def status(a, args):
     return {'sets': [_public(a, rec) for rec in read(a).values()], 'server': _node()['id'] if read(a) else None}
 
 
+def boot():
+    """The same on everything that runs on this machine, containers included: shows whether the Monitor runs here too."""
+    with contextlib.suppress(OSError), open('/proc/sys/kernel/random/boot_id') as stream:
+        return stream.read().strip()
+    return None
+
+
 def run(a, op, args):
     handlers = {'copy.check': check, 'copy.room.check': room, 'copy.link': link, 'copy.peer': peer, 'copy.reach.check': reach, 'copy.host': link_host, 'copy.offer': offer, 'copy.create': create,
-                'copy.switch': switch, 'copy.takeover': takeover, 'copy.mode': mode, 'copy.stop': stop, 'copy.status': status, 'copy.alone': alone, 'copy.aside.delete': delete_aside}
+                'copy.switch': switch, 'copy.takeover': takeover, 'copy.mode': mode, 'copy.stop': stop, 'copy.status': status, 'copy.alone': alone, 'copy.aside.delete': delete_aside, 'copy.auto': auto}
     try:
         return handlers[op](a, args)
     except (Failed, ats_databases.DatabaseError, ats_tunnels.TunnelError) as error:

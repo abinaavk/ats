@@ -163,6 +163,7 @@ class CutTests(CopyCase):
         time.sleep(3)
         self.world.line('home', False)                                           # it runs, but nobody reaches it and it reaches nobody
         self.until(lambda: not self.world.serving(), 5, 'the line being out')
+        time.sleep(4)                                                            # by now a round of file copies hangs in the silent line
         self.take_over(self.cloud)
         self.until(lambda: self.world.visit()[0] == 200, 20, 'the site at the other server')
         self.assertTrue(self.home.running('demo'))

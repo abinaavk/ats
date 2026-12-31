@@ -152,7 +152,7 @@ class Refused(Exception):
         self.code = code
 
 
-def move_request(store, ident, what, args, timeout=150):
+def move_request(store, ident, what, args, timeout=150, wait=None):
     """One question to the server a service is being moved away from (ats_move.py), through the Monitor, which passes on only what
     belongs to that move. AgentError: no answer, ask again. Refused: the other server said no."""
     node, target = store.node(), monitor(store)
@@ -161,7 +161,7 @@ def move_request(store, ident, what, args, timeout=150):
     body = json.dumps({'kind': 'move', 'id': ident, 'what': what, 'args': args, 'timeout': timeout}, separators=(',', ':')).encode()
     headers = cluster.signed_headers(node['secret'], node['id'], body, path=MOVE_PATH)
     headers['X-ATS-Monitor'] = target['id']
-    status, reply = _post(target['url'], MOVE_PATH, body, headers, timeout=timeout + 15)
+    status, reply = _post(target['url'], MOVE_PATH, body, headers, timeout=wait or timeout + 15)
     if status == 404 and reply.get('monitor_id') != target['id']:
         raise Refused('The Monitor cannot move services yet. Update it first.', 'unsupported')
     if reply.get('monitor_id') != target['id']:
