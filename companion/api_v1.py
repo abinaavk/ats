@@ -8,6 +8,7 @@ Only an API key opens it, never a browser's cookies, so another site cannot make
 from flask import Blueprint, jsonify, request
 
 import access
+import ai_limits
 import api_keys
 import operations
 
@@ -44,7 +45,8 @@ def index():
         waiting = [api_keys.approval_state(db, who.key['id'], r['id']) for r in
                    db.execute("SELECT id FROM api_approvals WHERE key_id=? AND state IN ('waiting','approved','denied') AND created_at>strftime('%s','now')-3600 ORDER BY created_at DESC LIMIT 20", (who.key['id'],))]
     return jsonify(ok=True, data={'key': who.key['name'], 'account': who.account['name'], 'modes': who.key['modes'], 'expires_at': who.key['expires_at'], 'approvals': waiting,
-                                  'operations': [{'name': o.name, 'needs': o.needs, 'mode': who.key['modes'].get(o.needs), 'description': o.description, 'arguments': o.schema} for o in operations.available(who)]})
+                                  'operations': [{'name': o.name, 'needs': o.needs, 'mode': 'allow' if o.name == 'whoami' else who.key['modes'].get(o.needs), 'description': o.description, 'arguments': o.schema} for o in operations.available(who)],
+                                  'whoami': ai_limits.whoami(who)})
 
 
 @bp.post('/<name>')

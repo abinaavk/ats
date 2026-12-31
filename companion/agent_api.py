@@ -150,6 +150,10 @@ def ai():
         if isinstance(target, str) and not __import__('ats_cluster').ID.fullmatch(target):
             match = [s for s in store.servers() if s['name'].lower() == target.lower()]
             target = match[0]['id'] if len(match) == 1 else target
+        import ai_limits
+        entry = ai_limits.from_server(ai_limits.load(), data.get('op'), data.get('args'))
+        if entry:
+            return jsonify(ok=True, monitor_id=node['id'], state='refused', result={'t': 'result', 'ok': False, 'code': 'denied', 'error': ai_limits.refusal(entry)})
         try:
             jid = store.ai_submit(server['id'], target, data.get('op'), data.get('args') or {}, data.get('who'))
         except PermissionError as exc:

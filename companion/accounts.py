@@ -25,6 +25,7 @@ SERVER_RE = re.compile(r'[A-Za-z0-9_-]{1,64}|\*')
 NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,64}|\*')
 PASSWORD_RULE = 'Use at least 10 characters.'
 KINDS = ('service', 'database')
+TERMINAL = 'terminal'                    # a third kind of grant: a limited shell on one named server (limited_terminal.py)
 
 bp = Blueprint('accounts', __name__, url_prefix='/api/accounts')
 
@@ -129,6 +130,12 @@ def valid_grants(value):
         server, kind, name, perms = item.get('server'), item.get('kind'), item.get('name'), item.get('perms')
         if not isinstance(server, str) or not SERVER_RE.fullmatch(server):
             raise ValueError('A grant names a server that does not look right')
+        if kind == TERMINAL:
+            # Never for every server: each one makes a user for it, and a server added later should not get one by itself.
+            if server == '*' or name != '*':
+                raise ValueError('A terminal is given for one server at a time')
+            out[(server, kind, '*')] = {'open'}
+            continue
         if kind not in KINDS:
             raise ValueError('A grant is for a service or a database')
         if not isinstance(name, str) or not NAME_RE.fullmatch(name):
@@ -206,17 +213,22 @@ def create():
     made = data.get('new_password')
     if made is not None and not good_password(made):
         raise ValueError(PASSWORD_RULE)
-    given = valid_grants(data.get('grants', []))
+    given = valid_grants(data.get('grants', [])) if data.get('role') != 'admin' else []
+    import limited_terminal
     ident, first = secrets.token_hex(8), made or secrets.token_urlsafe(12)
     with security.database() as db:
         username = _username(db, data.get('username'))
         db.execute('INSERT INTO accounts(id,username,name,password_hash,role,must_change,api,created_at,created_by) VALUES(?,?,?,?,?,1,?,?,?)',
                    (ident, username, _name(data['name']) if data.get('name') else username, generate_password_hash(first), data.get('role', 'user'),
                     int(data.get('api') is True), time.time(), g.account['id']))
-        set_grants(db, ident, given)
+        set_grants(db, ident, [x for x in given if x['kind'] != TERMINAL])
+        account = get(db, ident)
+    kept, told = limited_terminal.settle(account, [], given)
+    with security.database() as db:
+        set_grants(db, ident, kept)
         account = _full(db, get(db, ident))
     security.record('account_created', f"{username} ({account['role']})", target=username)
-    return jsonify(ok=True, account=account, password=None if made else first), 201        # shown once: only its hash is kept
+    return jsonify(ok=True, account=account, password=None if made else first, terminal=told), 201        # shown once: only its hash is kept
 
 
 @bp.patch('/<ident>')
@@ -228,38 +240,57 @@ def update(ident):
     if set(data) - {'password', 'username', 'name', 'role', 'grants', 'api', 'disabled', 'new_password'}:
         raise ValueError('Unknown field')
     changed = []
+    import limited_terminal
     with security.database() as db:
-        account = get(db, ident)
+        account, before = get(db, ident), grants(db, ident)
         if not account:
             return jsonify(ok=False, error='That account does not exist'), 404
+        # Everything that can be refused is refused here, before a server is told anything about a terminal.
         if account['owner'] and set(data) - {'password', 'username', 'name'}:
             raise ValueError('The owner is always an administrator with access to everything. Only the owner changes the owner\'s password, under Account.')
         if account['owner'] and not g.account['owner']:
             raise ValueError('Only the owner changes the owner\'s name')
         if account['id'] == g.account['id'] and (data.get('disabled') or data.get('role', account['role']) != account['role']):
             raise ValueError('You cannot turn off your own account or change its role. Ask another administrator.')
+        if data.get('role', 'user') not in ('admin', 'user'):
+            raise ValueError('The role is admin or user')
+        if 'username' in data:
+            _username(db, data['username'], ident)
+        if 'name' in data:
+            _name(data['name'])
+        if data.get('new_password') is not None and not good_password(data['new_password']):
+            raise ValueError(PASSWORD_RULE)
+    after, told = valid_grants(data['grants']) if 'grants' in data else before, []
+    if data.get('role', account['role']) == 'admin':
+        after = [x for x in after if x['kind'] != TERMINAL]               # an administrator has the ordinary one
+    if not account['owner']:
+        after, told = limited_terminal.settle(account, before, after)
+        if data.get('disabled') is True:
+            limited_terminal.settle(account, after, [])                    # its shells end; the grants stay for when it is turned on again
+        elif data.get('disabled') is False and account['disabled']:
+            after, told = limited_terminal.settle(account, [x for x in after if x['kind'] != TERMINAL], after)
+    with security.database() as db:
+        account = get(db, ident)
+        if not account:                                                    # deleted meanwhile
+            return jsonify(ok=False, error='That account does not exist'), 404
         if 'username' in data:
             db.execute('UPDATE accounts SET username=? WHERE id=?', (_username(db, data['username'], ident), ident))
             changed.append('username')
         if 'name' in data:
             rename(db, ident, _name(data['name']))
             changed.append('name')
-        if 'role' in data:
-            if data['role'] not in ('admin', 'user'):
-                raise ValueError('The role is admin or user')
-            if data['role'] != account['role']:
-                db.execute('UPDATE accounts SET role=? WHERE id=?', (data['role'], ident))
-                changed.append('now ' + ('an administrator' if data['role'] == 'admin' else 'limited'))
+        if data.get('role', account['role']) != account['role']:
+            db.execute('UPDATE accounts SET role=? WHERE id=?', (data['role'], ident))
+            changed.append('now ' + ('an administrator' if data['role'] == 'admin' else 'limited'))
         if 'api' in data:
             db.execute('UPDATE accounts SET api=? WHERE id=?', (int(data['api'] is True), ident))
             changed.append('API access ' + ('on' if data['api'] is True else 'off'))
-        if 'grants' in data:
-            before, after = grants(db, ident), valid_grants(data['grants'])
+        if after != before:
             set_grants(db, ident, after)
             changed.append(f'access: {len(before)} → {len(after)} entries')
+        for t in told:
+            changed.append(('terminal turned on, as ' + str(t['user'])) if t['ok'] else 'terminal could not be turned on')
         if data.get('new_password') is not None:
-            if not good_password(data['new_password']):
-                raise ValueError(PASSWORD_RULE)
             set_password(db, ident, data['new_password'], must_change=True)
             security.sign_out(db, ident)
             changed.append('new password')
@@ -270,7 +301,7 @@ def update(ident):
             changed.append('turned off' if data['disabled'] is True else 'turned on')
         account = _full(db, get(db, ident))
     security.record('account_changed', f"{account['username']}: {', '.join(changed) or 'nothing'}", target=account['username'])
-    return jsonify(ok=True, account=account)
+    return jsonify(ok=True, account=account, terminal=told)
 
 
 @bp.delete('/<ident>')
@@ -285,9 +316,12 @@ def delete(ident):
             return jsonify(ok=False, error='That account does not exist'), 404
         if account['owner'] or account['id'] == g.account['id']:
             raise ValueError('The owner cannot be deleted' if account['owner'] else 'You cannot delete your own account')
+        held = grants(db, ident)
         cut_off(db, ident)
         db.execute('UPDATE devices SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL', (time.time(), ident))
         db.execute('DELETE FROM grants WHERE account_id=?', (ident,))
         db.execute('DELETE FROM accounts WHERE id=?', (ident,))
     security.record('account_deleted', account['username'], target=account['username'])
+    import limited_terminal
+    limited_terminal.settle(account, held, [])
     return jsonify(ok=True)

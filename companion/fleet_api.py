@@ -662,7 +662,7 @@ def ai_access_get():
         return jsonify(dict(_ai_ask(server, 'get'), server=server['name'],
                             elsewhere=[item for item in _ai_waiting(store) if item['server'] != server['id']]))
     mod = ats('ats_ai_access')
-    return jsonify(policy=mod.load(store), requests=mod.history(store)[:80], ask_timeout=mod.ASK_TIMEOUT,
+    return jsonify(policy=mod.load(store), never=getattr(mod, 'NEVER', None), requests=mod.history(store)[:80], ask_timeout=mod.ASK_TIMEOUT,
                    groups=[{'id': g, 'label': label, 'operations': list(ops)} for g, (label, ops) in mod.GROUPS.items()],
                    socket=os.path.exists(os.path.join(mod.SOCKET_DIR, mod.SOCKET_NAME)))
 

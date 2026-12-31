@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 from flask import current_app
 
 import access
+import ai_limits
 
 NAME = {'type': 'string', 'pattern': '^[A-Za-z0-9_-]{1,64}$'}
 SERVER = {'type': 'string', 'maxLength': 64, 'description': 'Name or id of the server. May be left out when you have access to only one.'}
@@ -59,6 +60,7 @@ M = '/api/manage'
 S, D = M + '/services/{name}', M + '/databases/db/{name}'
 OPS = [
     # look
+    Op('whoami', 'read', 'Whose account you act for here, which servers you reach, and what you may do, need approval for, or never do. Ask this first.', 'GET', None, server=False),
     Op('servers.list', 'read', 'The servers you have access to, and whether they are connected.', 'GET', '/api/servers', server=False),
     Op('servers.status', 'read', 'CPU, memory, disks, uptime and connectivity of a server now.', 'GET', '/api/host'),
     Op('services.list', 'read', 'The services on a server you may see, with their status. "can" says what you may do with each.', 'GET', M + '/services'),
@@ -181,8 +183,11 @@ def validate(schema, value, path=''):
 
 
 def available(who):
-    """The operations whose group is switched on for this key: the others would only ever be refused."""
-    return [op for op in OPS if not who.key or who.key['modes'].get(op.needs, 'off') != 'off']
+    """The operations whose group is switched on for this key and that the owner's list (ai_limits.py) leaves open: the others would
+    only ever be refused."""
+    if not who.key:
+        return list(OPS)
+    return [op for op in OPS if op.name == 'whoami' or who.key['modes'].get(op.needs, 'off') != 'off' and not ai_limits.closes(who.never, op)]
 
 
 def _dispatch(who, method, path, body=None, server=None, headers=None):
@@ -236,6 +241,8 @@ def _server_id(who, wanted):
 def call(who, name, arguments):
     """Run one operation: (HTTP status, {ok, data} or {ok, error, code})."""
     op = BY_NAME.get(name)
+    if op and op not in available(who) and ai_limits.closes(who.never, op):
+        return 403, {'ok': False, 'error': ai_limits.refusal(ai_limits.closes(who.never, op)), 'code': 'never'}
     if not op or op not in available(who):
         return 404, {'ok': False, 'error': f'There is no operation {str(name)[:60]} for this key. GET /api/v1 lists what there is.', 'code': 'notfound'}
     try:
@@ -246,6 +253,8 @@ def call(who, name, arguments):
                 raise Bad(f'More than {api_keys.CHANGES_PER_MINUTE} changes in a minute. Wait {wait} seconds.', 'rate_limited', 429)
         args = {k: v for k, v in (arguments if arguments is not None else {}).items() if v is not None} if isinstance(arguments, dict) or arguments is None else arguments
         validate(op.schema, args)
+        if op.name == 'whoami':
+            return 200, {'ok': True, 'data': ai_limits.whoami(who)}
         if op.name == 'servers.list' and not _registry():
             import ats_config
             return 200, {'ok': True, 'data': {'servers': [{'id': access.THIS, 'name': ats_config.server_name()}] if who.on(access.THIS) else []}}

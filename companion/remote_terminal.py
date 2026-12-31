@@ -37,11 +37,11 @@ def reason(exc):
 
 
 class Relay:
-    def __init__(self, server, emit, finished, authorized, *, target='shell', container=None, name=None, spawn, sleep,
+    def __init__(self, server, emit, finished, authorized, *, target='shell', container=None, name=None, account=None, spawn, sleep,
                  call=remote, run=offload, info=None):
         self.server, self.emit, self.finished, self.authorized = server, emit, finished, authorized
         self.info = info
-        self.target, self.container, self.name = target, container, name
+        self.target, self.container, self.name, self.account = target, container, name, account
         self.spawn, self.sleep, self.call, self.run = spawn, sleep, call, run
         self.sid = None
         self.closed = False
@@ -97,6 +97,8 @@ class Relay:
             payload['container'] = self.container
         if self.name:
             payload['name'] = self.name          # target "ai": the tmux session ATS keeps for an AI session
+        if self.account:
+            payload['account'] = self.account    # target "limited": whose sandboxed shell it is (limited_terminal.py)
         try:
             opened = self.run(self.call, self.server, payload, timeout=20)
             self.sid = opened['sid']
@@ -195,7 +197,7 @@ def _actor(auth_id):
 
 
 def attach(socketio, sessions, sid, server_id, auth_id, *, namespace, output_event, exit_event, authorized,
-           target='shell', container=None, name=None, rows=24, cols=80, info_event=None):
+           target='shell', container=None, name=None, account=None, rows=24, cols=80, info_event=None):
     """Bind a browser socket to a session on the Global `server_id`; every failure is shown in the terminal itself."""
     from cluster_support import Store, registry
 
@@ -226,7 +228,7 @@ def attach(socketio, sessions, sid, server_id, auth_id, *, namespace, output_eve
     def info(data):
         socketio.emit(info_event, data, namespace=namespace, to=sid)
 
-    relay = Relay(server, emit, finished, authorized, target=target, container=container, name=name,
+    relay = Relay(server, emit, finished, authorized, target=target, container=container, name=name, account=account,
                   spawn=socketio.start_background_task, sleep=socketio.sleep, info=info if info_event else None)
     relay.actor = _actor(auth_id)
     sessions[sid] = {'relay': relay, 'auth_id': auth_id}
