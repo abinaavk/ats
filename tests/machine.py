@@ -3,6 +3,8 @@ real small site that writes to SQLite, to PostgreSQL and to a folder. Only syste
 and Cloudflare itself are played here. A server can lose its power (everything on it dies at once) and boot again.
 
 Used by the tests of moving, copying and taking over (test_move.py). Needs root and PostgreSQL's server programs."""
+import fcntl
+import itertools
 import os
 os.environ.setdefault('ATS_GITHUB_CLI', 'off')
 import http.client
@@ -13,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -431,11 +434,35 @@ def judge_query(db, sql, params):
     return [dict(r) for r in db.execute(sql, [str(p) for p in params])]
 
 
+_turn = itertools.count()
+
+
+def claim_ports(case):
+    """The first of 120 ports in a row that nothing else uses, below those the kernel hands out. They are this test's until it is over:
+    tests run side by side, and a site of the test before may take a moment to let go of its own."""
+    for _ in range(160):
+        slot = (os.getpid() * 7 + next(_turn)) % 160
+        lock = None
+        try:
+            lock = open(os.path.join(tempfile.gettempdir(), f'ats-test-ports-{slot}'), 'a')
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            base = 12000 + slot * 120
+            for port in range(base, base + 120):
+                with socket.socket() as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)          # one that only lingers after closing is free
+                    s.bind(('127.0.0.1', port))
+        except OSError:
+            if lock: lock.close()
+            continue
+        case.addCleanup(lock.close)
+        return base
+    raise RuntimeError('No free range of ports for this test')
+
+
 class World:
     """Cloudflare, GitHub, the Monitor and the visitors."""
     def __init__(self, case, settings='', monitor=None):
         """`monitor`: (address, join codes) of a real one, in place of the few lines below that play it."""
-        import tempfile
         self.case, self.settings, self.machines = case, settings, {}
         folder = tempfile.mkdtemp(prefix='ats-world-')
         case.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
@@ -446,7 +473,7 @@ class World:
         self.push(1)
         self.cf = fake_cloudflare.FakeCloudflare(zones=('example.com',))
         case.addCleanup(self.cf.close)
-        self.base = 12000 + os.getpid() % 160 * 120               # below the ports the kernel hands out
+        self.base = claim_ports(case)
         self.cf.connected = lambda ident: [{'id': m.name} for m in self.machines.values() for tunnel, _ in m.connectors() if tunnel == ident]
         self.links = Path(folder) / 'links.json'              # {hostname: port}, for the cloudflared that leads to another server
         self.links.write_text('{}')

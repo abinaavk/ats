@@ -206,8 +206,11 @@ def overview():
         metrics = entry.get('metrics') or {}
         reasons = [] if not metrics or summary['local'] and not metrics.get('update_waiting') else update_reasons(metrics, mine, monitor, ats_repo, monitor_repo)
         here = local_update_state() if summary['local'] else {}
+        # The watcher looks once a minute. Whether a server is disconnected is known here and now, so the list doesn't wait for it.
+        on, seen = summary['local'] or summary['connected'] and summary['paired'], entry.get('status', 'unknown')
+        shown = 'disabled' if not on else 'unknown' if seen == 'disabled' else seen
         servers.append({'id': summary['id'], 'name': summary['name'], 'local': bool(summary['local']), 'domain': summary['domain'],
-                        'status': entry.get('status', 'unknown'), 'since': entry.get('since'), 'error': entry.get('error'),
+                        'status': shown, 'since': entry.get('since'), 'error': entry.get('error'),
                         'last_ok': entry.get('last_ok'), 'metrics': metrics or None, 'legacy': bool(metrics.get('legacy')),
                         'outdated': bool(reasons), 'outdated_reasons': reasons, 'version_known': bool(mine or metrics.get('update_waiting')),
                         'updatable': bool(here.get('available') if summary['local'] else summary['connected'] and summary['paired']),
