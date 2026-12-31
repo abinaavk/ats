@@ -716,6 +716,10 @@ def rename(a, args):
     with records(a) as c:
         c.execute('UPDATE managed_databases SET name=? WHERE id=?', (name, d['id']))
     write_state(a)
+    linked = [s['service'] for s in secrets_of(a, d) if s['service']]
+    if linked:                                               # "where each service keeps its data" names the database too
+        import ats_datamap
+        ats_datamap.sync(a, linked)
     a.audit_log('DATABASE_RENAMED', name, {'id': d['id'], 'previous': d['name']})
     return view(a, find(a, d['id']))
 
