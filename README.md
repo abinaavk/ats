@@ -65,7 +65,7 @@ On first run ATS offers to create a tunnel with a Cloudflare API token, or to us
 Monitor's Tunnels tab create, rename, start, stop, restart and delete them. An existing tunnel keeps working as the `default` one.
 See [docs/tunnels.md](docs/tunnels.md).
 
-One site can run on several servers, with visitors sent to the healthy copies: see [docs/load-balancing.md](docs/load-balancing.md). A site can also be moved to another server with its data, and back: [docs/moving.md](docs/moving.md).
+One site can run on several servers, with visitors sent to the healthy copies: see [docs/load-balancing.md](docs/load-balancing.md). A site can also be moved to another server with its data, and back: [docs/moving.md](docs/moving.md). A second server can keep a live copy, its database included: [docs/live-copies.md](docs/live-copies.md).
 
 ## AI access
 

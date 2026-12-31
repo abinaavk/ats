@@ -45,7 +45,7 @@ WEBHOOK = {'kind': 'webhook', 'name': 'Git push', 'via': 'webhook'}
 SYSTEM = {'kind': 'system', 'name': 'ATS', 'via': 'daemon'}
 
 # Operations that only look. The Monitor's pages ask for these all the time.
-READS = {'move.check', 'move.room.check', 'move.status', 'move.read', 'services.list', 'services.get', 'services.status_text', 'services.logs', 'services.resources', 'settings.get', 'system.dependencies',
+READS = {'copy.check', 'copy.room.check', 'copy.reach.check', 'copy.status', 'move.check', 'move.room.check', 'move.status', 'move.read', 'services.list', 'services.get', 'services.status_text', 'services.logs', 'services.resources', 'settings.get', 'system.dependencies',
          'docker.info', 'domains.check', 'ports.suggest', 'webhook.get', 'push.heads', 'repo.inspect', 'backups.list', 'backups.read', 'operations.get',
          'cloudflare.status', 'cloudflare.config.get', 'cloudflare.config.backups', 'cloudflare.dns.get', 'cloudflare.dns.check', 'tunnels.list',
          'tunnels.get', 'cloudflare.accounts.list', 'cloudflare.accounts.check', 'databases.list', 'databases.backups', 'databases.backup.read',

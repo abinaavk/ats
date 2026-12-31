@@ -45,7 +45,7 @@ OPS = {'move.check', 'move.room.check', 'move.offer', 'move.ask', 'move.read', '
 ID_RE = re.compile(r'[0-9a-f]{16}')
 SERVER_RE = re.compile(r'[0-9a-f]{32}')
 ACTS = ('release', 'resume', 'done')      # questions that change something here
-WORK = ('tunnel', 'dump', 'hold', 'retire')
+WORK = ('tunnel', 'dump', 'hold', 'retire', 'engine')
 HOLD = 30 * 60                    # seconds: how long the old server waits before it starts its services again; asked for again while data is copied
 SPARE = 120                       # seconds the new server's copy stops before that
 PART = 2500 * 1024                # bytes of files in one answer: base64 and the Monitor's wrapping must stay under 4 MB
@@ -103,6 +103,9 @@ def _set(a, ident, **values):
 
 def _get(a, ident, side=None):
     rec = read(a).get(ident) if isinstance(ident, str) and ID_RE.fullmatch(ident) else None
+    if rec is None and side == 'from':                                         # a live copy that is kept up to date (ats_copies.py)
+        import ats_copies
+        rec = ats_copies.source(a, ident)
     if rec is None or (side and rec['side'] != side):
         raise MoveError('This move is not known on this server', 'notfound')
     return rec
@@ -113,15 +116,21 @@ OFF = {'from': ('holding', 'held', 'released'), 'to': ('taking', 'trial', 'relea
 
 
 def asleep(a, name, kind='names'):
-    """The move that keeps a service (or, with kind 'databases', a database) switched off on this server, or None."""
+    """The move, or the live copy, that keeps a service (or, with kind 'databases', a database) switched off on this server, or None."""
+    import ats_copies
     for rec in read(a).values():
         if name in rec.get(kind, ()) and rec['state'] in OFF[rec['side']]:
             return rec
-    return None
+    return ats_copies.asleep(a, name, kind)
 
 
 def why(rec, name):
+    import ats_copies
     peer = rec['peer']['name']
+    if rec.get('role'):
+        return ats_copies.why(rec, name)
+    if rec.get('copy'):
+        return f'{name} and its live copy on {peer} are changing places right now. Try again when that has ended.'
     if rec['side'] == 'to':
         return f'{name} is still being moved here from {peer}. Finish or cancel the move in the Monitor first (Settings > Move a site).'
     if rec['state'] == 'released':
@@ -147,15 +156,17 @@ READS = {'services.get', 'services.list', 'services.logs', 'services.logs.clear'
 
 def guard(a, op, args):
     """Refuse an ordinary operation on something that is switched off here because of a move."""
-    if op in READS or op.startswith('move.') or not isinstance(args, dict):
+    import ats_copies
+    if op in READS or op.startswith(('move.', 'copy.')) or not isinstance(args, dict):
         return
+    ats_copies.guard(a, op, args)
     if op == 'services.action' and args.get('action') == 'stop':
         return
     checks = [('databases', args.get('name')), ('names', args.get('service'))] if op.startswith('databases.') else [('names', args.get('name'))]
     for kind, name in checks:
         rec = asleep(a, name, kind) if isinstance(name, str) else None
         if rec:
-            raise a.ServiceOpError(why(rec, name), 'conflict' if rec['state'] == 'released' else 'busy')
+            raise a.ServiceOpError(why(rec, name), 'conflict' if rec['state'] == 'released' or rec.get('role') else 'busy')
 
 
 def may_start(a, name):
@@ -164,6 +175,8 @@ def may_start(a, name):
         rec = asleep(a, name)
         if rec:
             raise a.ServiceOpError(why(rec, name), 'conflict')
+    import ats_copies
+    ats_copies.may_start(a, name)
 
 
 # ── what a service is made of ────────────────────────────────────────────
@@ -251,8 +264,9 @@ def files(a, area, name):
     return sorted({e[0]: e for e in found if os.path.basename(e[0]) not in ASIDE}.values())
 
 
-def check(a, args):
-    """What moving a service means, on the server it is on. Changes nothing."""
+def check(a, args, alone=False):
+    """What moving a service means, on the server it is on. Changes nothing. `alone`: it is about a live copy whose other half is gone."""
+    import ats_copies
     name = a.validate_service_name(args.get('name', ''))
     s, names, problems, notes, databases, size = runtime.row(a, name), together(a, name), [], [], {}, 0
     for x in names:
@@ -260,8 +274,10 @@ def check(a, args):
         rec = asleep(a, x)
         if rec:
             problems.append(why(rec, x))
-        mine = ats_balance.shared(a).get(x)
-        if mine and not any(x in r['names'] and r['state'] == 'open' for r in read(a).values()):
+        mine, copies = ats_balance.shared(a).get(x), ats_copies.of(a, x)
+        if copies and copies.get('peer') and not rec:
+            problems.append(f"{x} has a live copy on {copies['peer']['name']}. Change places with it instead, or stop the live copy first.")
+        elif mine and not alone and not any(x in r['names'] and r['state'] == 'open' for r in read(a).values()):
             problems.append(f'{x} is load balanced. Stop load balancing first: the site stays up on its main server.')
         if not mine:
             problems += ats_balance.check(a, {'name': x})['problems']
@@ -276,7 +292,8 @@ def check(a, args):
         for d, _ in _databases(a, x):
             databases[d['id']] = d
     for d in databases.values():
-        size += ats_databases.size_of(a, d) or 0
+        with ats_databases.at(a, d):
+            size += ats_databases.size_of(a, d) or 0
         for other in json.loads(d['used_by']):
             notes.append(f"{other['service']} on {other['server']} uses the database {d['name']} too. Give it the new address after the move.")
         if d['public']:
@@ -287,9 +304,10 @@ def check(a, args):
             'databases': sorted(d['name'] for d in databases.values()), 'runtimes': sorted({runtime.row(a, x)['runtime'] for x in names})}
 
 
-def describe(a, names):
+def describe(a, names, copy=False):
     """Everything the new server needs to make the same services, secrets included. Only for the server the offer names."""
     import ats_api
+    import ats_copies
     import ats_operations
     services, databases = [], {}
     for name in names:
@@ -309,12 +327,16 @@ def describe(a, names):
     for d in databases.values():
         held = ats_databases.secrets_of(a, d)
         roles = [x for x in ats_databases._roles(d).values()] + [s['role'] for s in held]
-        with ats_databases.admin(a) as c:
-            verifiers = dict(c.query("SELECT rolname::text, coalesce(rolpassword, '') FROM pg_authid WHERE rolname = ANY($1::text[])", ['{' + ','.join(roles) + '}']).rows)
-        with ats_databases.admin(a, d['pg']) as c:
-            extensions = [r[0] for r in c.query("SELECT extname::text FROM pg_extension WHERE extname <> 'plpgsql'").rows]
-        out.append({'record': d, 'secrets': held, 'verifiers': {k: v for k, v in verifiers.items() if v}, 'extensions': extensions, 'size': ats_databases.size_of(a, d)})
-    engine = ats_databases.engine(a)
+        if copy:                                              # PostgreSQL itself copies the rest, and it may be stopped right now
+            out.append({'record': d, 'secrets': held})
+            continue
+        with ats_databases.at(a, d):
+            with ats_databases.admin(a) as c:
+                verifiers = dict(c.query("SELECT rolname::text, coalesce(rolpassword, '') FROM pg_authid WHERE rolname = ANY($1::text[])", ['{' + ','.join(roles) + '}']).rows)
+            with ats_databases.admin(a, d['pg']) as c:
+                extensions = [r[0] for r in c.query("SELECT extname::text FROM pg_extension WHERE extname <> 'plpgsql'").rows]
+            out.append({'record': d, 'secrets': held, 'verifiers': {k: v for k, v in verifiers.items() if v}, 'extensions': extensions, 'size': ats_databases.size_of(a, d)})
+    engine = dict(ats_databases._main(a), **next((e for e in (ats_copies.engine_of(a, x) for x in databases) if e), {}))
     return {'services': services, 'databases': out, 'engine': {'version': engine.get('version'), 'port': engine.get('port'), 'host': engine.get('host')}}
 
 
@@ -377,6 +399,10 @@ def _source(a, rec, area, name, path):
         if not done:
             raise MoveError('That database has not been written out yet')
         return done['path']
+    if area == 'lite':                                        # a snapshot of a SQLite file (ats_copies.snapshot)
+        if not re.fullmatch(r'[0-9a-f]{24}', str(path)):
+            raise ValueError('Not part of this move')
+        return os.path.join(a.ATS_HOME, 'moves', rec['id'] + '.lite', path)
     if area == 'backup':
         found = next((b for b in _backups(a, rec) if b['name'] == name and b['filename'] == path), None)
         if not found:
@@ -461,10 +487,17 @@ def ask(a, args):
     if rec['state'] == 'deleted':
         raise MoveError('The old copy was deleted')
     what = args.get('what')
+    if what == 'set' and rec.get('copy'):
+        import ats_copies
+        mine = ats_copies.read(a)[rec['copy']]
+        return {'databases': mine['databases'], 'password': mine['password']}
+    if what == 'snapshot' and rec.get('copy'):
+        import ats_copies
+        return ats_copies.snapshot(a, rec, args)
     if what == 'state':
-        return dict(_public(rec), work=_work(a, rec), dumps={k: {x: v[x] for x in ('size', 'sha256')} for k, v in (rec.get('dumps') or {}).items()})
+        return dict(_public(rec), final=rec.get('final'), work=_work(a, rec), dumps={k: {x: v[x] for x in ('size', 'sha256')} for k, v in (rec.get('dumps') or {}).items()})
     if what == 'describe':
-        return describe(a, rec['names'])
+        return describe(a, rec['names'], copy=bool(rec.get('copy')))
     if what == 'credentials':
         if args.get('name') not in rec['names']:
             raise ValueError('Not part of this move')
@@ -475,7 +508,11 @@ def ask(a, args):
         after = args.get('after') or ''
         if not after:
             os.sync()                                                         # a file changed through memory gets a new time only after its pages were written out
-        listed = [e for e in files(a, args['area'], args['name']) if e[0] > after]
+        listed = files(a, args['area'], args['name'])
+        if args.get('live'):
+            import ats_copies
+            listed = ats_copies.lite(listed, _root(a, args['area'], args['name']))
+        listed = [e for e in listed if e[0] > after]
         return {'files': listed[:PAGE], 'more': len(listed) > PAGE}
     if what == 'parts':
         return _read_parts(a, rec, args)
@@ -495,7 +532,10 @@ def ask(a, args):
             t = ats_balance.shared(a).get(name)
             if t and t.get('role') == 'owner':
                 ats_balance.hand_over(a, name)
-        return _public(_get(a, rec['id']))
+        if rec.get('copy') and rec['state'] == 'released':                     # the two changed places, and both know it
+            with edit(a) as state:
+                state.pop(rec['id'], None)
+        return _public(rec)
     raise ValueError('Unknown question')
 
 
@@ -547,7 +587,7 @@ def work(a, args):
             everything[rec['id']]['work'][do] = dict(_me(), state=state, error=error, turn=turn)
     note('running')
     try:
-        {'tunnel': _own_tunnels, 'dump': _dumps, 'hold': _hold, 'retire': _retire}[do](a, rec, args)
+        {'tunnel': _own_tunnels, 'dump': _dumps, 'hold': _hold, 'retire': _retire, 'engine': _own_engine}[do](a, rec, args)
     except BaseException as error:
         note('failed', str(error)[:900] or type(error).__name__)
         raise
@@ -565,12 +605,19 @@ def _own_tunnels(a, rec, args):
                 state[rec['id']]['made_tunnel'].append(name)
 
 
+def _own_engine(a, rec, args):
+    import ats_copies
+    if not rec.get('copy'):
+        raise ValueError('Unknown work')
+    ats_copies.own_engine(a, rec, args)
+
+
 def _dumps(a, rec, args):
     """Write each database out. While the move holds, nobody can write to them any more, so this is the last word."""
     made = {}
     for database in rec['databases']:
-        with ats_databases._lock(a):
-            d = ats_databases.find(a, database)
+        d = ats_databases.find(a, database)
+        with ats_databases._lock(a), ats_databases.at(a, d):
             row = runtime.step(a, 'backup', lambda: ats_databases.dump(a, d, 'moving'))
             made[database] = {'path': row['path'], 'size': row['size'], 'sha256': row['sha256']}
             ats_databases._retain(a, d, 'moving', 'local', 1)
@@ -579,11 +626,14 @@ def _dumps(a, rec, args):
 
 def _close_databases(a, rec, closed):
     """While a move holds or after it, nothing signs in to these databases on this server: not an app, not the web address."""
+    if rec.get('copy'):
+        import ats_copies
+        return ats_copies.close(a, rec, closed)
     q = ats_databases.pg.name
     for database in rec['databases']:
         d = ats_databases.find(a, database)
         roles = {ats_databases._roles(d)['rw'], ats_databases._roles(d)['ro']} | {s['role'] for s in ats_databases.secrets_of(a, d)}
-        with ats_databases.admin(a) as c:
+        with ats_databases.at(a, d), ats_databases.admin(a) as c:
             for role in sorted(roles):
                 c.run(f"ALTER ROLE {q(role)} {'NOLOGIN' if closed else 'LOGIN'}")
                 if closed:
@@ -653,6 +703,9 @@ def release(a, ident):
         for other, old in list(state.items()):                                 # an earlier move that brought them here is history now
             if other != ident and set(old['names']) & set(rec['names']) and old['state'] in ('open', 'released'):
                 del state[other]
+    if rec.get('copy'):
+        import ats_copies
+        ats_copies.left(a, rec)
     a.audit_log('MOVE_RELEASED', rec['names'][0], {'to': rec['peer']['name']})
     return _public(rec)
 
@@ -739,10 +792,18 @@ def _relay(a):
     return send
 
 
+def _way(a, ident):
+    rec = read(a).get(ident) or {}
+    if rec.get('copy'):                                                        # the two servers of a live copy have a line of their own
+        import ats_copies
+        return ats_copies.Line(rec['peer']['id'])
+    return _relay(a)
+
+
 class Asker:
     """Questions to the other server that survive a lost connection. A refusal is an answer and is not repeated."""
     def __init__(self, a, ident, send=None, patience=1800):
-        self.a, self.ident, self.send, self.patience, self.quiet = a, ident, send or _relay(a), patience, True
+        self.a, self.ident, self.send, self.patience, self.quiet = a, ident, send or _way(a, ident), patience, True
 
     def __call__(self, what, patience=None, timeout=150, **args):
         import ats_agent
@@ -794,9 +855,10 @@ def _known_path(a, ident, name, area):
     return os.path.join(folder, f'{ident}.{name}.{area}.json')
 
 
-def copy_files(a, ask, ident, name, area, last, say=None):
+def copy_files(a, ask, ident, name, area, last, say=None, live=False):
     """Make this server's folder the same as the other one's. What was already copied and has not changed since is left alone, so
-    the last round is short. Returns the bytes that crossed."""
+    the last round is short. `live`: again and again while the site runs there, so its SQLite files come as snapshots.
+    Returns the bytes that crossed."""
     root = _root(a, area, name)
     if os.path.islink(root):
         raise MoveError(f'{root} is a link')
@@ -809,7 +871,7 @@ def copy_files(a, ask, ident, name, area, last, say=None):
         known = {}
     listed, after = [], ''
     while True:
-        page = ask('files', area=area, name=name, after=after)
+        page = ask('files', area=area, name=name, after=after, **({'live': True} if live else {}))
         listed += page['files']
         if not page['more']:
             break
@@ -822,7 +884,7 @@ def copy_files(a, ask, ident, name, area, last, say=None):
         target = os.path.join(root, path)
         entry = here.get(path)
         kind = 'l' if os.path.islink(target) else 'd' if os.path.isdir(target) else 'f' if os.path.lexists(target) else None
-        if kind and (entry is None or entry[1] != kind):
+        if kind and (entry is None or {'s': 'f'}.get(entry[1], entry[1]) != kind):
             if kind == 'd':
                 with contextlib.suppress(OSError):
                     os.rmdir(target)
@@ -830,7 +892,7 @@ def copy_files(a, ask, ident, name, area, last, say=None):
                 os.unlink(target)
         if entry is None:
             known.pop(path, None)
-    todo, crossed, total = [], 0, 0
+    todo, lites, crossed, total = [], [], 0, 0
     for path, kind, size, changed, _, mode in listed:
         target = _inside(root, path) if kind != 'd' else os.path.join(root, path)
         if kind == 'd':
@@ -843,6 +905,13 @@ def copy_files(a, ask, ident, name, area, last, say=None):
                     os.unlink(target)
                 os.symlink(size, target)
             known[path] = ['l']
+        elif kind == 'x':
+            continue
+        elif kind == 's':
+            if known.get(path) != here[path][1:5] or not os.path.isfile(target):
+                lites.append(here[path])
+        elif live and path not in known and _same(target, size, changed):       # this server had it already, before the two changed places
+            known[path] = here[path][2:5]
         elif known.get(path) != here[path][2:5] or not os.path.isfile(target) or os.path.getsize(target) != size:
             known.pop(path, None)
             todo.append(here[path])
@@ -927,7 +996,60 @@ def copy_files(a, ask, ident, name, area, last, say=None):
         if last and magic and any(ask('digest', area=area, name=name, path=path, offset=offset)['value'] != _digest(target, offset, length) for offset, length in _stretches(size)):
             raise MoveError(f'The copy of the database file {path} is not the same as the original', 'failed')
         known[path] = entry[2:5]
+    for entry in lites:
+        crossed += _take_lite(a, ask, name, area, root, entry, owner)
+        known[entry[0]] = entry[1:5]
     ats_tunnels._atomic(remember, json.dumps(known), 0o600)
+    return crossed
+
+
+def _same(path, size, changed):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == size and info.st_mtime_ns == changed
+
+
+def _take_lite(a, ask, name, area, root, entry, owner):
+    """A snapshot of one SQLite file, put in place of the older one in a single step. Of a large one only the changed blocks cross."""
+    target = os.path.join(root, entry[0])
+    made = ask('snapshot', area=area, name=name, path=entry[0])
+    waiting, crossed = target + '.ats-new', 0
+    old = _blocks(target) if made['size'] >= BIG and os.path.isfile(target) else []
+    new = [x for offset, _ in _stretches(made['size']) for x in ask('blocks', area='lite', name=name, path=made['key'], offset=offset)['value']] if old else []
+    try:
+        with os.fdopen(os.open(waiting, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'r+b') as stream:
+            stream.truncate(made['size'])
+            wanted = []
+            for index in range(-(-made['size'] // BLOCK)):
+                if index < len(old) and old[index] == new[index]:
+                    with open(target, 'rb') as before:
+                        before.seek(index * BLOCK)
+                        stream.seek(index * BLOCK)
+                        stream.write(before.read(BLOCK))
+                else:
+                    wanted.append((index * BLOCK, min(BLOCK, made['size'] - index * BLOCK)))
+            for at in range(0, len(wanted), 2):
+                batch = wanted[at:at + 2]
+                for (offset, length), answer in zip(batch, ask('parts', parts=[['lite', name, made['key'], offset, length] for offset, length in batch])['parts']):
+                    data = base64.b64decode(answer[1]) if answer else b''
+                    stream.seek(offset)
+                    stream.write(zlib.decompress(data) if answer and answer[0] == 'z' else data)
+                    crossed += length
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _digest(waiting) != made['sha256']:
+            raise MoveError(f'The copy of the database file {entry[0]} did not arrive whole', 'failed')
+        shutil.chown(waiting, **owner)
+        os.chmod(waiting, entry[5] | 0o600)
+        for beside in ('-wal', '-shm', '-journal'):                            # they belong to the older one
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(target + beside)
+        os.replace(waiting, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(waiting)
     return crossed
 
 
@@ -953,10 +1075,10 @@ def _places(a, name):
     return [*runtime.paths(a, {'name': name, 'storage_path': root}), a._unit_path(name), os.path.join(getattr(a, 'LOGROTATE_DIR', '/etc/logrotate.d'), 'ats-' + name)]
 
 
-def _take_service(a, ask, rec, about, service):
+def _take_service(a, ask, rec, about, service, note=None):
     """The code, the settings and the unit on this server, stopped."""
     import ats_operations
-    name = service['name']
+    name, note = service['name'], note or _set
     env = _env_here(a, service, about)
     given = ask('credentials', name=name)
     mine = ats_balance.shared(a).get(name)
@@ -973,11 +1095,11 @@ def _take_service(a, ask, rec, about, service):
                     os.unlink(path)
         elif any(os.path.lexists(path) for path in _places(a, name)):
             raise MoveError(f'There are files of an earlier {name} on this server: ' + ', '.join(p for p in _places(a, name) if os.path.lexists(p)))
-        _set(a, rec['id'], staging=name)
+        note(a, rec['id'], staging=name)
         wanted = {k: v for k, v in service['settings'].items() if v is not None}
         wanted.update(name=name, domain=service['domain'], repo_url=service['repo_url'], env=env, auto_update=service['auto_update'], tunnel=given['tunnel'])
         runtime.deploy(a, wanted, staged=service)
-        _set(a, rec['id'], staging=None)
+        note(a, rec['id'], staging=None)
     else:
         s = dict(here)
         directory, _ = runtime.paths(a, s)
@@ -1038,8 +1160,10 @@ def _stop_here(a, names):
 
 def take(a, args, send=None):
     """Bring the services here. Run again with the same id after a failure, it goes on with what is already here."""
+    import ats_copies
     ident, names = _args(a, args)
-    peer = _peer(args.get('from'))
+    peer, copy = _peer(args.get('from')), args.get('copy')
+    hold_for, spare = (ats_copies.HOLD, ats_copies.SPARE) if copy else (HOLD, SPARE)
     with edit(a) as state:
         rec = state.get(ident)
         if rec and (rec['side'] != 'to' or rec['names'] != names or rec['peer']['id'] != peer['id']):
@@ -1051,10 +1175,10 @@ def take(a, args, send=None):
         if rec and rec['state'] in ('releasing', 'cancelling', 'open'):
             pass
         elif rec is None:
-            problems = room(a, {'about': args.get('about')})['problems']
+            problems = [] if copy else room(a, {'about': args.get('about')})['problems']
             if problems:
                 raise MoveError(' '.join(problems))
-            rec = {'id': ident, 'side': 'to', 'names': names, 'peer': peer, 'databases': [], 'state': 'taking', 'phase': 'start', 'until': None, 'error': None}
+            rec = {'id': ident, 'side': 'to', 'names': names, 'peer': peer, 'databases': [], 'state': 'taking', 'phase': 'start', 'until': None, 'error': None, **({'copy': copy} if copy else {})}
         else:
             rec.update(state='taking', error=None, until=None, again=False)
         state[ident] = dict(rec, at=time.time(), **_me())
@@ -1071,25 +1195,27 @@ def take(a, args, send=None):
     held = False
     say = lambda text: runtime.log(a, text)
     try:
-        with awake(*names):
+        with awake(*names), ats_copies.placed(a, rec):
             _stop_here(a, names)
             runtime.step(a, 'move_tunnel', lambda: ask.work('tunnel'))
             about = ask('describe')
             _set(a, ident, phase='services', databases=sorted(d['record']['name'] for d in about['databases']))
-            _check_databases(a, about)
-            for service in about['services']:
-                _take_service(a, ask, rec, about, service)
+            if not copy:
+                _check_databases(a, about)
+                for service in about['services']:
+                    _take_service(a, ask, rec, about, service)
             _set(a, ident, phase='copy')
             with _scratch(a) as folder:
                 def copying():
                     for name in names:
                         for area in ('data', 'app'):
-                            crossed = copy_files(a, ask, ident, name, area, False, say)
+                            crossed = copy_files(a, ask, copy or ident, name, area, False, say, live=bool(copy))
                         s = runtime.row(a, name)
                         if crossed and s['runtime'] == 'docker':               # files git does not have can be part of the image
                             runtime.dependencies(a, s)
                 runtime.step(a, 'move_copy', copying)
-                runtime.step(a, 'move_databases', lambda: _take_databases(a, ask, rec, about, folder))
+                if not copy:
+                    runtime.step(a, 'move_databases', lambda: _take_databases(a, ask, rec, about, folder))
                 # What takes long is here now. A second round while the site still runs makes the pause shorter.
                 copying()
 
@@ -1100,11 +1226,11 @@ def take(a, args, send=None):
 
                 def more_time(first=False):
                     asked = time.time()
-                    if first or _get(a, ident)['until'] - asked < HOLD / 2:
+                    if first or _get(a, ident)['until'] - asked < hold_for / 2:
                         if first:
-                            _set(a, ident, phase='last', until=asked + HOLD - SPARE)
-                        ask.work('hold', patience=600, seconds=HOLD)
-                        _set(a, ident, until=asked + HOLD - SPARE)
+                            _set(a, ident, phase='last', until=asked + hold_for - spare)
+                        ask.work('hold', patience=600, seconds=hold_for)
+                        _set(a, ident, until=asked + hold_for - spare)
                 began = time.time()
                 runtime.step(a, 'move_hold', hold)
                 before, about = about, ask('describe')
@@ -1117,14 +1243,19 @@ def take(a, args, send=None):
                         for area in ('data', 'app'):
                             _still_time(a, ident)
                             more_time()
-                            copy_files(a, ask, ident, name, area, True, say)
+                            copy_files(a, ask, copy or ident, name, area, True, say)
                     _still_time(a, ident)
                     more_time()
-                    _take_databases(a, ask, rec, about, folder)
+                    if copy:
+                        ats_copies.promote(a, rec, ask('state')['final'])
+                    else:
+                        _take_databases(a, ask, rec, about, folder)
                     _still_time(a, ident)
                 runtime.step(a, 'move_last', last)
                 _publish_databases(a, about)
             _set(a, ident, state='trial')
+            if copy:
+                ats_copies.lease_services(a, rec, True)
 
             def start():
                 for name in names:
@@ -1144,6 +1275,8 @@ def take(a, args, send=None):
         if rec.get('state') in ('taking', 'trial'):
             with contextlib.suppress(Exception):
                 _stop_here(a, names)
+            if copy:
+                ats_copies.lease_services(a, rec, False)
             text = a.redact_repo_url(str(error) or type(error).__name__)[:1500]
             _set(a, ident, state='failed', error=text, until=None, again=isinstance(error, Unreachable))
             if held:
@@ -1219,6 +1352,10 @@ def _opened(a, ident, start):
     """This server has the word of the old one: from here on it is the one."""
     rec = _get(a, ident, 'to')
     names = rec['names']
+    if rec.get('copy'):
+        import ats_copies
+        ats_copies.arrived(a, rec)
+        start = False
     with awake(*names):
         for name in names:                                                    # after a power cut nothing runs yet
             if start or not a.check_systemd_active(name):
@@ -1260,12 +1397,15 @@ def _finish_opening(a, ident, ask):
             notes.append(f'{text}: {a.redact_repo_url(str(error))[:300]}')
             runtime.log(a, notes[-1], 'warn')
     for name in rec['names']:
-        with contextlib.suppress(OSError):
-            for area in ('data', 'app'):
-                os.unlink(_known_path(a, ident, name, area))
+        for area in ('data', 'app'):
+            with contextlib.suppress(OSError):
+                os.unlink(_known_path(a, rec.get('copy') or ident, name, area))
     runtime.note_data(a, rec['names'][0])
     ats_datamap.sync(a, rec['names'])
     rec = _set(a, ident, notes=notes, phase='done')
+    if rec.get('copy'):                                                       # nothing is left to delete or to take back: the old one is the live copy now
+        with edit(a) as state:
+            state.pop(ident, None)
     return dict(_public(rec), away=rec.get('away'))
 
 
@@ -1312,17 +1452,19 @@ def _remove_here(a, rec, keep_backup):
     with awake(*rec['names']):
         if keep_backup:                                                       # all last backups before the first delete
             for d in here:
-                with ats_databases._lock(a):
+                with ats_databases._lock(a), ats_databases.at(a, d):
                     runtime.step(a, 'backup', lambda: ats_databases.dump(a, d, 'before delete'))
         for name in rec['names']:
             if a.db.query('SELECT 1 FROM services WHERE name=?', (name,), fetch_one=True):
                 s = runtime.row(a, name)
                 runtime.delete(a, {'name': name, 'confirm': name, 'backup_first': keep_backup and ats_datamap.has_own_data(a, s)})
         for d in here:
-            with ats_databases._lock(a):
+            with ats_databases._lock(a), ats_databases.at(a, d):
                 if d['public']:
                     ats_databases.set_public(a, {'name': d['name'], 'on': False})
                 ats_databases._forget(a, d)
+        import ats_copies
+        ats_copies.forget(a, rec['names'])
         for name in rec['names']:
             t = ats_balance.shared(a).get(name)
             if t and t.get('role') == 'member':
@@ -1432,6 +1574,8 @@ def status(a, args):
     """Every move this server has a part in, with how the services are now."""
     out = []
     for rec in read(a).values():
+        if rec.get('copy'):                                                   # the Monitor follows those as live copies
+            continue
         view = _public(rec)
         view['services'] = [{'name': n, 'running': bool(a.check_systemd_active(n)), 'here': bool(a.db.query('SELECT 1 FROM services WHERE name=?', (n,), fetch_one=True))} for n in rec['names']]
         if rec['state'] in ('taking', 'trial') and not _running(rec):
@@ -1449,6 +1593,12 @@ def tick(a, send=None):
                 if rec['state'] in ('holding', 'held') and late:
                     a.logger.warning('Move %s: the other server never took over, so the services start here again', ident)
                     resume(a, ident, 'The other server never took over')
+                elif rec.get('copy') and rec['state'] == 'released':
+                    import ats_copies
+                    ats_copies.left(a, rec)                                    # cut off between the two halves of letting go
+                elif rec.get('copy') and rec['copy'] != ident and rec['state'] == 'offered' and time.time() - rec['at'] > 600:
+                    with edit(a) as state:
+                        state.pop(ident, None)
                 elif rec['state'] == 'resuming' and time.time() - (rec.get('tried') or 0) > 60 and time.time() - rec['at'] > 60:
                     resume(a, ident, 'Trying again')
             elif rec['state'] in ('taking', 'trial') and (late or not _running(rec)):
@@ -1458,6 +1608,9 @@ def tick(a, send=None):
                 if rec.get('until'):
                     with contextlib.suppress(MoveError):
                         Asker(a, ident, send, patience=20)('resume')           # it would do so by itself later; this only saves the wait
+                if rec.get('copy'):
+                    import ats_copies
+                    ats_copies._after_switch(a, rec['copy'], ident)
             elif rec['state'] == 'releasing' and not _running(rec):
                 ask = Asker(a, ident, send, patience=20)
                 if settle_release(a, ident, ask, once=True)['state'] == 'open':

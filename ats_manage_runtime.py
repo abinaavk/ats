@@ -142,7 +142,7 @@ STEP_TITLES = {
     'access': 'Granting access', 'verify': 'Verifying',
     'move_tunnel': 'Preparing the address on the old server', 'move_copy': 'Copying the files while the site runs', 'move_databases': 'Copying the databases while they run',
     'move_hold': 'Stopping the service on the old server', 'move_last': 'Copying what changed since', 'move_check': 'Starting it on this server and checking it',
-    'move_release': 'Taking over from the old server',
+    'move_release': 'Taking over from the old server', 'copy_engine': 'Giving the databases a PostgreSQL of their own', 'copy_round': 'Copying the last changes while the site runs',
 }
 
 

@@ -64,7 +64,7 @@ def initialize(app):
         from remote_host import allowed
         if not allowed(request.path):
             return
-        if request.path.startswith(('/api/manage/balance/', '/api/manage/move/')):
+        if request.path.startswith(('/api/manage/balance/', '/api/manage/move/', '/api/manage/copy/')):
             # These answers can hold a tunnel's secret or a site's data. The Monitor asks for them itself (balance.py, moves.py); a browser never may.
             return jsonify(ok=False, error='Not found', code='notfound'), 404
         try:

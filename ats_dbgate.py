@@ -163,7 +163,7 @@ def low_disk(state):
 
 def execute(state, database, credential, secret, entries, transaction):
     seconds, rows = int(database.get('seconds') or 10), int(database.get('rows') or 1000)
-    where = dict(host=state['socket'], port=state['port'], user=credential['role'], database=database['pg'], password=secret)
+    where = dict(host=database.get('socket') or state['socket'], port=database.get('port') or state['port'], user=credential['role'], database=database['pg'], password=secret)
     started = time.monotonic()
     try:
         connection = pg.Connection(timeout=min(seconds, 10), name='ats-https', **where)

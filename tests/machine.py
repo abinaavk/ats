@@ -71,7 +71,7 @@ S(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()
 ''' % str(ROOT)
 
 SYSTEMCTL = '''#!%(python)s
-import json, os, re, signal, subprocess, sys, time
+import glob, json, os, re, signal, subprocess, sys, time
 state, units = os.environ['FAKE_STATE'], %(units)r
 args = [x for x in sys.argv[1:] if not x.startswith('-')]
 now = '--now' in sys.argv
@@ -87,17 +87,20 @@ def pid(n):
 def stop(n):
     p = pid(n)
     if p:
-        os.killpg(p, signal.SIGINT if n == 'ats-postgres' else signal.SIGTERM)
+        os.killpg(p, signal.SIGINT if n.startswith('ats-postgres') else signal.SIGTERM)
         for _ in range(600):
             if not pid(n): break
             time.sleep(.05)
         else: os.killpg(p, signal.SIGKILL)
-    if os.path.exists(pidfile(n)): os.unlink(pidfile(n))
+    try: os.unlink(pidfile(n))
+    except FileNotFoundError: pass                              # stopped by two at the same moment, which systemd allows too
 def start(n):
     if pid(n): return
     if os.path.exists(state + '/refuse_' + n): sys.exit('refused by the test')
     text = open(units + '/' + n + '.service').read() if n != 'cloudflared' else 'ExecStart=cloudflared'      # the one from before ATS
+    for extra in glob.glob(units + '/' + n + '.service.d/*.conf'): text += open(extra).read()
     get = lambda k: re.findall('^' + k + '=(.*)$', text, re.M)
+    if not all(os.path.exists(x) for x in get('ConditionPathExists')): return
     env = dict(os.environ)
     for line in get('Environment'):
         for k, v in re.findall(r'"?([A-Z_]+)=([^"\\n]*)"?', line)[:1]: env[k] = v
@@ -108,7 +111,8 @@ def start(n):
                 if '=' in line:
                     k, v = line.rstrip('\\n').split('=', 1); env[k] = json.loads(v) if v.startswith('"') else v
     command, cwd = get('ExecStart')[0].split(), (get('WorkingDirectory') or ['/'])[0]
-    if n == 'ats-postgres': command = ['runuser', '-u', 'postgres', '--'] + command
+    if n == 'ats-link': command = ['runuser', '-u', 'nobody', '--', sys.executable] + command[2:]
+    elif n.startswith('ats-postgres'): command = ['runuser', '-u', 'postgres', '--'] + command
     elif 'cloudflared' in n: command = ['sleep', '1000000']
     else: command = ['python3', 'server.py']
     log = open(state + '/' + n + '.log', 'ab')
@@ -132,20 +136,101 @@ import sys, time, importlib.util
 sys.path.insert(0, %(root)r)
 spec = importlib.util.spec_from_file_location('ats_daemon_app', %(fixture)r)
 app = importlib.util.module_from_spec(spec); sys.modules['ats_daemon_app'] = app; spec.loader.exec_module(app)
-import ats_agent, ats_balance, ats_cluster, ats_move, ats_remote
+import threading
+import ats_agent, ats_balance, ats_cluster, ats_copies, ats_move, ats_remote
 if %(real)r:                                                  # answers a real Monitor, as the daemon does
     ats_remote.OPS_DB, ats_remote.LOG_APP = app.DB_FILE, app
     ats_agent.start(ats_cluster.Store())
-while True:
-    for tick in (ats_move.tick, ats_balance.tick):
-        try: tick(app)
-        except Exception as error: print('tick', error, file=sys.stderr, flush=True)
-    time.sleep(.3)
+def again(seconds, *ticks):
+    while True:
+        for tick in ticks:
+            try: tick(app)
+            except Exception as error: print('tick', error, file=sys.stderr, flush=True)
+        time.sleep(seconds)
+def line(app, kept=[]):                                       # as ats_copies.worker does
+    if not kept or not __import__('os').path.exists(kept[0].server_address):
+        server = ats_copies.serve(app)
+        if server: kept[:] = [server]
+threading.Thread(target=again, args=(.3, line), daemon=True).start()
+threading.Thread(target=again, args=(.3, ats_copies.rounds), daemon=True).start()
+threading.Thread(target=again, args=(.3, ats_copies.tick), daemon=True).start()
+again(.3, ats_move.tick, ats_balance.tick)
 '''
 
 
 def git(cwd, *args):
     return subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+CLOUDFLARED = '''#!%s
+import json, socket, sys, threading
+if sys.argv[1:3] != ['access', 'tcp']: sys.exit()
+host, url = sys.argv[sys.argv.index('--hostname') + 1], sys.argv[sys.argv.index('--url') + 1]
+def pipe(a, b):
+    try:
+        while data := a.recv(65536): b.sendall(data)
+    except OSError: pass
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+server = socket.create_server(('127.0.0.1', int(url.rsplit(':', 1)[1])))
+while True:
+    one = server.accept()[0]
+    try: two = socket.create_connection(('127.0.0.1', json.load(open(%r))[host]), 5)
+    except (OSError, KeyError): one.close(); continue
+    for pair in ((one, two), (two, one)): threading.Thread(target=pipe, args=pair, daemon=True).start()
+'''
+
+
+class Wire:
+    """The network in front of one server's link. It can be cut (refused), or go silent without anybody being told."""
+    def __init__(self, case, target):
+        self.target, self.state, self.open = target, 'up', []
+        self.server = socket.create_server(('127.0.0.1', 0))
+        self.port = self.server.getsockname()[1]
+        case.addCleanup(self.server.close)
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try:
+                one = self.server.accept()[0]
+            except OSError:
+                return
+            if self.state != 'up':
+                if self.state == 'cut':
+                    one.close()
+                else:
+                    self.open.append(one)
+                continue
+            try:
+                two = socket.create_connection(('127.0.0.1', self.target), 5)
+            except OSError:
+                one.close()
+                continue
+            self.open += [one, two]
+            for a, b in ((one, two), (two, one)):
+                threading.Thread(target=self.pipe, args=(a, b), daemon=True).start()
+
+    def pipe(self, a, b):
+        try:
+            while data := a.recv(65536):
+                while self.state == 'silent':
+                    time.sleep(.1)
+                b.sendall(data)
+        except OSError:
+            pass
+        for s in (a, b):
+            with __import__('contextlib').suppress(OSError):
+                s.shutdown(socket.SHUT_RDWR)
+
+    def set(self, state):
+        self.state = state
+        if state == 'cut':
+            for s in self.open:
+                with __import__('contextlib').suppress(OSError):
+                    s.shutdown(socket.SHUT_RDWR)
+            self.open = []
 
 
 class Machine:
@@ -158,21 +243,22 @@ class Machine:
         self.root.mkdir(exist_ok=True)
         os.chmod(self.root, 0o755)
         world.case.addCleanup(self.destroy)
-        for folder in ('bin', 'state', 'ats_home', 'storage', 'units', 'rotate', 'lib', 'init.d', 'cloudflared', 'gate', 'gate-state', 'socket'):
+        for folder in ('bin', 'state', 'ats_home', 'storage', 'units', 'rotate', 'lib', 'init.d', 'cloudflared', 'gate', 'gate-state'):
             (self.root / folder).mkdir(exist_ok=True)
-        import shutil
-        shutil.chown(self.root / 'socket', 'postgres')
+        self.runtime_dirs()
         for tool, body in harness._FAKES.items():
-            if tool not in ('git', 'systemctl', 'node'):
+            if tool not in ('git', 'systemctl', 'node', 'openssl'):
                 self.tool(tool, body)
         self.tool('systemctl', SYSTEMCTL % {'python': sys.executable, 'units': str(self.root / 'units')})
-        self.tool('cloudflared', '#!/bin/sh\nexit 0\n')
+        self.tool('cloudflared', CLOUDFLARED % (sys.executable, str(world.links)))
         self.config = self.root / 'config.yml'
         self.config.write_text(yaml.safe_dump({'service_user': 'root', 'service_group': 'root', 'main_domain': 'example.com', 'default_storage': str(self.root / 'storage'),
                                                'cloudflare_config': str(self.root / 'cloudflared.yml'), 'ats_home': str(self.root / 'ats_home')}))
         tunnel = {'home': '1', 'cloud': '2', 'third': '3'}[name] * 8 + '-2222-3333-4444-555555555555'
         (self.root / 'cloudflared.yml').write_text(f'tunnel: {tunnel}\ningress:\n  - service: http_status:404\n')
         ports = world.base + {'home': 0, 'cloud': 40, 'third': 80}[name]
+        self.link_port = ports + 8
+        world.links.write_text(json.dumps({**json.loads(world.links.read_text()), f'link-{name}': self.link_port}))
         fixture = self.root / 'fixture.py'
         fixture.write_text(f'''import os
 os.geteuid = lambda: 0
@@ -182,8 +268,10 @@ LOGROTATE_DIR = {str(self.root / "rotate")!r}
 SYSTEM_UNIT_DIRS = ({str(self.root / "lib")!r},)
 SYSV_INIT_DIR = {str(self.root / "init.d")!r}
 RESTART_SETTLE_SECONDS = .2
-import ats_api, ats_databases, ats_move
+import ats_api, ats_copies, ats_databases, ats_move
 ats_databases.FIRST_PORT = {ports}
+ats_copies.FIRST_PORT, ats_copies.LINK_PORT, ats_copies.LINK_USER = {ports + 2}, {self.link_port}, 'nobody'
+ats_copies.private_addresses = lambda: ['127.0.0.1']
 _run = ats_api.run                                            # every server here has ports of its own, as if it were alone on its machine
 ats_api.run = lambda a, op, args: {{'port': next(p for p in range({ports + 10}, {ports + 40}) if not a.db.query('SELECT 1 FROM services WHERE port=?', (p,), fetch_one=True))}} if op == 'ports.suggest' else _run(a, op, args)
 ats_databases.GATE_USER = 'nogroup'
@@ -198,6 +286,7 @@ ats_databases.GATE_USER = 'nogroup'
                     'FAKE_STATE': str(self.state), 'ATS_RUN_DIR': str(self.state / 'run'), 'PATH': f'{self.root / "bin"}:{os.environ["PATH"]}',
                     'ATS_CLOUDFLARE_API': world.cf.url, 'ATS_TUNNEL_DIR': str(self.root / 'cloudflared'), 'ATS_CLOUDFLARED_BIN': str(self.root / 'bin/cloudflared'),
                     'ATS_DB_SOCKET_DIR': str(self.root / 'socket'), 'ATS_DB_GATE_DIR': str(self.root / 'gate'), 'ATS_DB_STATE': str(self.root / 'gate-state/gateway.json'),
+                    'ATS_COPIES_RUN': str(self.root / 'run-copies'), 'ATS_LINK_RUN': str(self.root / 'run-link'), 'ATS_LINK_DIR': str(self.root / 'link'), 'ATS_LINK_LIB': str(self.root / 'link-lib'),
                     'ATS_AGENT_ALLOW_HTTP': '1', 'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': f'url.{world.origin}.insteadOf', 'GIT_CONFIG_VALUE_0': REPO,
                     'GIT_CONFIG_KEY_1': 'safe.directory', 'GIT_CONFIG_VALUE_1': '*', 'NO_PROXY': '*', 'no_proxy': '*'}
         store = ats_cluster.Store(self.env['ATS_CLUSTER_DB'])
@@ -221,6 +310,7 @@ ats_databases.GATE_USER = 'nogroup'
     # ── power ───────────────────────────────────────────────────────────────
     def boot(self):
         """What systemd does: the enabled units, databases first, then the ATS daemon."""
+        self.runtime_dirs()
         names = sorted((p.name[len('enabled_'):] for p in self.state.glob('enabled_*')), key=lambda n: n != 'ats-postgres')
         for name in names:
             subprocess.run(['systemctl', 'start', name], env=self.env, capture_output=True, timeout=60)
@@ -250,14 +340,25 @@ ats_databases.GATE_USER = 'nogroup'
             path.unlink()
         for path in self.root.glob('storage/ats-postgres/*/postmaster.pid'):
             path.unlink()                                     # a fresh boot has other process numbers; PostgreSQL would see that itself
-        for path in (self.root / 'socket').iterdir():
-            path.unlink()                                     # /run is empty after a boot
+        import shutil
+        for folder in (*self.root.glob('socket*'), self.root / 'run-copies', self.root / 'run-link'):
+            shutil.rmtree(folder, ignore_errors=True)         # /run is empty after a boot
         self.jobs = []
+
+    def runtime_dirs(self):
+        """What systemd makes for the units that ask for a RuntimeDirectory."""
+        import shutil
+        for name, user in (('socket', 'postgres'), ('run-link', 'nobody')):
+            (self.root / name).mkdir(exist_ok=True)
+            shutil.chown(self.root / name, user)
 
     def destroy(self):
         import shutil
         if self.daemon:
             self.power_off()
+        if os.environ.get('KEEP_LOGS'):                       # for whoever looks into a failure
+            for path in self.state.glob('*.log'):
+                shutil.copy(path, os.path.join(os.environ['KEEP_LOGS'], self.name + '-' + path.name))
         shutil.rmtree(self.root, ignore_errors=True)
 
     # ── talking to it ─────────────────────────────────────────────────────────
@@ -290,6 +391,8 @@ ats_databases.GATE_USER = 'nogroup'
 
     def connectors(self):
         """The ingress of every tunnel this server holds open, unless its secret was changed at Cloudflare."""
+        if self.name in self.world.offline:
+            return
         if self.on and self.running('cloudflared'):
             config = yaml.safe_load((self.root / 'cloudflared.yml').read_text())
             yield config['tunnel'], config['ingress']
@@ -348,6 +451,10 @@ class World:
         case.addCleanup(self.cf.close)
         self.base = claim_ports(case)
         self.cf.connected = lambda ident: [{'id': m.name} for m in self.machines.values() for tunnel, _ in m.connectors() if tunnel == ident]
+        self.links = Path(folder) / 'links.json'              # {hostname: port}, for the cloudflared that leads to another server
+        self.links.write_text('{}')
+        self.offline = set()                                  # servers whose own line to the internet is out
+        self.record, self.wires = {}, {}                      # what the Monitor knows of who is primary; the network in front of each link
         self.down, self.asked = set(), []                     # names of servers the Monitor cannot reach now
         self.hook, self.real = None, None
         if monitor:
@@ -378,6 +485,13 @@ class World:
         case.addCleanup(self.http.server_close)
         case.addCleanup(self.http.shutdown)
 
+    def line(self, name, up):
+        """This server's line to the internet: visitors, the Monitor and the other server all go through it."""
+        (self.offline.discard if up else self.offline.add)(name)
+        (self.down.discard if up else self.down.add)(name)
+        for wire in self.wires.values():                      # what it asks and what it is asked
+            wire.set('up' if up else 'silent')
+
     def machine(self, name, **kw):
         self.machines[name] = Machine(self, name, **kw)
         self.machines[name].api('cloudflare.accounts.add', {'token': fake_cloudflare.TOKEN})
@@ -393,6 +507,8 @@ class World:
     def pass_on(self, headers, body):
         """What the Monitor does with /agent/v1/move."""
         caller = next(m for m in self.machines.values() if m.id == headers['X-ATS-Server'])
+        if body['what'] == 'copy.who':
+            return None if caller.name in self.down or not caller.on else {'ok': True, 'result': {'ok': True, 'data': self.record.get(body['id']) or {}}}
         other = self.moves[body['id']][0 if self.moves[body['id']][1] is caller else 1]
         self.asked.append(body['what'])
         if self.hook:
@@ -447,7 +563,7 @@ class Writer(threading.Thread):
     def __init__(self, world, first=1, pause=.05):
         super().__init__(daemon=True)
         self.world, self.n, self.pause = world, first, pause
-        self.saved, self.gaps, self.two, self.bad = [], [], 0, None
+        self.saved, self.gaps, self.two, self.bad, self.longest = [], [], 0, None, 0
         self.halt = threading.Event()
         self.start()
 
@@ -455,8 +571,10 @@ class Writer(threading.Thread):
         while not self.halt.is_set():
             served = self.world.serving()
             self.two += len(served) > 1
-            status, value = self.world.visit('POST', f'/{self.n}')
+            began = time.monotonic()
+            status, value = self.world.visit('POST', f'/{self.n}', timeout=30)
             now = time.monotonic()
+            self.longest = max(self.longest, now - began)
             if status == 200:
                 self.saved.append(self.n)
                 if self.bad:
@@ -471,6 +589,48 @@ class Writer(threading.Thread):
         self.halt.set()
         self.join(20)
         return self
+
+
+class Hammer:
+    """Several connections that write to the site's PostgreSQL database as fast as it confirms, and remember every confirmed write."""
+    def __init__(self, server, name='demo', connections=6):
+        import ats_pgwire as pg
+        self.url, self.saved, self.halt = server.api('services.get', {'name': name})['env']['DATABASE_URL'], [[] for _ in range(connections)], threading.Event()
+        self.pg = pg
+        with self.connect(self.url) as c:
+            c.run('CREATE TABLE IF NOT EXISTS hammer(who int, n int)')
+        self.threads = [threading.Thread(target=self.run, args=(i,), daemon=True) for i in range(connections)]
+        for thread in self.threads:
+            thread.start()
+
+    def connect(self, url):
+        import urllib.parse
+        u = urllib.parse.urlsplit(url)
+        return self.pg.Connection(u.hostname, u.port, u.username, u.path[1:], password=u.password, timeout=300)
+
+    def run(self, who):
+        try:
+            with self.connect(self.url) as c:
+                n = 0
+                while not self.halt.is_set():
+                    n += 1
+                    c.run(f'INSERT INTO hammer VALUES ({who}, {n})')
+                    self.saved[who].append(n)
+        except Exception:                                     # the server is gone: what was confirmed until here is what counts
+            pass
+
+    def lost(self, server, name='demo'):
+        """How many confirmed writes a server does not have."""
+        self.halt.set()
+        for thread in self.threads:
+            thread.join(30)
+        with self.connect(server.api('services.get', {'name': name})['env']['DATABASE_URL']) as c:
+            here = {(int(a), int(b)) for a, b in c.query('SELECT who::text, n::text FROM hammer').rows}
+        return sum((who, n) not in here for who, saved in enumerate(self.saved) for n in saved)
+
+    @property
+    def count(self):
+        return sum(map(len, self.saved))
 
 
 def missing():

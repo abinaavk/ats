@@ -27,6 +27,9 @@ def main(module, workers=4):
         for done in concurrent.futures.as_completed([pool.submit(run, n) for n in names(unittest.defaultTestLoader.loadTestsFromName(module))]):
             name, code, text = done.result()
             print(('ok    ' if not code else 'FAIL  ') + name + (' (skipped)' if 'skipped=' in text else ''), flush=True)
+            for line in text.splitlines():
+                if line.startswith('  ') and not code:        # what a test measured
+                    print('        ' + line.strip(), flush=True)
             if code:
                 failed += 1
                 print(text[-6000:], flush=True)

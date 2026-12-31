@@ -28,6 +28,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 import ats_manage_runtime as runtime
@@ -48,6 +49,9 @@ OPS = {'databases.' + x for x in ('list', 'setup', 'engine', 'create', 'rename',
                                   'backups', 'backup', 'backup.read', 'backup.delete', 'restore', 'revive', 'delete', 'where', 'where.set')}
 
 
+ON = threading.local()             # .engine: the PostgreSQL that this thread means, when it is not the ordinary one
+
+
 class DatabaseError(Exception):
     def __init__(self, message, code='validation'):
         super().__init__(message)
@@ -56,6 +60,10 @@ class DatabaseError(Exception):
 
 # ── where things live ─────────────────────────────────────────────────────
 def socket_dir():
+    return (getattr(ON, 'engine', None) or {}).get('socket') or main_socket_dir()
+
+
+def main_socket_dir():
     return os.environ.get('ATS_DB_SOCKET_DIR') or '/run/ats-postgres'
 
 
@@ -86,14 +94,35 @@ def bindir(version=None):
 
 
 def engine(a, cfg=None):
-    """What config.yml says about the instance; {} before setup."""
+    """What config.yml says about the instance; {} before setup. Within on(), the port and folder are those of a set's own instance."""
+    return dict(_main(a, cfg), **(getattr(ON, 'engine', None) or {}))
+
+
+def _main(a, cfg=None):
     value = (a._ats_load_config_file() if cfg is None else cfg).get('databases')
     return dict(value) if isinstance(value, dict) else {}
 
 
+@contextlib.contextmanager
+def on(e):
+    """Everything in this block talks to this instance (None: the ordinary one). A set of copies has one of its own (ats_copies.py)."""
+    before = getattr(ON, 'engine', None)
+    ON.engine = e
+    try:
+        yield
+    finally:
+        ON.engine = before
+
+
+def at(a, d):
+    """on() for the instance this database is in."""
+    import ats_copies
+    return on(ats_copies.engine_of(a, d['id']))
+
+
 def _save_engine(a, **changes):
     cfg = a._ats_load_config_file()
-    value = dict(engine(a, cfg), **changes)
+    value = dict(_main(a, cfg), **changes)
     cfg['databases'] = {k: v for k, v in value.items() if v is not None}
     a._ats_save_config_file(cfg)
     return cfg['databases']
@@ -267,9 +296,9 @@ def _config_text(e):
     return f"""# Written by ATS. Add your own settings to ats-local.conf in this folder instead; it is read after this file.
 listen_addresses = '127.0.0.1'          # this server only: from outside, databases are reached through the HTTPS gateway
 port = {e['port']}
-unix_socket_directories = '{socket_dir()}'
+unix_socket_directories = '{e.get('socket') or main_socket_dir()}'
 max_connections = 100
-shared_buffers = {max(32, min(512, memory // 16))}MB
+shared_buffers = {max(32, min(512, memory // (32 if e.get('unit') else 16)))}MB
 effective_cache_size = {max(128, memory // 3)}MB
 password_encryption = 'scram-sha-256'
 idle_in_transaction_session_timeout = '10min'
@@ -279,6 +308,7 @@ logging_collector = off                 # systemd's journal keeps the log
 log_min_error_statement = panic         # never the SQL of a failed statement: it can hold people's data
 log_parameter_max_length_on_error = 0
 cluster_name = 'ats'
+include_if_exists = 'ats-copy.conf'     # only in the instance of a set of copies
 include_if_exists = 'ats-local.conf'
 """
 
@@ -287,6 +317,7 @@ HBA = """# Written by ATS. samerole: a user only gets into the database it is a 
 local all ats_admin peer map=ats
 local all +ats_maintenance scram-sha-256
 local samerole all scram-sha-256
+local replication ats_copy scram-sha-256
 host  all ats_admin all reject
 host  samerole all 127.0.0.1/32 scram-sha-256
 host  samerole all ::1/128 scram-sha-256
@@ -296,8 +327,9 @@ host  samerole all ::1/128 scram-sha-256
 def _postgres_unit(a, e):
     linked = sorted({s['service'] for s in _rows(a, 'SELECT DISTINCT service FROM managed_secrets WHERE service IS NOT NULL')})
     before = 'Before=' + ' '.join(x + '.service' for x in linked) + '\n' if linked else ''      # apps that use it start after it
+    own = 'Description=PostgreSQL for a set of copies managed by ATS\nConditionPathExists=' + e['permit'] if e.get('unit') else 'Description=PostgreSQL for databases managed by ATS'
     return f"""[Unit]
-Description=PostgreSQL for databases managed by ATS
+{own}
 After=network.target local-fs.target
 RequiresMountsFor={e['data']}
 {before}
@@ -305,7 +337,7 @@ RequiresMountsFor={e['data']}
 Type=notify
 User={OS_USER}
 Group={OS_USER}
-RuntimeDirectory=ats-postgres
+RuntimeDirectory={os.path.basename(e.get('socket') or 'ats-postgres')}
 RuntimeDirectoryMode=0755
 ExecStart={e['bin']}/postgres -D {e['data']}
 ExecReload=/bin/kill -HUP $MAINPID
@@ -400,6 +432,32 @@ def _wait(a, seconds=60):
             time.sleep(0.5)
 
 
+def initdb(e):
+    """An empty instance with ATS's settings, not started."""
+    data = e['data']
+    os.makedirs(os.path.dirname(data), mode=0o755, exist_ok=True)
+    os.mkdir(data, 0o700)
+    shutil.chown(data, user=OS_USER, group=OS_USER)
+    try:
+        _as_postgres(['test', '-w', data])
+    except DatabaseError:
+        raise DatabaseError(f'The user {OS_USER} cannot reach {data}: a folder above it is closed to other users. Choose another folder '
+                            '(for example /opt or /srv).', 'conflict') from None
+    _as_postgres([e['bin'] + '/initdb', '-D', data, '-U', 'ats_admin', '--auth-local=peer', '--auth-host=scram-sha-256',
+                  '--encoding=UTF8', '--locale=C.UTF-8', '--data-checksums'])
+    write_config(e)
+    with open(os.path.join(data, 'postgresql.conf'), 'a') as stream:
+        stream.write("\ninclude 'ats.conf'\n")
+
+
+def write_config(e, more=None):
+    """ATS's files in an instance's folder."""
+    for leaf, text in {'ats.conf': _config_text(e), 'pg_hba.conf': HBA, 'pg_ident.conf': f'ats root ats_admin\nats {OS_USER} ats_admin\n', **(more or {})}.items():
+        path = os.path.join(e['data'], leaf)
+        runtime.atomic(path, text)
+        shutil.chown(path, user=OS_USER, group=OS_USER)
+
+
 def setup(a, args):
     """Install PostgreSQL if it is missing, then make ATS's own instance and start it."""
     import ats_api
@@ -420,23 +478,7 @@ def setup(a, args):
         made_folder = not os.path.isdir(folder)
         e = {'port': _free_port(a, FIRST_PORT), 'gate_port': _free_port(a, FIRST_GATE_PORT), 'data': data, 'bin': programs, 'version': int(version)}
         try:
-            def init():
-                os.makedirs(folder, mode=0o755, exist_ok=True)
-                os.mkdir(data, 0o700)
-                shutil.chown(data, user=OS_USER, group=OS_USER)
-                try:
-                    _as_postgres(['test', '-w', data])
-                except DatabaseError:
-                    raise DatabaseError(f'The user {OS_USER} cannot reach {data}: a folder above it is closed to other users. Choose another folder '
-                                        '(for example /opt or /srv).', 'conflict') from None
-                _as_postgres([programs + '/initdb', '-D', data, '-U', 'ats_admin', '--auth-local=peer', '--auth-host=scram-sha-256',
-                              '--encoding=UTF8', '--locale=C.UTF-8', '--data-checksums'])
-                for leaf, text in (('ats.conf', _config_text(e)), ('pg_hba.conf', HBA), ('pg_ident.conf', f'ats root ats_admin\nats {OS_USER} ats_admin\n')):
-                    runtime.atomic(os.path.join(data, leaf), text)
-                    shutil.chown(os.path.join(data, leaf), user=OS_USER, group=OS_USER)
-                with open(os.path.join(data, 'postgresql.conf'), 'a') as stream:
-                    stream.write("\ninclude 'ats.conf'\n")
-            runtime.step(a, 'files', init)
+            runtime.step(a, 'files', lambda: initdb(e))
             _write_unit(a, POSTGRES, _postgres_unit(a, e))
             _save_engine(a, **e)
 
@@ -481,13 +523,17 @@ def engine_action(a, args):
 # ── the HTTPS gateway ─────────────────────────────────────────────────────
 def write_state(a):
     """What the gateway may open: only databases with outside access on, and hashes, never secrets."""
-    e, opened = engine(a), {}
+    e, opened = _main(a), {}
+    import ats_copies
     import ats_move
     for d in _rows(a, 'SELECT * FROM managed_databases WHERE public=1'):
         if ats_move.asleep(a, d['name'], 'databases'):          # moved to another server: this copy answers nobody
             continue
         web = [{'role': s['role'], 'access': s['access'], 'sha256': s['sha256']} for s in secrets_of(a, d) if s['web'] and s['sha256']]
         opened[d['name']] = {'id': d['id'], 'pg': d['pg'], 'seconds': d['seconds'], 'rows': d['rows'], 'secrets': web}
+        own = ats_copies.engine_of(a, d['id'])
+        if own:
+            opened[d['name']].update(port=own['port'], socket=own['socket'])
     path = state_path()
     if not opened and not os.path.exists(path):
         return
@@ -495,7 +541,7 @@ def write_state(a):
     fd, temporary = tempfile.mkstemp(prefix='.gateway-', dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, 'w') as stream:
-            json.dump({'host': e.get('host'), 'socket': socket_dir(), 'port': e.get('port'), 'disk': os.path.dirname(e.get('data') or '/'), 'databases': opened}, stream)
+            json.dump({'host': e.get('host'), 'socket': main_socket_dir(), 'port': e.get('port'), 'disk': os.path.dirname(e.get('data') or '/'), 'databases': opened}, stream)
         with contextlib.suppress(LookupError):                # before the gateway was ever installed there is no such group
             shutil.chown(temporary, user='root', group=GATE_USER)
         os.chmod(temporary, 0o640)
@@ -860,8 +906,9 @@ def service_deleted(a, service):
     """A deleted service's users must not stay behind. Never stops the delete."""
     for found in links_of(a, service):
         try:
-            with _lock(a):
-                _forget_link(a, {'id': found['database_id'], 'pg': found['pg'], 'name': found['database']}, found['role'])
+            gone = {'id': found['database_id'], 'pg': found['pg'], 'name': found['database']}
+            with _lock(a), at(a, gone):
+                _forget_link(a, gone, found['role'])
         except Exception as error:
             _log(a, f"The access {service} had to the database {found['database']} was not removed ({str(error)[:160]}). Unlink it on the Databases page.", 'warn')
 
@@ -1019,7 +1066,7 @@ def nightly(a):
         if ats_move.asleep(a, d['name'], 'databases'):          # moved to another server, which makes the backups now
             continue
         try:
-            with _lock(a, wait=600):
+            with _lock(a, wait=600), at(a, d):
                 row = dump(a, d, 'nightly')
                 made += 1
                 _retain(a, d, 'nightly', 'local', KEEP_NIGHTLY)
@@ -1191,10 +1238,9 @@ def _replace(a, d, archive):
             raise
 
 
-def arrive(a, given, archive):
-    """A database that moves here from another server (ats_move.py): the same names, users and secrets, so everything that has its
-    secret goes on working, and the dump's content in place of whatever was here before. The caller holds _lock."""
-    d, held, q = given['record'], given['secrets'], pg.name
+def described(a, given):
+    """({user: access}, what is here already) for a database another server described, or an error when this ATS would not make it."""
+    d, held = given['record'], given['secrets']
     if not ID_RE.fullmatch(d['id']) or not NAME_RE.fullmatch(d['name']) or not re.fullmatch(r'[a-z][a-z0-9_]{1,60}', d['pg']):
         raise DatabaseError('The other server described a database this ATS cannot make')
     r = _roles(d)
@@ -1206,6 +1252,28 @@ def arrive(a, given, archive):
     same = _rows(a, 'SELECT * FROM managed_databases WHERE id=? OR name=? OR pg=?', (d['id'], d['name'], d['pg']))
     if any(x['id'] != d['id'] or x['pg'] != d['pg'] for x in same):
         raise DatabaseError(f"This server already has a database named {d['name']}", 'conflict')
+    return logins, same
+
+
+def keep_records(a, d, held, logins):
+    """ATS's own records of a database as the other server described them. Returns the users it no longer has."""
+    with records(a) as store:
+        store.execute('INSERT INTO managed_databases(id,name,pg,public,seconds,rows,created,used_by) VALUES (?,?,?,0,?,?,?,?) '
+                      'ON CONFLICT(id) DO UPDATE SET seconds=excluded.seconds, rows=excluded.rows, name=excluded.name, used_by=excluded.used_by',
+                      tuple(d[k] for k in ('id', 'name', 'pg', 'seconds', 'rows', 'created', 'used_by')))
+        gone = [x['role'] for x in store.execute('SELECT role FROM managed_secrets WHERE database_id=?', (d['id'],)) if x['role'] not in logins]
+        store.execute('DELETE FROM managed_secrets WHERE database_id=?', (d['id'],))
+        for s in held:
+            row = {k: s[k] for k in ('database_id', 'role', 'access', 'sha256', 'hint', 'service', 'variable', 'web', 'created')}
+            store.execute('INSERT INTO managed_secrets(%s) VALUES (%s)' % (','.join(row), ','.join('?' * len(row))), tuple(row.values()))
+    return gone
+
+
+def arrive(a, given, archive):
+    """A database that moves here from another server (ats_move.py): the same names, users and secrets, so everything that has its
+    secret goes on working, and the dump's content in place of whatever was here before. The caller holds _lock."""
+    d, held, q, r = given['record'], given['secrets'], pg.name, _roles(given['record'])
+    logins, same = described(a, given)
     known = bool(same)
     if not known:
         _drop(a, d)                                       # users left by an attempt that was cut short; ATS has no record of them
@@ -1218,15 +1286,7 @@ def arrive(a, given, archive):
             if role not in there:
                 _login_role(c, d, role, access, None)
         c.run(f"GRANT ats_maintenance TO {q(r['adm'])}")
-    with records(a) as store:
-        store.execute('INSERT INTO managed_databases(id,name,pg,public,seconds,rows,created,used_by) VALUES (?,?,?,0,?,?,?,?) '
-                      'ON CONFLICT(id) DO UPDATE SET seconds=excluded.seconds, rows=excluded.rows, name=excluded.name, used_by=excluded.used_by',
-                      tuple(d[k] for k in ('id', 'name', 'pg', 'seconds', 'rows', 'created', 'used_by')))
-        gone = [x['role'] for x in store.execute('SELECT role FROM managed_secrets WHERE database_id=?', (d['id'],)) if x['role'] not in logins]
-        store.execute('DELETE FROM managed_secrets WHERE database_id=?', (d['id'],))
-        for s in held:
-            row = {k: s[k] for k in ('database_id', 'role', 'access', 'sha256', 'hint', 'service', 'variable', 'web', 'created')}
-            store.execute('INSERT INTO managed_secrets(%s) VALUES (%s)' % (','.join(row), ','.join('?' * len(row))), tuple(row.values()))
+    gone = keep_records(a, d, held, logins)
     d = find(a, d['id'])
     with admin(a, timeout=60) as c:
         if not c.query('SELECT 1 FROM pg_database WHERE datname IN ($1,$2)', [d['pg'], d['pg'] + '_old']).rows:
@@ -1346,6 +1406,10 @@ def listing(a, args=None):
             state['error'] = str(error)[:300]
             if not bindir(e.get('version')):
                 state['error'] = f"The databases were made with PostgreSQL {e.get('version')}, which is no longer installed here. Install that version again; the data is untouched."
+        import ats_copies
+        for own in ats_copies.engines(a):
+            with contextlib.suppress(DatabaseError, pg.PgError, pg.PgTimeout, pg.PgUnavailable), on(own), admin(a, timeout=5) as c:
+                sizes.update(c.query("SELECT datname::text, pg_database_size(oid) FROM pg_database WHERE datname LIKE '%\\_____'").rows)
         state['gateway'] = bool(_rows(a, 'SELECT 1 FROM managed_databases WHERE public=1')) and bool(a.check_systemd_active(GATEWAY))
     return {'engine': state, 'databases': [view(a, d, sizes) for d in _rows(a, 'SELECT * FROM managed_databases ORDER BY name')],
             'services': ats_datamap.overview(a, refresh=bool((args or {}).get('refresh')))}
@@ -1406,7 +1470,8 @@ def run(a, op, args):
         if op in simple:
             return simple[op](a, args)
         _ready(a)
-        with _lock(a):
+        named = args.get('name') if op not in ('databases.create', 'databases.revive') else None
+        with _lock(a), at(a, find(a, named)) if named else contextlib.nullcontext():
             return locked[op](a, args)
     except DatabaseError as error:
         raise a.ServiceOpError(str(error), error.code) from None
