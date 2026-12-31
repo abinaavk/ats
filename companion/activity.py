@@ -42,6 +42,8 @@ RULES = [
     ('POST', r'/api/manage/tunnels/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/default', 'tunnel_made_default', None),
     ('POST', r'/api/manage/tunnels/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/account', 'tunnel_account_changed', None),
     ('POST', r'/api/manage/tunnels/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/action', 'tunnel_action', None),
+    ('POST', r'/api/manage/tunnels/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/server', 'tunnel_server_link_moved', None),
+    ('POST', r'/api/manage/tunnels/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/move', 'tunnel_routes_moved', None),
     ('DELETE', r'/api/manage/tunnels/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', 'tunnel_deleted', 'body:confirm'),
     ('POST', r'/api/manage/databases/setup', 'databases_set_up', None),
     ('POST', r'/api/manage/databases/engine', 'databases_engine_action', None),

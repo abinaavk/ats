@@ -245,7 +245,7 @@ def _moving(store, m):
                 forget(store, other['id'])
         balance._alert(store, 'A site was moved', f"{m['service']} runs on {new['name']} now", 'recovered')
         return
-    running = job and job['status'] == 'running'
+    running = job and job['status'] in ('running', 'queued')
     if running:
         return
     if seen and seen['state'] in ('taking', 'trial') and not seen.get('stopped'):

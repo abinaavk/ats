@@ -34,7 +34,10 @@ def explain(exc, fallback, where=''):
 
 
 HOST_FIELDS = ('cpu', 'ram', 'swap', 'load', 'uptime', 'cores', 'disk_root', 'disk_storage', 'disks', 'mounts', 'cpu_temp',
-               'internet', 'dns', 'cloudflare', 'smart', 'timestamp')
+               'internet', 'dns', 'cloudflare', 'tunnels', 'smart', 'timestamp')
+# What an ATS from before these existed answers to is not a refusal but a broken adapter. It is told apart by the question (remote_host.py
+# of today says so itself, as "unsupported").
+NEWER_ROUTES = ('/api/manage/databases', '/api/manage/log', '/api/manage/pushes')
 
 
 def host_from_overview(server):
@@ -102,14 +105,20 @@ def initialize(app):
                 webhook = body.pop('webhook') is not False and CONTROL
             if isinstance(body, dict) and body.get('auto_update') is False:
                 webhook = False
+            result = None
+            if CONTROL:
+                import outbox
+                result = outbox.handle(store, server, request.method, request.full_path.rstrip('?'), body, request.get_json(silent=True))      # changes are jobs
             try:
-                result = remote(server, {'kind':'http', 'method':request.method,
+                result = result or remote(server, {'kind':'http', 'method':request.method,
                     'path':request.full_path.rstrip('?'), 'body':body})
-            except TransportError:
+            except TransportError as exc:
+                if exc.code in ('adapter', 'transport') and 'adapter failed' in str(exc) and request.path.startswith(NEWER_ROUTES):
+                    return jsonify(ok=False, code='unsupported', error=f"ATS on {server['name']} is too old for this. Update it in Settings, Servers."), 422
                 if request.path != '/api/host':
                     raise
                 result = host_from_overview(server)
-            if request.method == 'POST' and request.path == '/api/manage/services' and result['status'] == 202 and webhook and g.account and g.account['admin']:
+            if request.method == 'POST' and request.path == '/api/manage/services' and result['status'] == 202 and result['body']['data'].get('status') not in ('waiting', 'confirm') and webhook and g.account and g.account['admin']:
                 import push_api
                 push_api.connect_when_deployed(current_app._get_current_object(), server, body['name'], result['body']['data']['job_id'], g.account)
             return jsonify(result['body']),result['status']
@@ -196,7 +205,7 @@ def join_code():
     security.record('join_code_created', label or '')
     return jsonify(ok=True, code=code, expires=int(expires), monitor=url,
                    command=f"sudo python3 app.py server join --monitor {url} --code {code}",
-                   installer=f"curl -fsSL https://ats.abinaavk.com/install.sh | sudo bash -s -- ats --monitor {url} --code {code}")
+                   installer=f"curl -fsSL https://ats.abinaavk.com/install.sh | sudo bash -s -- ats --from-git --monitor {url} --code {code}")
 
 
 def guard():
@@ -253,8 +262,10 @@ def connection(sid, action):
         return jsonify(ok=True)
     except (ValueError,OSError,sqlite3.Error) as exc:
         messages = {'disconnect': 'Disconnect failed. Check the Local registry permissions and server identity.',
-                    'reconnect': 'Reconnect failed. Check that the Global daemon, HTTPS tunnel and pairing credentials are valid.',
-                    'revoke': 'Revocation could not be confirmed. Keep this server disconnected and rotate credentials on Global before pairing again.'}
+                    'reconnect': 'Reconnect failed. Check that ATS is running on that server.' if CONTROL else
+                                 'Reconnect failed. Check that the Global daemon, HTTPS tunnel and pairing credentials are valid.',
+                    'revoke': 'Revocation could not be confirmed, so the server may still have its key.' if CONTROL else
+                              'Revocation could not be confirmed. Keep this server disconnected and rotate credentials on Global before pairing again.'}
         reason, code = explain(exc, '', action)
         base = messages.get(action, 'Invalid connection action')
         return jsonify(error=base + (' Reason: ' + reason if reason else ''), code=code),400

@@ -117,6 +117,27 @@ def backup_dir():
     return os.environ.get('BACKUP_DIR') or os.path.join(storage_root(), 'backups')
 
 
+def tunnels():
+    """This server's Cloudflare tunnels as ATS lists them, [{'name', 'service'}]: every one it made or adopted (ats_tunnels.py), else
+    the one its settings name. [] when it has none, None when ATS's settings are private to root and this process is not."""
+    try:
+        with open(config_path()):
+            pass
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    cfg = settings()
+    unit = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}')
+    if isinstance(cfg.get('tunnels'), list):
+        found = [t for t in cfg['tunnels'] if isinstance(t, dict)]
+        return [{'name': str(t.get('name') or t['service'])[:64], 'service': t['service']} for t in found if isinstance(t.get('service'), str) and unit.fullmatch(t['service'])]
+    if not os.path.exists(str(cfg.get('cloudflare_config') or '/etc/cloudflared/config.yml')):
+        return []
+    service = str(cfg.get('cloudflared_service') or 'cloudflared')
+    return [{'name': 'default', 'service': service}] if unit.fullmatch(service) else []
+
+
 _name = {'at': -1e9, 'value': None}
 
 

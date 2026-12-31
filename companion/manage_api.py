@@ -16,21 +16,25 @@ Long operations (deploy, update, backups, ...) run as detached jobs
 (`start_new_session=True`) whose output goes straight to a file under
 ATS_MONITOR_JOBS_DIR, so they survive a monitor restart and any worker change.
 No threads are used: status is derived by reading the files on each poll.
+On a server that joined a Monitor every change is such a job, with an id the
+Monitor chose, so nothing depends on the connection. See docs/jobs.md.
 """
-import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, has_request_context, jsonify, request
+
+import job_run
 
 bp = Blueprint('manage_api', __name__, url_prefix='/api/manage')
 
@@ -44,7 +48,8 @@ def default_cli():
         import ats_config
         return 'sudo -n python3 ' + os.path.join(ats_config.ats_home() or '/nonexistent-ats', 'app.py')
 SYNC_TIMEOUT = 60
-JOB_TTL = 24 * 3600
+JOB_ANSWER = 40                   # seconds a request waits for a job that is normally done in a moment
+JOB_TTL = 72 * 3600               # longer than a Monitor may still send the same job (outbox.py), so that no job runs twice
 JOB_LIST_LIMIT = 30
 MAX_BODY = 256 * 1024
 MAX_LOG_BYTES = 4 * 1024 * 1024
@@ -77,7 +82,7 @@ RANGES = {
 ENTRYPOINT_RE = re.compile(r'[A-Za-z_./][A-Za-z0-9_./]{0,150}:[A-Za-z_][A-Za-z0-9_]{0,60}(?:\(\))?')
 INSTALLABLE = ('cloudflared', 'docker', 'git', 'node', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
 DEPLOY_KEYS = {'name', 'domain', 'port', 'repo_url', 'branch', 'runtime', 'storage_root', 'workers', 'database_mode',
-               'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'entrypoint'}
+               'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'new_tunnel', 'entrypoint'}
 PATCH_KEYS = {'domain', 'port', 'branch', 'repo_url', 'workers', 'max_memory_mb', 'cpu_quota',
               'container_port', 'env', 'auto_update', 'tunnel', 'entrypoint'}
 TUNNEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')       # a tunnel's ID (UUID) or name on its ATS server
@@ -90,6 +95,7 @@ SETTINGS_READONLY = {'service_user', 'ats_home', 'webhook', 'gdrive', 'limits'}
 HTTP_STATUS = {
     'validation': 400, 'forbidden': 403, 'notfound': 404, 'conflict': 409, 'busy': 409,
     'unsupported': 422, 'denied': 422, 'not_configured': 503, 'unreachable': 503, 'failed': 500,
+    'cancelled': 409, 'expired': 410, 'interrupted': 500,
 }
 
 _CRED_RE = re.compile(r'(https?://)[^/\s@]+@')
@@ -102,6 +108,14 @@ class ApiError(Exception):
         self.error = error
         self.code = code
         self.extra = extra
+
+
+class StillRunning(Exception):
+    """The job goes on after the request that asked for it: answered with its id (see _still_running)."""
+
+    def __init__(self, jid, op, name):
+        super().__init__(jid)
+        self.job = jid, op, name
 
 
 def _fail(error, code='validation', status=None, **extra):
@@ -270,6 +284,14 @@ def _validate_deploy(src):
         out['database_mode'] = src['database_mode']
     if src.get('tunnel') not in (None, ''):
         out['tunnel'] = _tunnel(src['tunnel'])
+    if src.get('new_tunnel') is not None:
+        wanted = src['new_tunnel']
+        if not isinstance(wanted, dict):
+            raise ApiError('new_tunnel must give the name of the new tunnel and its Cloudflare account')
+        _reject_unknown(wanted, {'name', 'account'}, 'new tunnel')
+        if 'tunnel' in out:
+            raise ApiError('Choose a tunnel or a new one, not both')
+        out['new_tunnel'] = {'name': _tunnel(wanted.get('name'), 'new tunnel name'), 'account': _account(wanted.get('account'))}
     if src.get('entrypoint') not in (None, ''):
         out['entrypoint'] = _entrypoint(src['entrypoint'])
     return out
@@ -426,8 +448,34 @@ def ats_call(op, args=None, timeout=SYNC_TIMEOUT):
     raise ApiError(_redact(str(res.get('error') or 'operation failed')), code)
 
 
+# What an operation without a job of its own is about, so that it takes turns with the jobs for the same thing.
+LOCKS = (('cloudflare.', 'system:cloudflare'), ('tunnels.', 'system:cloudflare'), ('databases.', 'system:databases'), ('settings.', 'system:settings'))
+# Answers that hold a secret nobody can see again: given to whoever waits for them, never kept.
+SHOWN_ONCE = {'databases.create', 'databases.secret', 'balance.credentials'}
+
+
 def _sync(op, args=None, timeout=SYNC_TIMEOUT):
-    return _ok(ats_call(op, args, timeout))
+    if request.method == 'GET' or not getattr(g, 'job', None):
+        return _ok(ats_call(op, args, timeout))
+    args = args or {}
+    name = next((str(args[k]) for k in ('name', 'service', 'domain', 'id', 'filename') if isinstance(args.get(k), (str, int))), 'server')
+    lock = next((lock for start, lock in LOCKS if op.startswith(start)), name if op.startswith(('services.', 'operations.', 'webhook.')) else 'system:' + op.split('.')[0])
+    return _ok(run_job(op, name, args, lock))
+
+
+def run_job(op, name, args, lock, argv=None):
+    """Do something short as a job and wait for it: its data, an ApiError, or StillRunning when it takes longer than a request may."""
+    jid = start_job(op, name, args, lock=lock, argv=argv, again=True)
+    end, pause = time.monotonic() + JOB_ANSWER, 0.02
+    while time.monotonic() < end:
+        meta, result = _settle(_read_meta(jid))
+        if meta['status'] != 'running':
+            if result['ok']:
+                return result['data']
+            raise ApiError(result['error'], result['code'])
+        time.sleep(pause)
+        pause = min(pause * 1.4, 0.4)
+    raise StillRunning(jid, op, name)
 
 
 # ── detached jobs ──────────────────────────────────────────────────────────
@@ -447,12 +495,8 @@ def jobs_dir():
 
 @contextmanager
 def _jobs_lock():
-    fd = os.open(os.path.join(jobs_dir(), '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with job_run.locked(jobs_dir()):
         yield
-    finally:
-        os.close(fd)  # closing releases the flock
 
 
 def _job_path(job_id, *parts):
@@ -484,23 +528,7 @@ def _read_meta(job_id):
         return None
 
 
-def _proc_state(pid, started_ticks=None):
-    """Return True if pid is a live (non-zombie) process, and, when known, the same one we started."""
-    try:
-        with open(f'/proc/{int(pid)}/stat') as f:
-            stat = f.read()
-    except (OSError, ValueError, TypeError):
-        return False
-    fields = stat.rsplit(')', 1)[-1].split()
-    if not fields or fields[0] in ('Z', 'X'):
-        return False
-    if started_ticks is not None:
-        try:
-            if int(fields[19]) != int(started_ticks):
-                return False  # pid was recycled
-        except (IndexError, ValueError):
-            pass
-    return True
+_proc_state = job_run.alive
 
 
 def _start_ticks(pid):
@@ -556,22 +584,54 @@ def _read_log(job_id):
 
 
 def _refresh(meta):
-    """Settle a running job from its files. Idempotent and safe across workers."""
+    return _settle(meta)[0]
+
+
+def _settle(meta):
+    """(the job, its result): a running job is settled from its files. Idempotent and safe across workers. Only the one who
+    settles it gets what is shown once."""
     if meta.get('status') != 'running':
-        return meta
+        return meta, meta.get('result')
     jid = meta['id']
     _reap_children()
     alive = _proc_state(meta.get('pid'), meta.get('ticks'))
     res = _final_result(_read_log(jid))  # read after the liveness check: no lost-result race
     if res is None and alive:
-        return meta
+        return meta, None
     if res is None:
-        err = _tail(_read_text(_job_path(jid, 'stderr.log')))
-        res = {'t': 'result', 'ok': False, 'code': 'failed',
-               'error': 'ats process ended without a result' + (f': {err}' if err else '')}
-    meta = dict(meta, status='done' if res.get('ok') else 'failed', finished=_now(), result=_clean_result(res))
+        res = _interrupted(jid)
+    full = kept = _clean_result(res)
+    if meta.get('op') in SHOWN_ONCE and full['ok']:
+        kept = {'ok': True, 'data': {'shown_once': True}}
+        _forget_result(jid)
+    meta = dict(meta, status='done' if res.get('ok') else 'failed', finished=_now(), result=kept)
     _write_json(_job_path(jid, 'meta.json'), meta)
-    return meta
+    return meta, full
+
+
+def _interrupted(jid):
+    """The result of a job whose process ended without one: the machine went off, or something killed it."""
+    err = _tail(_read_text(_job_path(jid, 'stderr.log')))
+    if not os.path.exists(_job_path(jid, 'began')):
+        text = 'Interrupted before it started: the server went off, or its process was ended. Nothing was changed.'
+    else:
+        steps = _steps(_read_log(jid), False)
+        done = [x['id'] for x in steps if x['state'] == 'done']
+        during = [x['id'] for x in steps if x['state'] == 'start']
+        text = 'ats process ended without a result: the server went off, or it was killed.' + \
+               (f" Finished: {', '.join(done)}." if done else '') + (f" Not finished: {', '.join(during)}." if during else '') + \
+               (f' {err}' if err else '')
+    return {'t': 'result', 'ok': False, 'code': 'interrupted', 'error': text}
+
+
+def _forget_result(jid):
+    path = _job_path(jid, 'log.ndjson')
+    lines = [line for line in _read_text(path, MAX_LOG_BYTES).splitlines() if '"t": "result"' not in line]
+    lines.append(json.dumps({'t': 'result', 'ok': True, 'data': {'shown_once': True}}))
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.replace(tmp, path)
 
 
 def _clean_result(res):
@@ -653,44 +713,59 @@ def _scope_prefix(jid):
     return [_scope_tool, '--scope', '--quiet', '--collect', f'--unit=ats-job-{jid}', '--description=ATS Monitor job', '--']
 
 
-def start_job(op, name, args, lock=None):
-    """Spawn `<ATS_CLI> --api op` detached; returns the new job id. 409 if one is running for the same lock: `name` for a
-    service; system jobs pass their own lock ("system:docker"), so they never collide with a service of that name."""
+def _asked():
+    """The id the Monitor gave the job of this request (remote_host.py), once: a request starts one job."""
+    if not has_request_context() or not getattr(g, 'job', None):
+        return None
+    jid, g.job = g.job, None
+    return jid
+
+
+def start_job(op, name, args, lock=None, *, argv=None, again=False):
+    """Start `<ATS_CLI> --api op`, or the program `argv`, detached; returns the job id. `lock` is what the job is about: `name` for
+    a service; system jobs pass their own ("system:docker"), so they never collide with a service of that name.
+
+    A job with an id of the Monitor's waits for its turn while others with the same lock run; only the same operation again is
+    refused with 409, unless `again` (two changes of a setting are two changes). Without such an id, 409 if one runs at all."""
     lock = lock or name
-    raw, argv = ats_command()
-    if not argv:
+    asked = _asked()
+    raw, ats = ats_command()
+    if not argv and not ats:
         raise _bridge_error('ATS_CLI is empty or malformed', 'unreachable')
     _reap_old_jobs()
     _reap_children()
     with _jobs_lock():
+        if asked and os.path.isdir(_job_path(asked)):
+            return asked                                        # the same request twice at the same moment
         for entry in os.listdir(jobs_dir()):
             if not JOB_ID_RE.fullmatch(entry):
                 continue
             m = _read_meta(entry)
-            if m and m.get('lock', m.get('name')) == lock:
+            if m and m.get('lock', m.get('name')) == lock and m.get('status') == 'running' and (not asked or m.get('op') == op and m.get('name') == name and not again):
                 m = _refresh(m)
                 if m.get('status') == 'running':
                     raise ApiError(f'a job is already running for {name} ({m.get("op")})', 'busy', job_id=entry)
-        jid = uuid.uuid4().hex[:16]
+        jid = asked or uuid.uuid4().hex[:16]
         d = _job_path(jid)
         os.makedirs(d, mode=0o700)
         args_path = os.path.join(d, 'args.json')
         fd = os.open(args_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as f:
-            json.dump(_signed(args, argv), f)
+            json.dump({} if argv else _signed(args, ats), f)
         meta = {'server_id': _origin_server(), 'id': jid, 'op': op, 'name': name, 'lock': lock, 'status': 'running', 'started': _now(),
-                'finished': None, 'pid': None, 'ticks': None, 'result': None}
+                'order': time.time_ns(), 'turns': bool(asked), 'finished': None, 'pid': None, 'ticks': None, 'result': None}
         try:
             with open(args_path, 'rb') as stdin, \
                  open(os.path.join(d, 'log.ndjson'), 'ab') as out, \
                  open(os.path.join(d, 'stderr.log'), 'ab') as err:
-                # systemd-run --scope registers the scope and then becomes the command itself (same PID), so the job is
-                # tracked exactly as before.
-                # A command that cannot be found is started directly, so it still fails here, at once, as "unreachable".
-                scope = _scope_prefix(jid) if shutil.which(argv[0]) else []
-                proc = subprocess.Popen(scope + argv + ['--api', op], stdin=stdin, stdout=out, stderr=err,
+                # systemd-run --scope registers the scope and then becomes job_run.py, which becomes the ATS command: one PID.
+                program = (argv or ats)[0]
+                if not (os.access(program, os.X_OK) if '/' in program else shutil.which(program)):
+                    raise FileNotFoundError(2, 'No such file or directory')       # said here and at once, not by the job
+                runner = [sys.executable, os.path.abspath(job_run.__file__), d, 'command' if argv else 'ats', '--']
+                proc = subprocess.Popen(_scope_prefix(jid) + runner + (argv or ats + ['--api', op]), stdin=stdin, stdout=out, stderr=err,
                                         close_fds=True, start_new_session=True)
-        except (FileNotFoundError, PermissionError, OSError) as e:
+        except OSError as e:
             _write_json(os.path.join(d, 'meta.json'), dict(meta, status='failed', finished=_now(), result={
                 'ok': False, 'code': 'unreachable', 'error': f'ats CLI could not be started: {e.strerror or e}'}))
             raise _bridge_error(f'ats CLI could not be started: {e.strerror or e}', 'unreachable')
@@ -706,19 +781,30 @@ def start_job(op, name, args, lock=None):
     return jid
 
 
+def _state(meta):
+    """'queued' is only said to a Monitor that gives its jobs an id: an older one would take it for an end."""
+    return 'queued' if meta.get('status') == 'running' and meta.get('turns') and not os.path.exists(_job_path(meta['id'], 'began')) else meta['status']
+
+
 def _job_response(meta, since):
-    meta = _refresh(meta)
+    meta, result = _settle(meta)
     events = _read_log(meta['id'])
     window = events[since:since + MAX_POLL_LINES]
     failed = meta.get('status') == 'failed'
-    return {'server_id':meta.get('server_id'), 'id': meta['id'], 'op': meta['op'], 'name': meta['name'], 'status': meta['status'],
+    return {'server_id':meta.get('server_id'), 'id': meta['id'], 'op': meta['op'], 'name': meta['name'], 'status': _state(meta),
             'started': meta['started'], 'finished': meta.get('finished'),
             'lines': window, 'next': since + len(window), 'steps': _steps(events, failed),
-            'result': meta.get('result')}
+            'result': result}
 
 
 def _job_accepted(jid, op, name):
     return _ok({'job_id': jid, 'op': op, 'name': name}, 202)
+
+
+@bp.app_errorhandler(StillRunning)
+def _still_running(e):
+    jid, op, name = e.job
+    return _ok({'job_id': jid, 'op': op, 'name': name, 'pending': True}, 202)
 
 
 # ── settings, dependencies, helpers ────────────────────────────────────────
@@ -1181,20 +1267,55 @@ def tunnels_default(ident):
     return _sync('tunnels.default', {'id': _tunnel(ident, 'id')})
 
 
+def _server_link_yes(src, args):
+    """`confirm_server_link: true` is the clear yes to stop, restart or delete the tunnel that carries the server's link."""
+    if 'confirm_server_link' in src:
+        args['confirm_server_link'] = _bool(src['confirm_server_link'], 'confirm_server_link')
+    return args
+
+
 @bp.route('/tunnels/<ident>/action', methods=['POST'])
 def tunnels_action(ident):
+    """A job, so that it finishes on the server even when restarting the tunnel cuts this very connection."""
     src = _body()
-    _reject_unknown(src, {'action'}, 'tunnel action')
+    _reject_unknown(src, {'action', 'confirm_server_link'}, 'tunnel action')
     if src.get('action') not in TUNNEL_ACTIONS:
         raise ApiError('action must be start, stop or restart')
-    return _sync('tunnels.action', {'id': _tunnel(ident, 'id'), 'action': src['action']}, timeout=150)
+    args = _server_link_yes(src, {'id': _tunnel(ident, 'id'), 'action': src['action']})
+    return _job_accepted(start_job('tunnels.action', args['id'], args, lock='system:cloudflare'), 'tunnels.action', args['id'])
+
+
+@bp.route('/tunnels/<ident>/impact', methods=['GET'])
+def tunnels_impact(ident):
+    return _sync('tunnels.impact', {'id': _tunnel(ident, 'id')})
+
+
+@bp.route('/tunnels/<ident>/server', methods=['POST'])
+def tunnels_server(ident):
+    """Make this the server tunnel: the server address (and, on the Monitor's own server, the Monitor) move onto it."""
+    src = _body()
+    _reject_unknown(src, set(), 'server tunnel')
+    args = {'id': _tunnel(ident, 'id')}
+    return _job_accepted(start_job('tunnels.server', args['id'], args, lock='system:cloudflare'), 'tunnels.server', args['id'])
+
+
+@bp.route('/tunnels/<ident>/move', methods=['POST'])
+def tunnels_move(ident):
+    """Move routes to another tunnel: the new one is working before the old one lets go. The result says how to move them back."""
+    src = _body()
+    _reject_unknown(src, {'to', 'hostnames'}, 'route move')
+    hosts = src.get('hostnames')
+    if not isinstance(hosts, list) or not hosts or len(hosts) > 200:
+        raise ApiError('hostnames must list the routes to move')
+    args = {'from': _tunnel(ident, 'id'), 'to': _tunnel(src.get('to'), 'to'), 'hostnames': [_host(h) for h in hosts]}
+    return _job_accepted(start_job('tunnels.routes.move', args['from'], args, lock='system:cloudflare'), 'tunnels.routes.move', args['from'])
 
 
 @bp.route('/tunnels/<ident>', methods=['DELETE'])
 def tunnels_delete(ident):
     src = _body()
-    _reject_unknown(src, {'confirm'}, 'tunnel delete')
-    args = {'id': _tunnel(ident, 'id'), 'confirm': _tunnel(src.get('confirm'), 'confirm')}
+    _reject_unknown(src, {'confirm', 'confirm_server_link'}, 'tunnel delete')
+    args = _server_link_yes(src, {'id': _tunnel(ident, 'id'), 'confirm': _tunnel(src.get('confirm'), 'confirm')})
     return _job_accepted(start_job('tunnels.delete', args['id'], args, lock='system:cloudflare'), 'tunnels.delete', args['id'])
 
 
@@ -1251,6 +1372,38 @@ def job_get(job_id):
     return _ok(_job_response(meta, since))
 
 
+@bp.route('/jobs/<job_id>', methods=['DELETE'])
+def job_cancel(job_id):
+    """Take back a job that waits for its turn. One that has begun is finished: stopping it halfway would leave things halfway."""
+    if not JOB_ID_RE.fullmatch(job_id):
+        raise ApiError('invalid job id')
+    with _jobs_lock():
+        meta = _read_meta(job_id)
+        if not meta:
+            raise ApiError('job not found', 'notfound')
+        if _state(_refresh(meta)) != 'queued':
+            raise ApiError('It has already started, so it cannot be cancelled any more', 'conflict')
+        open(_job_path(job_id, 'cancel'), 'w').close()
+    return _ok({'cancelled': True})
+
+
+@bp.route('/jobs/<job_id>/confirm', methods=['POST'])
+def job_confirm(job_id):
+    """The yes for a job that waited in the Monitor. The Monitor answers this itself (outbox.py); a server has no such jobs."""
+    raise ApiError('job not found', 'notfound')
+
+
+@bp.route('/ats/update', methods=['POST'])
+def ats_update():
+    """Update the ATS of this server. It waits for the jobs before it, and later ones wait for it; then ATS restarts."""
+    src = _body()
+    _reject_unknown(src, {'targets'}, 'update')
+    targets = src.get('targets', 'both')
+    if targets not in ('ats', 'companion', 'both'):
+        raise ApiError('targets must be ats, companion or both')
+    return _ok(run_job('ats.update.server', 'ATS', {'targets': targets}, job_run.EVERYTHING))
+
+
 @bp.route('/jobs')
 def jobs_list():
     _reap_old_jobs()
@@ -1260,7 +1413,7 @@ def jobs_list():
             m = _read_meta(entry)
             if m:
                 m = _refresh(m)
-                rows.append({k: m.get(k) for k in ('id', 'server_id', 'op', 'name', 'status', 'started', 'finished')})
+                rows.append(dict({k: m.get(k) for k in ('id', 'server_id', 'op', 'name', 'started', 'finished')}, status=_state(m)))
     rows.sort(key=lambda r: r.get('started') or '', reverse=True)
     return _ok({'jobs': rows[:JOB_LIST_LIMIT]})
 

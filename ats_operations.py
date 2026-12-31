@@ -1,6 +1,7 @@
 """Persistent operations history and the daemon's bounded monitoring cycle."""
 import asyncio
 import contextlib
+import datetime
 import hashlib
 import http.client
 import json
@@ -424,6 +425,20 @@ def activity(a, name=None):
     return entries[-100:][::-1]
 
 
+def _schedule(a, s, own):
+    """When this service is backed up next and when it was last. `own` is the row of its own interval schedule, which is empty while the
+    nightly backup of all services covers it: then the next run is the next midnight and the last one is its newest backup."""
+    cfg, out = config(a, s['name']), dict(own) if own else {}
+    if cfg['nightly']:
+        out['legacy_midnight'] = True
+        if (s.get('database_mode') or 'local') != 'remote':
+            out['next_backup'] = datetime.datetime.combine(datetime.date.today() + datetime.timedelta(days=1), datetime.time.min).timestamp()
+    if not cfg['backup_enabled'] or not out.get('last_backup'):
+        row = a.db.query("SELECT MAX(CAST(strftime('%s', timestamp) AS INTEGER)) AS last FROM backups WHERE service_name=?", (s['name'],), fetch_one=True)
+        out['last_backup'] = row['last'] if row else None
+    return out
+
+
 def get(a, args):
     name = args.get('name')
     s = runtime.row(a, name) if name else None
@@ -442,7 +457,7 @@ def get(a, args):
     data = {'collector': state, 'alerts': alerts, 'activity': activity(a, name), 'samples': samples,
             'health': {'observed_availability_pct': round(sum(r['health_ok'] for r in checked) / len(checked) * 100, 1) if checked else None, 'observations': len(checked), 'failure_streak': streak}}
     if s:
-        data.update(history(a, s), config=config(a, name), schedule=dict(dict(schedule) if schedule else {}, **({'legacy_midnight': True} if config(a, name)['nightly'] else {})), webhook_events=a.list_webhook_events(name, 100))
+        data.update(history(a, s), config=config(a, name), schedule=_schedule(a, s, schedule), webhook_events=a.list_webhook_events(name, 100))
     return data
 
 
