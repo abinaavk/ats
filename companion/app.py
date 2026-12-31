@@ -59,6 +59,8 @@ import accounts
 app.register_blueprint(accounts.bp)
 import api_keys
 app.register_blueprint(api_keys.bp)
+import ai_limits
+app.register_blueprint(ai_limits.bp)
 import log_api
 app.register_blueprint(log_api.bp)
 app.register_blueprint(log_api.server_bp)
@@ -96,6 +98,7 @@ app.register_blueprint(ai_sessions.bp)
 
 # sid → {fd, pid}
 _term_sessions = {}
+_term_opened: dict = {}         # sid → when and where, for the log's line about its end
 
 # ══════════════════════════════════════════════════════
 #   CONFIG (Optimized for Linux)
@@ -554,11 +557,23 @@ def _close_terminal(sid):
     except OSError:
         pass
     ptyutil.hangup(sess['pid'], sleep=socketio.sleep)
+    if sess.get('stop'):
+        socketio.start_background_task(sess['stop'])
 
 
-def _terminal_authorized(auth_id):
+def _terminal_authorized(auth_id, limited=None):
+    """May this terminal stay open? `limited`: the server of a limited one, which is asked again too, so that taking it away ends it."""
     with app.app_context():
-        return security.socket_authorized(auth_id)
+        return bool(security.limited_terminal_of(auth_id, limited)) if limited else security.socket_authorized(auth_id)
+
+
+def _terminal_closed(sid):
+    """One line in the log for how long a terminal was open. What was typed is never written down."""
+    opened = _term_opened.pop(sid, None)
+    if opened:
+        seconds = int(time.monotonic() - opened['at'])
+        with app.app_context():
+            security.record_for_session(opened['auth_id'], 'terminal_closed', f"{opened['where']} · open for {seconds // 60} min {seconds % 60} s")
 
 
 def _read_pty(sid, fd):
@@ -574,7 +589,7 @@ def _read_pty(sid, fd):
             # second, and once per chunk of output) kept a Raspberry Pi busy for as long as a terminal was open.
             if time.monotonic() - checked >= 2:
                 checked = time.monotonic()
-                if not _terminal_authorized(_term_sessions[sid].get('auth_id')):
+                if not _terminal_authorized(_term_sessions[sid].get('auth_id'), _term_sessions[sid].get('limited')):
                     socketio.server.disconnect(sid, namespace='/terminal')
                     break
             ready, _, _ = cooperative_select([fd], [], [], 0.1)
@@ -614,8 +629,15 @@ def on_term_connect(auth=None):
     node = configured_node()
     if node and node['role'] not in ('local', 'monitor'):
         return False
+    limited, account = None, None
     if not security.socket_authorized(session.get('auth_id')):
-        return False
+        # Not an administrator: only the limited shell, and only where it was turned on for them. What else the page asks for
+        # (a container, an AI session) is not looked at.
+        import access
+        limited = request.args.get('server') or (node['id'] if node else access.THIS)
+        account = security.limited_terminal_of(session.get('auth_id'), limited)
+        if not account:
+            return False
     sid = request.sid
     if own_machine(node, request.args.get('server')):
         def refuse():
@@ -624,8 +646,11 @@ def on_term_connect(auth=None):
         socketio.start_background_task(refuse)
         return
     import activity
-    security.record_for_session(session.get('auth_id'), 'terminal_opened',
-                                activity.describe(activity.server_label(request.args.get('server') if node else None)))
+    label = activity.describe(activity.server_label(request.args.get('server') if node else None)) + (' · limited' if limited else '')
+    security.record_for_session(session.get('auth_id'), 'terminal_opened', label)
+    _term_opened[sid] = {'at': time.monotonic(), 'auth_id': session.get('auth_id'), 'where': label}
+    if limited:
+        return _open_limited(sid, node, limited, account)
     ai_name = request.args.get('name') if request.args.get('target') == 'ai' else None
     if node and request.args.get('server') != node['id']:
         # A Global: relay this browser terminal to a session on that server over the signed channel.
@@ -669,6 +694,43 @@ def on_term_connect(auth=None):
     socketio.start_background_task(lambda: socketio.emit('terminal_info', {'user': user}, namespace='/terminal', to=sid))
 
 
+def _open_limited(sid, node, server, account):
+    """The powerless shell of someone who is not an administrator. ATS on that server makes the sandbox; when it cannot, that is
+    said here and nothing else is opened instead."""
+    import limited_terminal
+    auth_id = session.get('auth_id')
+    if node and server != node['id']:
+        import remote_terminal
+        remote_terminal.attach(socketio, _term_sessions, sid, server, auth_id, namespace='/terminal', output_event='terminal_output', exit_event='terminal_exit',
+                               authorized=lambda: _terminal_authorized(auth_id, server), info_event='terminal_info', target='limited', account=limited_terminal.account_of(account))
+        if sid in _term_sessions:
+            _term_sessions[sid]['limited'] = server
+        return
+
+    def refuse(message):
+        def tell():
+            socketio.emit('terminal_output', f'\r\n[{message}]\r\n', namespace='/terminal', to=sid)
+            socketio.emit('terminal_exit', {}, namespace='/terminal', to=sid)
+        socketio.start_background_task(tell)
+    try:
+        argv, env, unit, module = limited_terminal.local_command(server, account)
+        pid, fd = pty.fork()
+    except (limited_terminal.Unavailable, OSError) as exc:
+        return refuse('Could not open a terminal: ' + str(exc)[:300])
+    if pid == 0:
+        try:
+            os.chdir('/')
+            os.execvpe(argv[0], argv, env)
+        except OSError:
+            os.write(2, b'Unable to open the limited terminal.\r\n')
+        os._exit(1)
+    ptyutil.set_nonblocking(fd)
+    _term_sessions[sid] = {'fd': fd, 'pid': pid, 'auth_id': auth_id, 'limited': server, 'stop': lambda: module.stop(unit)}
+    socketio.start_background_task(_read_pty, sid, fd)
+    user = unit.rsplit('-', 1)[0]
+    socketio.start_background_task(lambda: socketio.emit('terminal_info', {'user': user}, namespace='/terminal', to=sid))
+
+
 def _attach_ai_locally(sid, name):
     """Show a Claude Code, Codex or Antigravity session that ATS keeps in tmux on this server: the terminal runs `tmux attach` as the
     AI sessions account, so closing it only detaches and the session keeps running."""
@@ -708,7 +770,7 @@ def _attach_ai_locally(sid, name):
 @socketio.on('terminal_input', namespace='/terminal')
 def on_term_input(data=None):
     sess = _term_sessions.get(request.sid)
-    if sess and not security.socket_authorized(sess.get('auth_id')):
+    if sess and not _terminal_authorized(sess.get('auth_id'), sess.get('limited')):
         socketio.server.disconnect(request.sid, namespace='/terminal')
         return
     value = data.get('input') if isinstance(data, dict) else None
@@ -726,7 +788,7 @@ def on_term_input(data=None):
 @socketio.on('terminal_resize', namespace='/terminal')
 def on_term_resize(data=None):
     sess = _term_sessions.get(request.sid)
-    if sess and not security.socket_authorized(sess.get('auth_id')):
+    if sess and not _terminal_authorized(sess.get('auth_id'), sess.get('limited')):
         socketio.server.disconnect(request.sid, namespace='/terminal')
         return
     if sess and isinstance(data, dict):
@@ -744,6 +806,7 @@ def on_term_resize(data=None):
 @socketio.on('disconnect', namespace='/terminal')
 def on_term_disconnect(reason=None):
     _close_terminal(request.sid)
+    _terminal_closed(request.sid)
 
 if __name__ == '__main__':
     from launch import direct_bind

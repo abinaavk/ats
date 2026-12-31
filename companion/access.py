@@ -4,7 +4,8 @@ The website, the Android app, the API (api_v1.py), the MCP server (mcp_server.py
 
   * check() runs before every request, right after security.py found out who it is. The API and MCP do not call the operations
     themselves: they send the request through the app again, as the key's account, so it passes here like any other.
-  * security.socket_authorized() is the same rule for the shells, which are for administrators only.
+  * security.socket_authorized() is the same rule for the shells, which are for administrators only (and a
+    limited one, on the servers where it was turned on for an account: limited_terminal.py).
   * filtered() goes over every answer to someone limited, so that a list holds only what they may see and no secret slips through.
 
 A page that hides a button is a courtesy. Nothing here relies on it.
@@ -72,6 +73,7 @@ class Who:
 
     def __init__(self, account, via='web', key=None, grants=None, call=None):
         self.account, self.via, self.key, self._grants, self.call, self.note = account, via, key, grants, call, None
+        self._never = None
         self.admin = account['admin'] and key is None
 
     @property
@@ -99,7 +101,7 @@ class Who:
         if not self.account['admin'] and not self._covers(self.grants, group, kind, name, server):
             return False
         if self.key:
-            if self.key['modes'].get(group, 'off') == 'off':
+            if self.key['modes'].get(group, 'off') == 'off' or group == 'secrets' and 'secrets' in self.never:
                 return False
             scope = self.key['scope']
             if scope is not None and not any(x['server'] in ('*', server) and x['kind'] == kind and (name is ANY or x['name'] in ('*', name)) for x in scope):
@@ -110,7 +112,21 @@ class Who:
         return bool(self.key) and self.key['modes'].get(group) == 'ask'
 
     def on(self, server):
-        return any(self.allows('read', kind, ANY, server) for kind in accounts.KINDS)
+        return any(self.allows('read', kind, ANY, server) for kind in accounts.KINDS) or self.terminal(server)
+
+    def terminal(self, server):
+        """May they open a limited terminal there? Never a key or an app: a shell is for a person at the Monitor."""
+        return self.key is None and any(x['kind'] == accounts.TERMINAL and x['server'] == server for x in self.grants)
+
+    @property
+    def never(self):
+        """What no AI does (ai_limits.py), for a key or app. Read once for each request."""
+        if not self.key:
+            return []
+        if self._never is None:
+            import ai_limits
+            self._never = ai_limits.load()
+        return self._never
 
     def can(self, kind, name, server):
         return [group for group in GROUPS if self.allows(group, kind, name, server)]
@@ -263,6 +279,11 @@ def check():
                 raise Denied('You have no access to this server.' if ask.server else 'Choose a server you have access to.')
             return None
         needs = wanted(ask)
+        if who.key:
+            import ai_limits
+            entry = ai_limits.forbidden(who.never, needs, request.endpoint, ask.body)
+            if entry:
+                raise Denied(ai_limits.refusal(entry), code='never')
         for group, kind, name, server in needs:
             if server is None or not who.allows(group, kind, name, server):
                 what = f' of the {kind} {name}' if isinstance(name, str) and name != ANY else ''

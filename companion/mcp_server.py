@@ -16,6 +16,7 @@ import re
 from flask import Blueprint, current_app, jsonify, request
 
 import access
+import ai_limits
 import api_keys
 import oauth
 import operations
@@ -74,12 +75,12 @@ def tools_call(who, params):
 
 
 def discover(who, params):
-    return {'supportedVersions': list(SUPPORTED), 'capabilities': {'tools': {}}, 'serverInfo': INFO, 'instructions': GUIDE}
+    return {'supportedVersions': list(SUPPORTED), 'capabilities': {'tools': {}}, 'serverInfo': INFO, 'instructions': ai_limits.instructions(who, GUIDE)}
 
 
 def initialize(who, params):
     wanted = params.get('protocolVersion')
-    return {'protocolVersion': wanted if wanted in OLDER else OLDER[0], 'capabilities': {'tools': {'listChanged': False}}, 'serverInfo': INFO, 'instructions': GUIDE}
+    return {'protocolVersion': wanted if wanted in OLDER else OLDER[0], 'capabilities': {'tools': {'listChanged': False}}, 'serverInfo': INFO, 'instructions': ai_limits.instructions(who, GUIDE)}
 
 
 METHODS = {'tools/list': tools_list, 'tools/call': tools_call, 'ping': lambda who, params: {}}

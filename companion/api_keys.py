@@ -289,6 +289,7 @@ def _mine(row):
 
 @bp.get('')
 def index():
+    import ai_limits
     import public_url
     import security
     with security.database() as db:
@@ -296,7 +297,8 @@ def index():
         rows = [_row(r) for r in db.execute('SELECT * FROM api_keys WHERE (? OR account_id=?) AND (revoked_at IS NULL OR revoked_at>?) ORDER BY revoked_at IS NOT NULL, created_at DESC',
                                             (g.account['admin'], g.account['id'], time.time() - 30 * 86400))]
         return jsonify(ok=True, enabled=enabled(db), allowed=g.account['api'], keys=[_shown(db, r, names) for r in rows], waiting=_waiting(db), groups=access.GROUPS,
-                       defaults=DEFAULT_MODES, me=g.account['id'], admin=g.account['admin'], url=public_url.base(), limits={'per_minute': PER_MINUTE, 'changes': CHANGES_PER_MINUTE})
+                       defaults=DEFAULT_MODES, me=g.account['id'], admin=g.account['admin'], url=public_url.base(), limits={'per_minute': PER_MINUTE, 'changes': CHANGES_PER_MINUTE},
+                       never=[{'id': n, 'text': ai_limits.NEVER[n]} for n in ai_limits.load(db)])
 
 
 def _waiting(db):

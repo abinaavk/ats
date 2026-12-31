@@ -224,15 +224,31 @@ def socket_authorized(auth_id):
     opens, every two seconds while it is open and before every keystroke.
 
     Every live socket (the terminal, a shell in a container, an attached AI session) is a shell on the server, which no
-    permission on a service could fence in. So all of them are for administrators only."""
+    permission on a service could fence in. So all of them are for administrators only. The one exception is asked with
+    limited_terminal_of."""
+    account = _account_of_socket(auth_id)
+    return bool(account and account['admin'])
+
+
+def limited_terminal_of(auth_id, server):
+    """The account behind a live socket if it may have the limited shell of this server (limited_terminal.py), else None."""
+    account = _account_of_socket(auth_id)
+    if not account or account['admin'] or not isinstance(server, str):
+        return None
+    with database() as db:
+        held = accounts.grants(db, account['id'])
+    return account if any(x['kind'] == accounts.TERMINAL and x['server'] == server for x in held) else None
+
+
+def _account_of_socket(auth_id):
     if not auth_id:
-        return False
+        return None
     with database() as db:
         row = db.execute('''SELECT d.account_id FROM auth_sessions s JOIN devices d ON d.id=s.device_id
             WHERE s.token_hash=? AND s.revoked=0 AND d.revoked_at IS NULL AND s.expires_at>?''',
             (_session_hash(auth_id), time.time())).fetchone()
         account = accounts.active(db, row['account_id']) if row else None
-        return bool(account and account['admin'] and not account['must_change'])
+        return account if account and not account['must_change'] else None
 
 
 def metadata():
