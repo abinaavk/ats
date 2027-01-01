@@ -255,6 +255,27 @@ class Built(base.AppTestCase):
         self.assertEqual(self.left(), [])
         self.assertEqual(self.env.calls().count('systemctl restart svc'), 1)
 
+    def test_a_push_whose_checks_passed_builds_that_commit_and_not_the_ones_after_it(self):
+        head = lambda: git(self.origin, 'rev-parse', 'HEAD').strip()
+        self.commit('2')
+        checked = head()
+        self.commit('3')
+        self.assertTrue(self.update(commit=checked)['updated'])
+        self.assertEqual(self.page(), 'built 2 sea green')
+        newest = head()
+        self.update(commit=newest)
+        self.assertFalse(self.update(commit=checked)['updated'])                               # its checks ended late: what runs is newer already
+        self.assertEqual(self.page(), 'built 3 sea green')
+        self.commit('4')
+        gone = head()
+        git(self.origin, 'reset', '-q', '--hard', newest)
+        self.commit('5')
+        with self.assertRaisesRegex(self.app.ServiceOpError, 'not on main any more'):
+            self.update(commit=gone)
+        git(self.dir, 'checkout', '-q', '--detach', checked)                                   # what a rollback leaves
+        self.assertTrue(self.update(commit=head())['updated'])
+        self.assertEqual((self.page(), self.left()), ('built 5 sea green', []))
+
     def test_nothing_new_builds_nothing(self):
         before = self.env.calls().count('npm')
         self.assertFalse(self.update()['updated'])
