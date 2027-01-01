@@ -141,7 +141,7 @@ STEP_TITLES = {
     'files': 'Deleting service files', 'backups': 'Deleting backups', 'record': 'Removing the service from ATS', 'reload': 'Reloading systemd',
     'validate': 'Validating the config', 'write': 'Writing the config', 'restart': 'Restarting', 'checkout': 'Checking out the commit',
     'recover': 'Restoring the previous code', 'prepare': 'Updating package lists', 'install': 'Installing packages', 'enable': 'Starting the service',
-    'access': 'Granting access', 'verify': 'Verifying',
+    'access': 'Granting access', 'verify': 'Verifying', 'fetch_backup': 'Getting the backup from the Monitor', 'restore_test': 'Restoring it in a place of its own and opening what is in it',
     'move_tunnel': 'Preparing the address on the old server', 'move_copy': 'Copying the files while the site runs', 'move_databases': 'Copying the databases while they run',
     'move_hold': 'Stopping the service on the old server', 'move_last': 'Copying what changed since', 'move_check': 'Starting it on this server and checking it',
     'move_release': 'Taking over from the old server', 'copy_engine': 'Giving the databases a PostgreSQL of their own', 'copy_round': 'Copying the last changes while the site runs',

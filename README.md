@@ -98,6 +98,8 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
 - Storage settings affect future deployments. Existing service and local backup
   paths are retained. Backups cover the service database directory; Docker mounts
   that directory at `/data`. Keep encryption keys with your recovery material.
+- The newest backup of every service and database is restored in a place of its own every day to see that it comes back, and a failure
+  raises an alert: [docs/restore-tests.md](docs/restore-tests.md).
 - A backup holds the whole database directory, subfolders included. When the subfolders are larger than a quarter of the free
   disk space, only the files at the top are taken and the backup says so. A restore never deletes a folder its backup lacks.
 - Without a schedule of its own every service is backed up at midnight (the last 7 are kept). When `rclone` has the Drive remote,

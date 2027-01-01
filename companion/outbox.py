@@ -36,7 +36,7 @@ MAX_REPLY = 256 * 1024
 MOMENTARY = re.compile(r'/(action|restart)$')                      # start, stop, restart: nobody wants it hours later
 # Looks something up although it is a POST, some of them every few seconds: asked as before, never a job. Its answer can hold a site's data
 # or a tunnel's secret, which a job would write to disk.
-LOOKS = re.compile(r'/api/manage/(repo/inspect|cloudflare/dns/check|cloudflare/accounts/check|cloudflare/accounts/[0-9a-f]+/refresh|'
+LOOKS = re.compile(r'/api/manage/(repo/inspect|backups/key|cloudflare/dns/check|cloudflare/accounts/check|cloudflare/accounts/[0-9a-f]+/refresh|'
                    r'balance/(check|credentials|status)|move/(check|room|status|read)|copy/(check|room|reach|status|auto))')
 OVERWRITES = [(m, re.compile(p)) for m, p in (
     ('DELETE', r'.*'), ('POST', r'/api/manage/services/[^/]+/(redeploy|rollback|logs/clear)'), ('POST', r'/api/manage/backups/restore'),
@@ -101,6 +101,8 @@ OPS = [(m, re.compile(p), kind, op) for m, p, kind, op in (
     ('POST', r'/api/manage/backups', 'service', 'backups.create'),
     ('POST', r'/api/manage/backups/restore', 'service', 'backups.restore'),
     ('POST', r'/api/manage/backups/verify', 'service', 'backups.verify'),
+    ('POST', r'/api/manage/backups/fetch', 'service', 'backups.fetch'),
+    ('PUT', r'/api/manage/backups/tests', None, 'backups.tests.set'),
     ('DELETE', r'/api/manage/backups', None, 'backups.delete'),
     ('POST', r'/api/manage/databases/setup', None, 'databases.setup'),
     ('POST', r'/api/manage/databases/engine', None, 'databases.engine'),
@@ -113,6 +115,7 @@ OPS = [(m, re.compile(p), kind, op) for m, p, kind, op in (
     ('PUT', r'/api/manage/databases/db/([^/]+)/used-by', 'database', 'databases.used_by'),
     ('POST', r'/api/manage/databases/db/([^/]+)/(secret|backup|restore)', 'database', 'databases.{}'),
     ('PUT', r'/api/manage/databases/db/([^/]+)/(limits|public)', 'database', 'databases.{}'),
+    ('POST', r'/api/manage/databases/backups/(test|fetch)', None, 'databases.backup.{}'),
     ('DELETE', r'/api/manage/databases/backups', None, 'databases.backup.delete'),
     ('POST', r'/api/manage/databases/revive', 'database', 'databases.revive'),
     ('PUT', r'/api/manage/databases/where/([^/]+)', 'service', 'databases.where.set'),
