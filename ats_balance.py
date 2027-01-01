@@ -509,6 +509,13 @@ def start(a, args, moving=False):
         with edit(a) as state:
             state.pop(name, None)
         raise
+    left = next((t for t in ats_tunnels.tunnels(a, a._ats_load_config_file()) if t['id'] == previous), None)
+    if left and left.get('created_by_ats') and left['name'].startswith('lb-') and not any(r.get('hostname') for r in ats_tunnels.routes_of(left['config'])):
+        # Its tunnel from an earlier time, with nothing on it any more: with each move one more would stay behind, running for nothing.
+        try:
+            ats_tunnels.run(a, 'tunnels.delete', {'id': left['id'], 'confirm': left['name']})
+        except Exception as error:
+            runtime.log(a, 'The earlier tunnel of %s (%s) is still there: %s' % (name, left['name'], str(error)[:200]), 'warn')
     a.audit_log('BALANCE_STARTED', name, {'tunnel': made['id']})
     return dict(_public(a, name, shared(a)[name]), created=True, warnings=notes)
 

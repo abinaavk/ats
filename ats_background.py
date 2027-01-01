@@ -431,6 +431,9 @@ def _ended(a, r):
         _log(a, runtime.row(a, r['service']), r, {'ok': 'Finished', 'failed': 'Failed', 'cancelled': 'Cancelled', 'interrupted': 'Interrupted'}.get(run['status'], run['status']) +
              (f" with exit code {run['code']}" if run['code'] else '') + (f". {run['note']}" if run['note'] else ''))
     if run['status'] in ('ok', 'failed', 'interrupted'):
+        # The run is on the site's page and raises its own alert below. Left as failed in systemd, it was announced a second time as
+        # "1 failed service", also on a server that the site had moved away from.
+        subprocess.run(['systemctl', 'reset-failed', f"{r['service']}.{r['name']}.service"], capture_output=True, timeout=30)
         words = f"The task {r['name']} failed" + (f" with exit code {run['code']}" if run['code'] else '') + (f". {run['note']}" if run['note'] else '')
         ats_operations.alert(a, f"{r['service']}:task:{r['name']}", r['service'], 'task', words, run['status'] != 'ok')
 
