@@ -137,7 +137,7 @@ def checkout(a, s, sha, action, detail=None):
                 moved = True
                 runtime.step(a, 'swap', fresh.swap)
             else:
-                runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, s))
+                runtime.step(a, 'build' if s['runtime'] in ats_apps.CONTAINERS else 'deps', lambda: runtime.dependencies(a, s))
             unit_before = ats_apps.adopt(a, was, s)
             def health():
                 if not a.health_check_deployment(s['name'], s['port']):
@@ -387,6 +387,9 @@ def collect(a, backups=True):
         try: close_interrupted(a)
         except Exception as e: errors.append({'name': 'SYSTEM', 'error': str(e)[:200]})
         services = _services(a)
+        if any(s['runtime'] == 'compose' for s in services):
+            import ats_compose
+            ats_compose.wake(a)
         for s in services:
             name = s['name']
             try:

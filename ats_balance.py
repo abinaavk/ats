@@ -379,7 +379,7 @@ def _entry(a, name, role=None):
     return t
 
 
-def check(a, args):
+def check(a, args, moving=False):
     """What stands in the way of balancing a site: on the server it runs on, or (role member) on a server that would get a copy."""
     import ats_manage_runtime as runtime
     name, problems = _name(a, args), []
@@ -407,6 +407,8 @@ def check(a, args):
         elif _account_for(a, cfg, s['domain'], (current or {}).get('account')) is None:
             problems.append('No Cloudflare account added on this server can manage %s. Add the one that holds the domain in Settings > This server > Tunnels, '
                             'with a token that has Cloudflare Tunnel > Edit, Zone > Read and DNS > Edit.' % s['domain'])
+    if s['runtime'] == 'compose' and not moving:
+        problems.append("%s is a Docker Compose app with its own volumes. Every copy would have different data, so it cannot be load balanced." % name)
     directory, database = runtime.paths(a, s)
     import ats_api
     env = ats_api.read_env(a, s)

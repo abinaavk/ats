@@ -125,6 +125,9 @@ def detail(a,s):
     result['webhook']={**pushes(a,s),'url':'','secret':'',**ats_old_receiver.info(a,s['name'])}
     result['env']=read_env(a,s)
     result['docker']={'image':'ats-'+s['name']+':latest','container':'ats-'+s['name'],'container_port':s.get('container_port') or 8000} if s['runtime']=='docker' else None
+    if s['runtime']=='compose':
+        import ats_compose
+        result['compose']=ats_compose.containers(a,s)
     cfg=settings(a);result['defaults']=cfg['defaults'];result['limits']=LIMITS
     try:
         with open(a._unit_path(s['name'])) as f:result['unit_file']=f.read(262144)
@@ -377,7 +380,8 @@ def restore_archive(a,s,archive,label,keep_previous=False):
     try:
         with zipfile.ZipFile(archive) as zf:a._plan_zip_extraction(zf,str(stage))
         a._safe_extract_zip(str(archive),str(stage))
-        for root,dirs,files in os.walk(stage):
+        import ats_compose
+        for root,dirs,files in () if ats_compose.unpack(stage) else os.walk(stage):
             shutil.chown(root,user=a.SERVICE_USER,group=a.SERVICE_GROUP);os.chmod(root,0o750)
             for leaf in files:
                 p=Path(root)/leaf;shutil.chown(p,user=a.SERVICE_USER,group=a.SERVICE_GROUP);p.chmod(0o660)

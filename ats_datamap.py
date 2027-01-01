@@ -105,6 +105,8 @@ def look(a, s):
     import ats_databases
     directory, folder = runtime.paths(a, s)
     linked = ats_databases.links_of(a, s['name'])
+    if s['runtime'] == 'compose' and not linked:
+        return {'engine': None, 'files': [], 'server': None, 'database': None, 'move': None, 'kind': 'files', 'evidence': 'The volumes and data folders of its Compose file are in this folder'}
     named, move = _code(directory) if os.path.isdir(directory) else ([], None)
     out = {'engine': None, 'files': [], 'server': None, 'database': None, 'move': move}
     if linked:

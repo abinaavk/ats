@@ -28,10 +28,11 @@ import tempfile
 import ats_manage_runtime as runtime
 import ats_static
 
-FIELDS = ('app_server', 'build_command', 'start_command', 'static_dir', 'node')
-CARRIED = FIELDS[:4]                           # what goes along to another server, which chooses its own Node.js
-FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app', 'jobs': 'has background workers or scheduled tasks'}      # what an older ATS on another server does not know
-RUNTIMES = ('python', 'node', 'static', 'docker')
+FIELDS = ('app_server', 'build_command', 'start_command', 'static_dir', 'compose_file', 'compose_service', 'node')
+CARRIED = FIELDS[:6]                           # what goes along to another server, which chooses its own Node.js
+FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app', 'jobs': 'has background workers or scheduled tasks', 'compose': 'is a Docker Compose app'}      # what an older ATS on another server does not know
+RUNTIMES = ('python', 'node', 'static', 'docker', 'compose')
+CONTAINERS = ('docker', 'compose')
 BUILT = ('node', 'static')                     # these are built beside the running version; a Python app has its virtualenv in its folder
 RECORD = '.ats.build.json'                     # in the code folder: what the last build made, so that it is not taken for the app's own data
 HIDE = ('node_modules', 'venv', 'logs')
@@ -87,7 +88,7 @@ def validate(s):
         if s[key]:
             s[key] = s[key].strip()
             command(s[key], label)
-    if s['build_command'] and kind == 'docker':
+    if s['build_command'] and kind in CONTAINERS:
         raise ValueError('A Docker service is built by its Dockerfile, so it has no build command')
     if s['start_command'] and kind != 'node':
         raise ValueError('A start command only applies to Node services')
@@ -99,7 +100,8 @@ def validate(s):
         raise ValueError('node must be the major version of a Node.js that ATS installed')
     if s['app_server'] == 'wsgi':
         s['app_server'] = None                 # the default
-    return s
+    import ats_compose
+    return ats_compose.validate(s)
 
 
 def settle(a, s, directory, given):
@@ -108,9 +110,11 @@ def settle(a, s, directory, given):
     found = ats_inspect.inspect_tree(directory)
     if s['runtime'] == 'auto':
         if not found['runtime']:
-            raise a.ServiceOpError('ATS could not tell what kind of app this is: it has no package.json, requirements.txt, Dockerfile or index.html at the top. Choose the runtime yourself.')
+            raise a.ServiceOpError('ATS could not tell what kind of app this is: it has no package.json, requirements.txt, Dockerfile, Compose file or index.html at the top. Choose the runtime yourself.')
         s['runtime'] = found['runtime']
-        runtime.log(a, f"It looks like {found.get('framework') or 'a ' + s['runtime'] + ' app'}")
+        runtime.log(a, f"It looks like {'a Docker Compose app' if s['runtime'] == 'compose' else found.get('framework') or 'a ' + s['runtime'] + ' app'}")
+    if s['runtime'] == 'compose' and 'container_port' not in given:
+        s['container_port'] = None                             # read from the Compose file each time
     app = found.get('app') or {}
     if app.get('runtime') == s['runtime']:
         for key in ('build_command', 'start_command', 'static_dir', 'app_server'):
@@ -192,7 +196,7 @@ def adopt(a, old, new):
     """Record the settings of `new` and write its unit when that differs. Returns the unit there was, for unadopt(), or None.
     A unit someone edited by hand keeps everything but the lines of these settings; when it has no such line, nothing changes."""
     name = old['name']
-    if all((old.get(k) or None) == (new.get(k) or None) for k in FIELDS):
+    if all((old.get(k) or None) == (new.get(k) or None) for k in _kept(new)):
         return None
     path, previous = a._unit_path(name), None
     try:
@@ -223,8 +227,12 @@ def unadopt(a, old, previous):
         a.run_root(['systemctl', 'daemon-reload'])
 
 
+def _kept(s):
+    return FIELDS + (('container_port',) if s['runtime'] == 'compose' else ())
+
+
 def _store(a, name, s):
-    runtime.sql(a, 'UPDATE services SET ' + ','.join(k + '=?' for k in FIELDS) + ',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(s.get(k) or None for k in FIELDS) + (name,))
+    runtime.sql(a, 'UPDATE services SET ' + ','.join(k + '=?' for k in _kept(s)) + ',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(s.get(k) or None for k in _kept(s)) + (name,))
 
 
 # ── which Node.js ──────────────────────────────────────────────────────────
@@ -436,7 +444,7 @@ def _python(a, s, directory):
 
 def features(s):
     """Which of FEATURES a service needs."""
-    return {x for x, used in (('static', s['runtime'] == 'static'), ('build', s.get('build_command') or s.get('start_command')), ('asgi', s.get('app_server') == 'asgi')) if used}
+    return {x for x, used in (('static', s['runtime'] == 'static'), ('build', s.get('build_command') or s.get('start_command')), ('asgi', s.get('app_server') == 'asgi'), ('compose', s['runtime'] == 'compose')) if used}
 
 
 def new_style(s):

@@ -282,7 +282,7 @@ def check(a, args, alone=False):
         elif mine and not alone and not any(x in r['names'] and r['state'] == 'open' for r in read(a).values()):
             problems.append(f'{x} is load balanced. Stop load balancing first: the site stays up on its main server.')
         if not mine:
-            problems += ats_balance.check(a, {'name': x})['problems']
+            problems += ats_balance.check(a, {'name': x}, moving=True)['problems']
         if not a.check_systemd_active(x):
             problems.append(f'{x} is not running here. Start it first, so that ATS can tell whether it works the same after the move.')
         directory, database = runtime.paths(a, row)
@@ -504,6 +504,11 @@ def ask(a, args):
             if missing:                                                       # it would come up there without its build, or not at all
                 raise MoveError(f"{name} {' and '.join(sorted(ats_apps.FEATURES[x] for x in missing))}. The ATS on the other server is too old for that. Update it there first.", 'conflict')
         return describe(a, rec['names'], copy=bool(rec.get('copy')))
+    if what == 'owners':
+        if args.get('name') not in rec['names'] or not isinstance(args.get('after', ''), str):
+            raise ValueError('Not part of this move')
+        import ats_compose
+        return ats_compose.owners(a, args['name'], args.get('after', ''))
     if what == 'credentials':
         if args.get('name') not in rec['names']:
             raise ValueError('Not part of this move')
@@ -766,8 +771,10 @@ def room(a, args):
         if ats_balance._account_for(a, cfg, domain) is None:
             problems.append(f'No Cloudflare account added on this server can manage {domain}, so nobody could change its address after the move. Add the account here first '
                             '(Settings > This server > Tunnels).')
-    if 'docker' in (about.get('runtimes') or []) and not shutil.which('docker'):
+    if {'docker', 'compose'} & set(about.get('runtimes') or []) and not shutil.which('docker'):
         problems.append('Docker is not installed on this server.')
+    elif 'compose' in (about.get('runtimes') or []) and not runtime.installed_program('docker-compose'):
+        problems.append('Docker Compose is not installed on this server. Install it in Settings > This server.')
     if about.get('databases'):
         if not ats_databases.engine(a).get('port'):
             problems.append('Databases are not set up on this server. Open Databases in the Monitor and press Set up databases.')
@@ -1115,7 +1122,7 @@ def _take_service(a, ask, rec, about, service, note=None):
             runtime.step(a, 'clone', lambda: runtime.git_remote(a, ['git', 'fetch', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url')))
             runtime.step(a, 'checkout', lambda: runtime.at_commit(a, directory, service))
         if moved_on or any(fresh[k] != s.get(k) for k in ats_apps.CARRIED):
-            runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, fresh))
+            runtime.step(a, 'build' if s['runtime'] in ats_apps.CONTAINERS else 'deps', lambda: runtime.dependencies(a, fresh))
             ats_apps.adopt(a, s, fresh)
         wanted = {k: v for k, v in service['settings'].items() if v is not None and k not in ('runtime', 'database_mode') + ats_apps.CARRIED}
         runtime.configure(a, dict(wanted, name=name, domain=service['domain'], repo_url=service['repo_url'], env=env, auto_update=service['auto_update'], tunnel=given['tunnel']), balancing=True)
@@ -1221,7 +1228,7 @@ def take(a, args, send=None):
                         for area in ('data', 'app'):
                             crossed = copy_files(a, ask, copy or ident, name, area, False, say, live=bool(copy))
                         s = runtime.row(a, name)
-                        if crossed and s['runtime'] == 'docker':               # files git does not have can be part of the image
+                        if crossed and s['runtime'] in ats_apps.CONTAINERS:               # files git does not have can be part of the image
                             runtime.dependencies(a, s)
                 runtime.step(a, 'move_copy', copying)
                 if not copy:
@@ -1256,6 +1263,9 @@ def take(a, args, send=None):
                             _still_time(a, ident)
                             more_time()
                             copy_files(a, ask, copy or ident, name, area, True, say)
+                        if runtime.row(a, name)['runtime'] == 'compose':
+                            import ats_compose
+                            ats_compose.own(a, name, ask)                      # each container's files are its own user's again
                     _still_time(a, ident)
                     more_time()
                     if copy:
