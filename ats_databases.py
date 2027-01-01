@@ -216,7 +216,7 @@ def _run(connection, *statements):
 
 
 def _roles(d):
-    return {'connect': d['pg'], 'own': d['pg'] + '_own', 'rw': d['pg'] + '_rw', 'ro': d['pg'] + '_ro', 'adm': d['pg'] + '_adm'}
+    return {'connect': d['pg'], 'own': d['pg'] + '_own', 'rw': d['pg'] + '_rw', 'ro': d['pg'] + '_ro', 'adm': d['pg'] + '_adm', 'see': d['pg'] + '_see'}
 
 
 def _login_role(c, d, role, access, password):

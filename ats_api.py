@@ -539,6 +539,9 @@ def run(a,op,args):
     if op in ('docker.space.get','docker.tidy','docker.tidy.set'):
         import ats_docker
         return ats_docker.run(a,op,args)
+    if op in ('tables.list','tables.rows'):
+        import ats_tables
+        return ats_tables.run(a,op,args)
     if op.startswith('databases.'):
         import ats_databases
         if op in ats_databases.OPS:return ats_databases.run(a,op,args)
