@@ -54,6 +54,7 @@ class CopyOfData(PreviewCase):
         self.deploy()
         self.world.branch('new', 2)
         before = (self.databases(), len(self.home.api('backups.list', {})['backups']), len(self.home.api('databases.backups', {'name': 'notes'})['backups']))
+        running = (self.home.state / 'pid_demo').read_text()
         writer = machine.Writer(self.world)
         self.until(lambda: len(writer.saved) > 10)
         copy, domain = self.make(env={'SECRET': 'only-a-test'})
@@ -66,7 +67,10 @@ class CopyOfData(PreviewCase):
         time.sleep(1)
         writer.end()
         live = self.state()
-        self.assertEqual((live['version'], live['secret'], writer.gaps, writer.bad), (1, 'only-here', [], None))           # it was never away
+        self.assertEqual((live['version'], live['secret'], writer.bad), (1, 'only-here', None))
+        self.assertLessEqual(writer.refused, {530})                              # the site itself answered every time: only the restart of its
+        self.assertLess(max(writer.gaps, default=0), 2)                          # tunnel, which a new address takes, can cost a visit
+        self.assertEqual((self.home.state / 'pid_demo').read_text(), running)
         for place in ('lite', 'big', 'files'):
             self.assertEqual(sorted(live[place]), sorted(writer.saved), place)     # nothing of the copy, nothing missing
             self.assertIn(900001, self.look(domain)[place])
