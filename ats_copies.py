@@ -45,6 +45,7 @@ import ats_judge
 import ats_link
 import ats_manage_runtime as runtime
 import ats_move
+import ats_rewind
 import ats_tunnels
 
 pg = ats_databases.pg
@@ -621,6 +622,7 @@ def _engine_up(a, rec):
 def _engine_down(a, rec):
     e = rec['engine']
     if e:
+        ats_rewind.quiet(a, e)
         _permit_file(e['permit'], False)
         a.run_root(['systemctl', 'stop', e['unit']], timeout=130)
         if a.check_systemd_active(e['unit']):
@@ -644,7 +646,7 @@ def _slot(a, rec):
     name = _app(rec['peer']['id'])
     with ats_databases.on(rec['engine']), ats_databases.admin(a) as c:
         c.query("SELECT 1 FROM pg_advisory_lock(hashtext('ats_slot'))")           # until this connection ends: a take-over and the daemon may both be here
-        c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name <> $1::name AND NOT active', [name])
+        c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name <> $1::name AND slot_name <> $2::name AND NOT active', [name, ats_rewind.SLOT])
         lost = c.query("SELECT 1 FROM pg_replication_slots WHERE slot_name = $1::name AND wal_status = 'lost'", [name]).rows
         if lost:
             c.query('SELECT pg_drop_replication_slot($1::name)', [name])
@@ -1782,9 +1784,9 @@ def stop(a, args):
                 _configure(a, rec)
                 if other:
                     with contextlib.suppress(pg.PgError), ats_databases.on(rec['engine']), ats_databases.admin(a) as c:
-                        c.query('SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE active')
+                        c.query('SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE active AND slot_name <> $1::name', [ats_rewind.SLOT])
                         time.sleep(.5)
-                        c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots')
+                        c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name <> $1::name', [ats_rewind.SLOT])
             _link_file(a, lambda c: (c['pg'].pop(ident, None), c['out'].pop(ident, None)))
             for x in rec['names']:
                 t = ats_balance.shared(a).get(x)
@@ -1829,6 +1831,7 @@ def _remove_copy(a, rec):
                 c.execute('DELETE FROM managed_databases WHERE id=?', (d['id'],))
         ats_databases.write_state(a)
         if e:
+            ats_rewind.forget(a, e)
             shutil.rmtree(e['data'], ignore_errors=True)
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(a._unit_path(e['unit']))
@@ -1850,6 +1853,7 @@ def forget(a, names):
         if set(rec['names']) & set(names) and not rec.get('peer'):
             if rec['engine']:
                 _engine_down(a, rec)
+                ats_rewind.forget(a, rec['engine'])
                 shutil.rmtree(rec['engine']['data'], ignore_errors=True)
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(a._unit_path(rec['engine']['unit']))

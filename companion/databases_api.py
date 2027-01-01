@@ -199,6 +199,33 @@ def restore(name):
     return _job('databases.restore', name, {'name': _database(name), 'backup_id': _int(src.get('backup_id'), 'backup_id', 1, 999999999), 'confirm': _database(src.get('confirm'), 'confirm')})
 
 
+@bp.put('/rewind')
+def rewind_set():
+    """Keep the history of the databases, for how long and in how much space. Off deletes it."""
+    src = _fields({'on', 'days', 'gigabytes'}, 'rewind')
+    args = {'on': _bool(src.get('on'), 'on')}
+    for key, high in (('days', 30), ('gigabytes', 1000)):
+        if key in src:
+            args[key] = _int(src[key], key, 1, high)
+    return _job('databases.rewind.set', 'databases', args)
+
+
+@bp.post('/db/<name>/rewind')
+def rewind(name):
+    """The database as it was at a moment: as a new one, or in place of this one."""
+    src = _fields({'at', 'into', 'confirm'}, 'rewind')
+    at = src.get('at')
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not 0 < at < 4e9:
+        raise ApiError('at must be a time, in seconds since 1970')
+    if bool(src.get('into')) == bool(src.get('confirm')):
+        raise ApiError('Give the name of a new database, or confirm with the name of this one')
+    args = {'name': _database(name), 'at': at}
+    for key in ('into', 'confirm'):
+        if src.get(key):
+            args[key] = _database(src[key], key)
+    return _job('databases.rewind', name, args)
+
+
 @bp.post('/revive')
 def revive():
     """A backup becomes a new database: of one that was deleted, from Drive, or from a file copied from another server."""

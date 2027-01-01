@@ -92,6 +92,7 @@ there are any.
   swapped in only when complete, so a bad backup changes nothing.
 - **Bring back a backup** makes a new database from any backup: of one you deleted, from Drive, or a file from another server.
   It has no secret until you make one.
+- **Rewind** goes back to any minute of the last days instead of to last night, once it is turned on: [rewind.md](rewind.md).
 - Every day the newest one is loaded into a PostgreSQL of its own to see that it comes back: [restore-tests.md](restore-tests.md).
 - **Delete** needs the name typed, makes a last backup first, and deletes nothing if that backup fails.
 

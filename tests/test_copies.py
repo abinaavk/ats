@@ -110,6 +110,41 @@ class CopyTests(CopyCase):
         self.home.api('databases.backup', {'name': 'notes'})
 
 
+class RewindTests(CopyCase):
+    def test_the_history_is_kept_by_whoever_is_the_primary_and_goes_back_there(self):
+        self.site()
+        for m in (self.home, self.cloud):
+            m.api('databases.rewind.set', {'on': True})
+        self.introduce()
+        self.copy()
+        self.in_step(self.home)
+        windows = lambda m: next(d for d in m.api('databases.list')['databases'] if d['name'] == 'notes')['rewind']
+        self.until(lambda: [w['live'] for w in windows(self.home)] == [True], 40, 'a history of the PostgreSQL of the copies')
+        self.assertEqual(windows(self.cloud), [])
+        self.assertEqual(self.world.visit('POST', '/1')[0], 200)
+        self.switch(self.cloud)
+        self.one(self.cloud)
+        self.until(lambda: [w['live'] for w in windows(self.cloud)] == [True], 60, 'a history on the new primary')
+        self.until(lambda: [w['live'] for w in windows(self.home)] == [False], 40, 'the end of the history on the old one')
+        self.in_step(self.cloud)                                                 # what the old one kept back for its receiver is no hindrance
+        self.assertEqual(self.world.visit('POST', '/2')[0], 200)
+        time.sleep(.3)
+        at = time.time()
+        time.sleep(.3)
+        self.assertEqual(self.world.visit('POST', '/3')[0], 200)
+        self.cloud.power_off()                                                    # the receiver goes on where it was
+        self.cloud.boot()
+        self.until(lambda: self.world.visit()[0] == 200, 40, 'the site being back')
+        self.cloud.api('databases.rewind', {'name': 'notes', 'at': at, 'confirm': 'notes'})
+        self.assertEqual(self.state()['big'], [1, 2])
+        self.in_step(self.cloud)
+        self.assertEqual(self.world.visit('POST', '/4')[0], 200)
+        self.switch(self.home)                                                    # the secondary has the same, rewound
+        self.assertEqual(self.state()['big'], [1, 2, 4])
+        self.cloud.api('copy.stop', {'id': SET})
+        self.assertEqual(len(list(self.cloud.root.glob('storage/ats-postgres/rewind-*'))), 1)
+
+
 class CutTests(CopyCase):
     def setUp(self):
         super().setUp()

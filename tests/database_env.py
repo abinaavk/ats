@@ -50,11 +50,11 @@ class Systemd:
                 self.start(name)
 
     def start(self, name):
-        if name not in (ats_databases.POSTGRES, ats_databases.GATEWAY) or self.active(name):
+        if name not in (ats_databases.POSTGRES, ats_databases.GATEWAY, 'ats-rewind') or self.active(name):
             return
         with open(self.env.app._unit_path(name)) as stream:
             command = re.search(r'^ExecStart=(.*)$', stream.read(), re.M).group(1).split()
-        user = 'postgres' if name == ats_databases.POSTGRES else 'nobody'
+        user = 'nobody' if name == ats_databases.GATEWAY else 'postgres'
         if user == 'nobody':
             command = ['/usr/bin/python3'] + command[1:]
         log = open(os.path.join(self.env.root, name + '.log'), 'ab')
@@ -64,7 +64,7 @@ class Systemd:
     def stop(self, name):
         process = self.running.pop(name, None)
         if process and process.poll() is None:
-            os.killpg(process.pid, signal.SIGINT if name == ats_databases.POSTGRES else signal.SIGKILL)
+            os.killpg(process.pid, signal.SIGKILL if name == ats_databases.GATEWAY else signal.SIGINT)
             process.wait(30)
 
     def active(self, name):

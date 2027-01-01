@@ -443,7 +443,7 @@ def kind_of(op):
     op = str(op or '')
     if op.startswith(SERVICE_OPS):
         return 'service'
-    if op.startswith('databases.') and op.split('.')[1] not in ('setup', 'engine', 'host'):
+    if op.startswith('databases.') and op.split('.')[1] not in ('setup', 'engine', 'host') and op != 'databases.rewind.set':
         return 'database'
     return None
 
@@ -494,6 +494,8 @@ def _databases(who, server, d):
         row = dict(row, services=services(who, server, row.get('services')))
         out.append(dict(row, used_by=[]))
     engine = {k: (d.get('engine') or {}).get(k) for k in ('ready', 'running', 'installed', 'drive', 'host', 'gateway', 'version')}
+    if isinstance((d.get('engine') or {}).get('rewind'), dict):
+        engine['rewind'] = {'on': d['engine']['rewind'].get('on')}
     where = [x for x in d.get('services') or [] if isinstance(x, dict) and who.allows('read', 'service', str(x.get('service')), server)]
     return {'engine': engine, 'databases': out, 'services': hide(where)}
 
@@ -625,6 +627,15 @@ def _revive(ask):
             ('secrets', 'database', _database_of_backup(ask, ask.body.get('backup_id')), ask.server)]
 
 
+def _rewind(ask):
+    if g.who.key:
+        raise Denied('A database is rewound by a person, signed in to the Monitor.')
+    name = ask.args.get('name')
+    if ask.body.get('into'):                               # the new database holds everything this one held
+        return [('create', 'database', _text(ask.body['into']), ask.server), ('secrets', 'database', name, ask.server)]
+    return [('delete', 'database', name, ask.server)]
+
+
 def _hook_change(ask):
     name, sid = ask.args.get('service'), ask.args.get('sid')
     return [('edit', 'service', name, sid), ('secrets', 'service', name, sid)]
@@ -707,6 +718,7 @@ def _policy():
     declare(d + 'backup_delete', _database_backup_delete)
     declare(d + 'backup_test', _database_backup_test)
     declare(d + 'revive', _revive)
+    declare(d + 'rewind', _rewind)
     declare(d + 'where', service('read', 'service'))
     declare(d + 'where_set', service('edit', 'service'))
     # load balancing: set up by administrators, since it deploys to other servers; whoever runs the site can take a copy out

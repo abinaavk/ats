@@ -69,6 +69,8 @@ RULES = [
     ('POST', rf'/api/manage/databases/db/{NAME}/backup', 'database_backup_created', 'path'),
     ('POST', rf'/api/manage/databases/db/{NAME}/restore', 'database_restored', 'path'),
     ('POST', r'/api/manage/databases/revive', 'database_brought_back', 'body:name'),
+    ('PUT', r'/api/manage/databases/rewind', 'databases_rewind_set', None),
+    ('POST', rf'/api/manage/databases/db/{NAME}/rewind', 'database_rewound', 'path'),
     ('DELETE', r'/api/manage/databases/backups', 'database_backup_deleted', 'body:id'),
     ('PUT', rf'/api/manage/databases/where/{NAME}', 'service_data_location_set', 'path'),
     ('POST', r'/api/manage/cloudflare/accounts', 'cloudflare_account_added', 'body:label'),

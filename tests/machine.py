@@ -116,7 +116,7 @@ def start(n):
                     k, v = line.rstrip('\\n').split('=', 1); env[k] = json.loads(v) if v.startswith('"') else v
     command, cwd = get('ExecStart')[0].split(), (get('WorkingDirectory') or ['/'])[0]
     if n == 'ats-link': command = ['runuser', '-u', 'nobody', '--', sys.executable] + command[2:]
-    elif n.startswith('ats-postgres'): command = ['runuser', '-u', 'postgres', '--'] + command
+    elif n.startswith(('ats-postgres', 'ats-rewind')): command = ['runuser', '-u', 'postgres', '--'] + command
     elif '.' in n:                                                # a worker or a task, with what its unit does when it ends
         after = ''.join(x.removeprefix('+').replace('$$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS', '$([ $? = 0 ] && echo success || echo exit-code) exited $c') for x in get('ExecStopPost'))
         command = ['sh', '-c', '%%s >> %%s 2>&1; c=$?; (exit $c); %%s' %% (get('ExecStart')[0], get('StandardOutput')[0].removeprefix('append:'), after.removeprefix("/bin/sh -c '").removesuffix("'") or 'true')]
@@ -152,7 +152,7 @@ sys.path.insert(0, %(root)r)
 spec = importlib.util.spec_from_file_location('ats_daemon_app', %(fixture)r)
 app = importlib.util.module_from_spec(spec); sys.modules['ats_daemon_app'] = app; spec.loader.exec_module(app)
 import threading
-import ats_agent, ats_background, ats_balance, ats_cluster, ats_copies, ats_move, ats_previews, ats_remote
+import ats_agent, ats_background, ats_balance, ats_cluster, ats_copies, ats_move, ats_previews, ats_remote, ats_rewind
 if %(real)r:                                                  # answers a real Monitor, as the daemon does
     ats_remote.OPS_DB, ats_remote.LOG_APP = app.DB_FILE, app
     ats_agent.start(ats_cluster.Store())
@@ -171,6 +171,7 @@ threading.Thread(target=again, args=(.3, ats_background.tick), daemon=True).star
 threading.Thread(target=again, args=(.3, ats_copies.rounds), daemon=True).start()
 threading.Thread(target=again, args=(.5, ats_previews.tick), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.tick), daemon=True).start()
+threading.Thread(target=again, args=(1, lambda app: ats_rewind.tick(app) if ats_rewind.settings(app)['on'] else None), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.keep_out), daemon=True).start()
 def judged():
     while True:
@@ -339,7 +340,11 @@ ats_databases.GATE_USER = 'nogroup'
         for name in names:
             subprocess.run(['systemctl', 'start', name], env=self.env, capture_output=True, timeout=60)
             if name == 'ats-postgres':
-                time.sleep(1)
+                for _ in range(5):                            # its unit says Restart=on-failure, so a start that fails is tried again
+                    time.sleep(1)
+                    if self.running(name):
+                        break
+                    subprocess.run(['systemctl', 'start', name], env=self.env, capture_output=True, timeout=60)
         with open(self.state / 'daemon.log', 'ab') as log:
             self.daemon = subprocess.Popen([sys.executable, str(self.root / 'daemon.py')], env=self.env, stdout=log, stderr=log, start_new_session=True)
         self.on = True
@@ -634,7 +639,7 @@ class World:
             connection.request(method, path)
             answer = connection.getresponse()
             return answer.status, json.loads(answer.read() or b'null')
-        except OSError:
+        except (OSError, http.client.HTTPException):          # also a site that ends in the middle of its answer
             return 502, None
         finally:
             connection.close()
