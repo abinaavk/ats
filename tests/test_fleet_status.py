@@ -263,6 +263,31 @@ class UpdateTests(Repos):
                     thread.join(2)
         execv.assert_called_once_with(ats_update.sys.executable, ['python3', '/opt/ats/app.py', '--daemon'])
 
+    def restarted(self, unit, asked):
+        """schedule_restart() with a way back, in a daemon that `unit` runs. Returns what was re-executed."""
+        with mock.patch.object(ats_update.os, 'execv') as execv, mock.patch.object(ats_update.time, 'sleep'), \
+                mock.patch.object(ats_update, 'unit_of', return_value=unit), mock.patch.object(ats_update, 'schedule_units_restart', asked):
+            ats_update.schedule_restart(0, undo='put it back')
+            for thread in threading.enumerate():
+                if thread is not threading.current_thread() and thread.daemon:
+                    thread.join(2)
+        return execv
+
+    def test_a_version_that_came_over_the_signed_channel_can_be_taken_back(self):
+        asked = mock.Mock()
+        self.assertFalse(self.restarted('ats.service', asked).called)
+        asked.assert_called_once_with(['ats.service'], delay=0, undo='put it back')
+        self.assertTrue(self.restarted(None, asked).called)                                       # not run by systemd
+        self.assertTrue(self.restarted('ats.service', mock.Mock(side_effect=ats_update.UpdateError('no systemd-run'))).called)
+
+    def test_the_daemon_passes_the_way_back_on(self):
+        dirs = {'ats': self.clone}
+        self.commit(self.origin, 'second')
+        with mock.patch.object(ats_update, 'check_code'), mock.patch.object(ats_update, 'schedule_restart') as restart:
+            before = git(self.clone, 'rev-parse', 'HEAD')
+            self.assertTrue(ats_update.update('ats', dirs=dirs)['restart'])
+        self.assertIn(before, restart.call_args.kwargs['undo'])
+
 
 class OwnerTests(unittest.TestCase):
     """A root daemon runs a person's checkout's git (fetch, merge, code check) as that person: their SSH key reaches a

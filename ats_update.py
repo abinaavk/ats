@@ -562,14 +562,23 @@ def update_one(name, directory, branch=None):
 RESTART_PATIENCE = 15 * 60
 
 
-def schedule_restart(delay=1.5):
-    """Re-execute this daemon in place after the reply has been sent. The PID, environment and arguments stay the same."""
+def schedule_restart(delay=1.5, undo=None):
+    """Restart this daemon after the reply has been sent. With `undo` (undo_command()) systemd does it, which then also puts the version
+    before back when the new one does not stay up. Without one, or where systemd does not run the daemon, it re-executes itself in place:
+    the PID, environment and arguments stay the same."""
     def restart():
         time.sleep(delay)
         # Replacing the process ends whatever it is doing. A backup or a deployment holds its service's lock: let it finish.
         deadline = time.monotonic() + RESTART_PATIENCE
         while getattr(sys.modules.get('__main__'), '_INPROC_LOCKS', None) and time.monotonic() < deadline:
             time.sleep(1)
+        unit = unit_of(os.getpid()) if undo else None
+        if unit:
+            try:
+                schedule_units_restart([unit], delay=0, undo=undo)
+                return
+            except (UpdateError, OSError, subprocess.SubprocessError):
+                pass                                           # no systemd to ask: in place, as below
         argv = list(getattr(sys, 'orig_argv', None) or [sys.executable, *sys.argv])
         os.execv(sys.executable, argv)
     threading.Thread(target=restart, daemon=True).start()
@@ -610,11 +619,14 @@ def undo_command(directory):
 
 def _undo(directory, back):
     """For a restarter: how to take a new version back. Nothing when it was itself put back, or there is nothing before it."""
-    command = None if back else undo_command(directory)
+    try:
+        command = None if back else undo_command(directory)
+    except (UpdateError, OSError, subprocess.SubprocessError):
+        command = None                                         # the update itself worked: restart into it all the same
     return {'undo': command} if command else {}
 
 
-def update(targets='both', restart=True, dirs=None, restarter=schedule_restart, back=False):
+def update(targets='both', restart=True, dirs=None, restarter=None, back=False):
     """Update to the newest version, or with back=True put the version before back. ATS restarts when its code changed."""
     if targets not in ('ats', 'companion', 'both'):
         raise UpdateError('Choose ats, companion or both')
@@ -638,7 +650,7 @@ def update(targets='both', restart=True, dirs=None, restarter=schedule_restart, 
                 break
         result['restart'] = bool(restart and result.get('ats', {}).get('changed'))
         if result['restart']:
-            restarter()
+            restarter() if restarter else schedule_restart(**_undo(dirs['ats'], back))
         if failure:
             done = ' ATS itself was updated and is restarting.' if result['restart'] else (' ATS itself was updated.' if result.get('ats', {}).get('changed') else '')
             raise UpdateError(str(failure) + done)
