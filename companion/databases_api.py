@@ -171,6 +171,23 @@ def backup_part():
     return _sync('databases.backup.read', {'id': _int(request.args.get('id'), 'id', 1, 999999999), 'index': _int(request.args.get('index', '0'), 'index', 0, 20000)}, timeout=120)
 
 
+@bp.post('/backups/test')
+def backup_test():
+    """Load one backup into a PostgreSQL of its own and say what came back."""
+    ident = _int(_fields({'id'}, 'backup test').get('id'), 'id', 1, 999999999)
+    return _job_accepted(start_job('databases.backup.test', 'databases', {'id': ident}, lock=manage_api.TESTS), 'databases.backup.test', 'databases')
+
+
+@bp.post('/backups/fetch')
+def backup_fetch():
+    """Take a backup the Monitor is giving back (backup_vault.py)."""
+    src = _fields({'pg', 'ticket'}, 'fetch')
+    if not isinstance(src.get('pg'), str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,45}', src['pg']):
+        raise ApiError('pg is not valid')
+    args = {'pg': src['pg'], 'ticket': manage_api._ticket(src.get('ticket'))}
+    return _job_accepted(start_job('databases.backup.fetch', src['pg'], args, lock=manage_api.TESTS), 'databases.backup.fetch', src['pg'])
+
+
 @bp.delete('/backups')
 def backup_delete():
     return _sync('databases.backup.delete', {'id': _int(_fields({'id'}, 'backup delete').get('id'), 'id', 1, 999999999)}, timeout=150)

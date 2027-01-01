@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -23,6 +24,8 @@ OPS = {'preview.list', 'preview.plan', 'preview.create', 'preview.update', 'prev
 DAYS, MOST_DAYS, MOST = 7, 30, 5
 FOLLOW = 120                        # seconds between looks at a branch
 DROP_IN = 'ats-test-copy.conf'
+SNAPSHOT = '.ats-copy-'             # a folder beside the backups, for the minutes a copy is made
+HUNG = 7200                         # seconds after which a copy that is still being made never will be
 DATABASE_URL = re.compile(r'(?i)^["\']?(postgres(ql)?|cockroachdb|mysql|mariadb|mongodb|rediss?|valkeys?|amqps?|mssql|sqlserver|oracle|clickhouse|libsql|couchdb|elasticsearch|cassandra|nats|kafka)(\+[\w+]+)?://')
 DATABASE_NAME = re.compile(r'(?i)(^|_)(PG(HOST|HOSTADDR|PORT|USER|PASSWORD|DATABASE|SERVICE)|(DB|DATABASE|SQL|MYSQL|MARIADB|POSTGRES|POSTGRESQL|PG|MONGO|MONGODB|REDIS|RABBITMQ|MSSQL|TURSO|SUPABASE)_?'
                            r'(URL|URI|DSN|HOST|HOSTNAME|SERVER|ADDR|ADDRESS|PORT|NAME|USER|USERNAME|PASS|PASSWORD|PWD|AUTH_TOKEN|CONNECTION|CONNECTION_STRING|SERVICE_ROLE_KEY))$')
@@ -211,13 +214,20 @@ def _snapshot(a, s):
         path = a.create_local_backup(s, retain_legacy=False)
     if not path:
         raise a.ServiceOpError('The live data could not be copied. Make a backup by hand to see why.')
-    return path
-
-
-def _forget_snapshot(a, path):
-    with contextlib.suppress(OSError):
-        os.unlink(path)
+    folder = tempfile.mkdtemp(prefix=SNAPSHOT, dir=a.BACKUP_DIR)                 # out of the list at once: it is no backup of the site, and nobody is to test or upload it
+    own = os.path.join(folder, os.path.basename(path))
+    os.rename(path, own)
     runtime.sql(a, 'DELETE FROM backups WHERE local_path=?', (path,))
+    return own
+
+
+def _old_snapshots(a):
+    """Left by a server that lost its power while a copy was made."""
+    with contextlib.suppress(OSError):
+        for leaf in os.listdir(a.BACKUP_DIR):
+            path = os.path.join(a.BACKUP_DIR, leaf)
+            if leaf.startswith(SNAPSHOT) and time.time() - os.lstat(path).st_mtime > HUNG:
+                shutil.rmtree(path, ignore_errors=True)
 
 
 def _databases(a, s, name, data, linked):
@@ -305,7 +315,7 @@ def create(a, args):
         raise
     finally:
         if archive:
-            _forget_snapshot(a, archive)
+            shutil.rmtree(os.path.dirname(archive), ignore_errors=True)
     a.audit_log('TEST_COPY_MADE', label, {'of': s['name'], 'ref': ref, 'data': data})
     return {'name': label, 'of': s['name'], 'url': made['url'], 'expires': now + days * 86400, 'left_out': left}
 
@@ -436,10 +446,11 @@ def tick(a):
     with ats_operations._single(a, '.test-copies.lock') as mine:
         if not mine:
             return
+        _old_snapshots(a)
         for name, rec in copies(a).items():
             try:
                 gone = not a.db.query('SELECT 1 FROM services WHERE name=?', (rec['parent'],), fetch_one=True)
-                if time.time() >= rec['expires'] or gone or rec['state'] == 'making' and time.time() - rec['created'] > 7200:
+                if time.time() >= rec['expires'] or gone or rec['state'] == 'making' and time.time() - rec['created'] > HUNG:
                     try:
                         with ats_oplog.operation(a, 'preview.expired', name, actor=ats_oplog.SCHEDULE):
                             remove(a, name)

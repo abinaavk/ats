@@ -5,8 +5,9 @@ Each server, and optionally each service on it, gets a plan: how often, how many
   mode "server"   the server makes the backup and uploads it with its own rclone remote (ATS's Google Drive backup), as
                   before; the Monitor only starts it on schedule.
   mode "monitor"  the server makes the backup, the Monitor copies it off the server in 2 MiB parts over the signed channel,
-                  checks its SHA-256, and uploads it with the Monitor's own rclone remote. Servers need no rclone or storage
-                  keys. Files go to <remote>/<server name>/<service>/<backup file>, and only the newest `retain` are kept.
+                  checks its SHA-256, encrypts it, and uploads it with the Monitor's own rclone remote. Servers need no rclone or
+                  storage keys. Files go to <remote>/<server name>/<service>/<backup file>.enc, and only the newest `retain` are kept.
+                  backup_vault.py has the keys, the weekly check of what was uploaded, and the way back to a server.
 
 A plan's service is one service name or "*" for every service on that server. A service whose database lives on another host
 (database_mode "remote") is skipped: ATS does not back those up.
@@ -35,6 +36,7 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
+import backup_vault
 import cluster_support
 import outbox
 import security
@@ -78,7 +80,7 @@ def _store():
             next_run REAL NOT NULL DEFAULT 0, last_run REAL, last_error TEXT, PRIMARY KEY(server_id, service));
           CREATE TABLE IF NOT EXISTS backup_runs(id INTEGER PRIMARY KEY, at REAL NOT NULL, server_id TEXT NOT NULL, service TEXT NOT NULL,
             mode TEXT NOT NULL, state TEXT NOT NULL, filename TEXT, size INTEGER, message TEXT);
-        ''')
+        ''' + backup_vault.TABLES)
     return store
 
 
@@ -149,7 +151,7 @@ def _call(server, method, path, body=None, timeout=None):
     status = reply.get('status') if isinstance(reply, dict) else None
     if not isinstance(data, dict) or status not in (200, 202) or data.get('ok') is False:
         message = (data or {}).get('error') if isinstance(data, dict) else None
-        raise BackupError(f"{server['name']}: {message or f'HTTP {status}'}")
+        raise BackupError(f"{server['name']}: {message or ('update ATS on it first' if status == 404 else f'HTTP {status}')}")
     return data.get('data') if isinstance(data.get('data'), dict) else {}
 
 
@@ -177,23 +179,26 @@ def _make_backup(server, service, upload, sleep=time.sleep, clock=time.monotonic
         started = _call(server, 'POST', f'/api/manage/databases/db/{service}/backup', {'gdrive': upload, 'scheduled': True})
     else:
         started = _call(server, 'POST', '/api/manage/backups', {'name': service, 'gdrive': upload})
-    job = started.get('job_id')
+    made = _wait_job(server, started.get('job_id'), 'the backup', sleep, clock)
+    if not FILE_RE.fullmatch(str(made.get('filename', ''))):
+        raise BackupError(f"{server['name']}: the backup finished without a file name")
+    return made
+
+
+def _wait_job(server, job, what, sleep=time.sleep, clock=time.monotonic):
+    """What a job on a server came to: its data, or BackupError with the server's own reason."""
     if not isinstance(job, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', job):
-        raise BackupError(f"{server['name']}: no backup job was started")
+        raise BackupError(f"{server['name']}: no job was started for {what}")
     deadline = clock() + JOB_WAIT
     while clock() < deadline:
         sleep(2)
         data = _call(server, 'GET', f'/api/manage/jobs/{job}?since=999999999')
+        result = data.get('result') if isinstance(data.get('result'), dict) else {}
         if data.get('status') == 'done':
-            result = data.get('result') if isinstance(data.get('result'), dict) else {}
-            made = result.get('data') if isinstance(result.get('data'), dict) else {}        # a job's result is {"ok": true, "data": {...}}
-            if not FILE_RE.fullmatch(str(made.get('filename', ''))):
-                raise BackupError(f"{server['name']}: the backup finished without a file name")
-            return made
+            return result.get('data') if isinstance(result.get('data'), dict) else {}        # a job's result is {"ok": true, "data": {...}}
         if data.get('status') == 'failed':
-            result = data.get('result') if isinstance(data.get('result'), dict) else {}
-            raise BackupError(f"{server['name']}: {str(result.get('error') or 'the backup failed')[:300]}")
-    raise BackupError(f"{server['name']}: the backup took longer than {JOB_WAIT // 60} minutes")
+            raise BackupError(f"{server['name']}: {str(result.get('error') or what + ' failed')[:300]}")
+    raise BackupError(f"{server['name']}: {what} took longer than {JOB_WAIT // 60} minutes")
 
 
 def _pull(server, filename, dest, database_backup=None):
@@ -238,17 +243,22 @@ def _age(filename):
     return DUMP_RE.fullmatch(filename).group(1)
 
 
-def _upload(remote, server_name, service, local, filename, retain, database=False):
-    folder = f"{remote}/{SAFE.sub('-', server_name)}/{service}"
-    _rclone('copyto', str(local), f'{folder}/{filename}')
+def _upload(store, server, service, local, filename, retain, database=False):
+    """Encrypt and upload one backup, and delete what is past the number to keep. Returns the folder it went to."""
+    remote, below = settings(store)['remote'], f"{SAFE.sub('-', server['name'])}/{service}"
+    folder, sealed = f'{remote}/{below}', Path(str(local) + '.enc')
+    backup_vault.seal(store, local, sealed)
+    _rclone('copyto', str(sealed), f'{folder}/{filename}.enc')
+    backup_vault.remember(store, f'{below}/{filename}.enc', server['id'], local, True)
     listed = [line.strip() for line in _rclone('lsf', '--files-only', folder, timeout=300).splitlines()]
     if database:
         listed = sorted((n for n in listed if DUMP_RE.fullmatch(n)), key=_age)
     else:
         listed = sorted(n for n in listed if FILE_RE.fullmatch(n) and n.startswith(service))
-    # ATS names backups <service>_<YYYYmmdd_HHMMSS>..., so name order is age order.
+    # ATS names backups <service>_<YYYYmmdd_HHMMSS>..., so name order is age order, encrypted or not.
     for old in listed[:-retain] if retain else []:
         _rclone('deletefile', f'{folder}/{old}', timeout=300)
+        backup_vault.forget(store, f'{below}/{old}')
     return folder
 
 
@@ -274,15 +284,14 @@ def backup_service(store, server, service, mode, retain):
         except (BackupError, ValueError, KeyError, cluster_support.TransportError) as exc:
             message += f'; older uploads were not removed ({str(exc)[:200]})'
         return result.get('filename'), result.get('size_bytes'), message
-    remote = settings(store)['remote']
-    if not remote:
+    if not settings(store)['remote']:
         raise BackupError('The Monitor has no rclone remote set')
     result = _make_backup(server, service, upload=False)
     Path(STAGING).mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix='backup-', dir=STAGING) as tmp:
         local = Path(tmp) / result['filename']
         size = _pull(server, result['filename'], local)
-        folder = _upload(remote, server['name'], service, local, result['filename'], retain)
+        folder = _upload(store, server, service, local, result['filename'], retain)
     return result['filename'], size, f'Uploaded to {folder}'
 
 
@@ -302,8 +311,7 @@ def backup_database(store, server, d, mode, retain):
         except (BackupError, ValueError, KeyError, cluster_support.TransportError) as exc:
             message += f'; older uploads were not removed ({str(exc)[:200]})'
         return made['filename'], made.get('size_bytes'), message
-    remote = settings(store)['remote']
-    if not remote:
+    if not settings(store)['remote']:
         raise BackupError('The Monitor has no rclone remote set')
     if isinstance(made.get('id'), bool) or not isinstance(made.get('id'), int):
         raise BackupError(f"{server['name']}: the backup finished without its number")
@@ -311,7 +319,7 @@ def backup_database(store, server, d, mode, retain):
     with tempfile.TemporaryDirectory(prefix='backup-', dir=STAGING) as tmp:
         local = Path(tmp) / made['filename']
         size = _pull(server, made['filename'], local, database_backup=made['id'])
-        folder = _upload(remote, server['name'], 'databases/' + d['pg'], local, made['filename'], retain, database=True)
+        folder = _upload(store, server, 'databases/' + d['pg'], local, made['filename'], retain, database=True)
     return made['filename'], size, f'Uploaded to {folder}'
 
 
@@ -375,9 +383,12 @@ async def worker(store=None, interval=60):
     store = store or _store()
     if store is None:
         return
+    await asyncio.to_thread(backup_vault.clear_up)
     while True:
         for plan in due(store):
             await asyncio.to_thread(run_plan, store, plan)
+        for path in await asyncio.to_thread(backup_vault.check_due, store):
+            await asyncio.to_thread(backup_vault.check, store, path)
         await asyncio.sleep(interval)
 
 
@@ -409,7 +420,8 @@ def overview():
     store = _store()
     names = {s['id']: s['name'] for s in store.servers()}
     recent = [dict(r, server_name=names.get(r['server_id'])) for r in runs(store)]
-    return jsonify(ok=True, data={'settings': settings(store), 'plans': plans(store), 'runs': recent,
+    return jsonify(ok=True, data={'settings': settings(store), 'plans': plans(store), 'runs': recent, 'keys': backup_vault.about_keys(store),
+                                  'checks': sorted(backup_vault.checks(store).values(), key=lambda c: c['folder']), 'returns': backup_vault.returns(store),
                                   'rclone_config': RCLONE_CONFIG, 'rclone_setup': RCLONE_SETUP, 'servers': [{'id': s['id'], 'name': s['name']} for s in store.servers() if s['paired']]})
 
 
@@ -445,3 +457,44 @@ def run_now():
         raise ValueError('No such plan')
     threading.Thread(target=run_plan, args=(store, match[0]), daemon=True).start()
     return jsonify(ok=True, data={'started': True}), 202
+
+
+@bp.errorhandler(BackupError)
+def _no_luck(error):
+    return jsonify(ok=False, error=str(error), code='failed'), 502
+
+
+@bp.post('/keys')
+def show_keys():
+    """The recovery keys, to be kept somewhere else. Administrators only, like everything here; every look is written down."""
+    _json(())
+    found = backup_vault.show_keys(_store())
+    security.record('backup_keys_shown', ', '.join(k['who'] for k in found if 'key' in k))
+    return jsonify(ok=True, data={'keys': found})
+
+
+@bp.post('/keys/saved')
+def keys_saved():
+    return jsonify(ok=True, data=backup_vault.keys_saved(_store(), _json({'keys'}).get('keys')))
+
+
+@bp.post('/keys/add')
+def add_key():
+    d = _json({'key', 'server_id'})
+    done = backup_vault.add_key(_store(), d.get('key'), d.get('server_id') or None)
+    security.record('backup_key_added', str(done.get('id')))
+    return jsonify(ok=True, data=done)
+
+
+@bp.get('/uploads')
+def list_uploads():
+    return jsonify(ok=True, data={'uploads': backup_vault.uploads(_store())})
+
+
+@bp.post('/uploads/return')
+def return_upload():
+    d = _json({'path', 'server_id'})
+    store = _store()
+    ident = backup_vault.give_back(store, d.get('path'), d.get('server_id'))
+    security.record('backup_returned', f"{d['path']} to {store.server(d['server_id'])['name']}")
+    return jsonify(ok=True, data={'id': ident}), 202

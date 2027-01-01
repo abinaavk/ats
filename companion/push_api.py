@@ -4,6 +4,8 @@
     GET  /api/pushes                      the address, every connected repository and its last push
     POST /api/pushes/webhooks             look at the webhooks on the repositories, or put them right, when someone asks
     PUT  /api/pushes/settings             turn catching up on missed pushes on or off
+    PUT  /api/pushes/checks               {mode, repository?}: wait for the checks at GitHub, for all or one (deploy_checks.py)
+    POST /api/pushes/release              {repository}: "Deploy anyway" for a push that waits for its checks or is held
 
 A delivery is checked and written down before it is answered (control/ats_routing.py). The control service then hands it to its
 server and finds pushes that never arrived (control/ats_catchup.py). Only in control mode.
@@ -158,9 +160,58 @@ def overview():
                               'ORDER BY id DESC LIMIT 1', (row['service'], row['server_id'])).fetchone()
             row.update(server=names.get(row['server_id'], 'Unknown server'), last=dict(last) if last else None)
     import ats_catchup
+    import deploy_checks
+    import github_api
+    chosen, waiting = deploy_checks.settings(store), {r['repository']: r for r in deploy_checks.rows(store, 'held', 'pending', 'running')}
+    for row in rows:
+        row.update(checks=chosen['own'].get(row['repository'].lower()), waiting=waiting.get(row['repository'].lower()))
     found = addresses(node)
     return jsonify(ok=True, data={'address': found[0], 'old_address': found[1] if len(found) > 1 else None, 'connected': rows,
-                                  'catch_up': ats_catchup.state(store)})
+                                  'catch_up': ats_catchup.state(store), 'checks': chosen['mode'], 'github': bool(github_api._load().get('token'))})
+
+
+@bp.get('/api/pushes/waiting')
+def waiting():
+    """Only the pushes that are not live yet: for a service's page and the Overview."""
+    import deploy_checks
+    store, _ = _monitor()                                    # every page asks this, so a Monitor without pushes says "none", not an error
+    return jsonify(ok=True, data={'waiting': deploy_checks.rows(store, 'held', 'pending', 'running') if store else []})
+
+
+@bp.put('/api/pushes/checks')
+def checks():
+    error = _guard()
+    if error:
+        return error
+    import deploy_checks
+    data = request.get_json(silent=True)
+    store, _ = _monitor()
+    if not isinstance(data, dict) or set(data) - {'mode', 'repository'} or not isinstance(data.get('repository', ''), str):
+        return jsonify(ok=False, error='Unknown field', code='validation'), 400
+    try:
+        chosen = deploy_checks.choose(store, data.get('mode'), data.get('repository'))
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc), code='validation'), 400
+    security.record('push_checks_changed', f"{data.get('repository') or 'every repository'}: {data.get('mode') or 'like the others'}")
+    return jsonify(ok=True, data=chosen)
+
+
+@bp.post('/api/pushes/release')
+def release():
+    error = _guard()
+    if error:
+        return error
+    import deploy_checks
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) != {'repository'} or not isinstance(data['repository'], str):
+        return jsonify(ok=False, error='Say which repository', code='validation'), 400
+    store, _ = _monitor()
+    try:
+        row = deploy_checks.release(store, data['repository'], (g.account or {}).get('name') or 'an administrator')
+    except LookupError as exc:
+        return jsonify(ok=False, error=str(exc), code='notfound'), 404
+    security.record('push_released', f"{row['repository']} {row['commit'][:7]} without waiting for its checks", target=row['service'], server_id=row['server_id'])
+    return jsonify(ok=True, data={'service': row['service']})
 
 
 @bp.put('/api/pushes/settings')

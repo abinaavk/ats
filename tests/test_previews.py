@@ -12,6 +12,7 @@ import ats_api
 import ats_manage_runtime as runtime
 import ats_operations
 import ats_previews as previews
+import ats_restore_test
 
 HEAD, NEXT = 'a' * 40, 'b' * 40
 
@@ -177,8 +178,24 @@ class Copies(base.AppTestCase):
         previews.tick(self.app)
         self.assertFalse(previews.find(self.app, two))
 
+    def test_the_copy_of_the_live_data_is_no_backup_of_the_site(self):
+        (self.data / 'a.txt').write_text('1')
+        seen = []
+        with mock.patch.object(runtime, 'deploy', lambda a, args, preview: seen.append((preview.archive, a.db.query('SELECT * FROM backups', fetch_all=True))) or self.deploy(a, args, preview)):
+            self.make()
+        archive, rows = seen[0]
+        self.assertEqual((rows, os.path.basename(os.path.dirname(archive))[:len(previews.SNAPSHOT)]), ([], previews.SNAPSHOT))
+        self.assertEqual([x for x in os.listdir(self.app.BACKUP_DIR) if x.startswith(previews.SNAPSHOT) or x.startswith('shop')], [])
+        left = Path(self.app.BACKUP_DIR, previews.SNAPSHOT + 'x')
+        for age, stays in ((60, True), (8000, False)):
+            left.mkdir(exist_ok=True)
+            os.utime(left, (time.time() - age,) * 2)
+            previews.tick(self.app)
+            self.assertEqual(left.exists(), stays)
+
     def test_the_night_leaves_copies_alone(self):
         name = self.make()
+        self.assertEqual([x[1] for x in ats_restore_test._things(self.app) if x[0] == 'service'], ['shop'])
         self.assertEqual([s['name'] for s in ats_operations._services(self.app)], ['shop'])
         self.assertTrue(previews.find(self.app, name))
 

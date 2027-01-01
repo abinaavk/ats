@@ -153,7 +153,7 @@ def awake(*names):
 
 
 READS = {'background.list', 'services.get', 'services.list', 'services.logs', 'services.logs.clear', 'services.resources', 'services.status_text', 'operations.get', 'backups.list', 'backups.read',
-         'backups.verify', 'balance.status', 'databases.list', 'databases.backups', 'databases.backup.read', 'databases.where', 'repo.inspect', 'webhook.get', 'log.read',
+         'backups.verify', 'backups.tests.list', 'balance.status', 'databases.list', 'databases.backups', 'databases.backup.read', 'databases.backup.test', 'databases.where', 'repo.inspect', 'webhook.get', 'log.read',
          'preview.list', 'preview.plan', 'preview.logs', 'preview.update', 'preview.extend', 'preview.delete'}      # the test copies here are switched on, whatever became of their site
 
 
