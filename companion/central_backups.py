@@ -19,7 +19,7 @@ backed up twice.
 
 The Monitor's rclone remote is set up once, as the Monitor's user:
     sudo -u ats-monitor rclone config --config /var/lib/ats-monitor/rclone.conf
-then named here (Settings → Git, Cloudflare & backups), for example "gdrive:ats-backups".
+then named here (Settings → Backups), for example "gdrive:ats-backups".
 
 Runs in control mode: the API below, and worker() in the control service (monitor_cli.py control).
 """

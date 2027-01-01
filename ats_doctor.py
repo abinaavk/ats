@@ -463,7 +463,7 @@ def backup_and_alert_checks(report, store, node):
         config = ats_notify.load(store)
         if not any(config['enabled'].values()):
             report.add(WARN, 'Alerts', 'no alert channel is turned on, so a server going down is only visible in Monitor',
-                       'Monitor → Settings → Servers → Alerts: add ntfy, Telegram or a webhook')
+                       'Monitor → Settings → Alerts: add ntfy, Telegram or a webhook')
         else:
             note = store.kv_get('fleet_notify')
             failed = [k for k, v in ((note or {}).get('outcome') or {}).items() if not v.get('ok')]

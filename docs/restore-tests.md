@@ -20,7 +20,7 @@ fetched, decrypted and tested in the same way.
 | Could not be tested | There was no room, or Google Drive did not answer. It is tried again the next day |
 
 All but the first raise an alert (the "Backups" kind) over the channels set in the Monitor or ATS, and the alert clears with the next good
-test. In the Monitor the results are in **Settings → Git, DNS & backups → Do the backups come back?**, on a service's **Backups** tab and on
+test. In the Monitor the results are in **Settings → Backups → Do the backups come back?**, on a service's **Backups** tab and on
 each database, with a **Test** button for one backup. Daily, weekly or off is chosen per server.
 
 Not covered: whether the app itself works with what came back, and what was never in a backup (an app that keeps files outside its database

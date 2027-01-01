@@ -12,7 +12,7 @@ It works on Debian, Ubuntu and Raspberry Pi OS. A server that updates its system
   container for a moment, also those of apps ATS does not manage, such as Immich.
 - **What is left to do afterwards**: whether the server has to restart, and which sites still run with the old files. One button restarts those sites, one after the other.
 
-The Overview shows a line while security updates wait. An alert comes when they have waited for three days (Settings > Servers > Alerts has the switch).
+The Overview shows a line while security updates wait. An alert comes when they have waited for three days (Settings > Alerts has the switch).
 
 ## What an install does
 

@@ -237,7 +237,7 @@ def beat(store):
     stopped = not last.get('error') and now - max(last.get('looked') or 0, v['on']) > STARTS
     wrong = last['error'] if last.get('failures', 0) >= 3 else 'The program at Cloudflare has not run for a while.' if stopped else None
     if wrong and not last.get('told'):
-        phone_alerts.tell(store, 'The outside check does not work', f'{wrong} You may get a wrong message that the Monitor is offline. See Settings > Servers > Alerts.', 'warn')
+        phone_alerts.tell(store, 'The outside check does not work', f'{wrong} You may get a wrong message that the Monitor is offline. See Settings > Alerts.', 'warn')
     store.kv_set(LAST, dict(last, told=bool(wrong)))
 
 
