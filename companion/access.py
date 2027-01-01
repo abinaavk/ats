@@ -654,6 +654,12 @@ def _policy():
     declare(m + 'service_redeploy', _redeploy)
     declare(m + 'service_build', service('deploy'))
     declare(m + 'service_rollback', service('deploy'))
+    declare(m + 'background_list', service('read'))
+    declare(m + 'background_preview', service('read'))
+    declare(m + 'background_new', service('deploy'))                    # it decides which program runs
+    declare(m + 'background_edit', service('deploy'))
+    declare(m + 'background_delete', service('deploy'))
+    declare(m + 'background_action', service('control'))
     declare(m + 'service_action', _action)
     declare(m + 'service_logs_clear', service('delete'))
     declare(m + 'service_delete', service('delete'))

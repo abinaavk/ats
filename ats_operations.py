@@ -12,6 +12,7 @@ import time
 import zipfile
 
 import ats_apps
+import ats_background
 import ats_manage_runtime as runtime
 
 DEFAULTS = dict(health_enabled=False, health_path='/', expected_status=200,
@@ -141,6 +142,7 @@ def checkout(a, s, sha, action, detail=None):
             def health():
                 if not a.health_check_deployment(s['name'], s['port']):
                     raise a.ServiceOpError(what + ' failed deployment health checks')
+            ats_background.wait(a, s['name'])
             with ats_balance.turn(a, s['name']):
                 runtime.step(a, 'start', lambda: a._systemctl_and_verify('restart', s['name']))
                 runtime.step(a, 'health', health)
@@ -394,6 +396,7 @@ def collect(a, backups=True):
             name = s['name']
             try:
                 sample(a, s, now)
+                ats_background.sample(a, name)
                 with connection(a) as c:
                     last = c.execute('SELECT status,error FROM ops_deployments WHERE name=? ORDER BY id DESC LIMIT 1', (name,)).fetchone()
                 if last and last['status'] != 'running': alert(a, name + ':deployment', name, 'deployment', last['error'] or 'Deployment failed', last['status'] == 'failed')

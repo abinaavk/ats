@@ -14,6 +14,7 @@ import tempfile
 import time
 import zipfile
 import ats_apps
+import ats_background
 import ats_manage_runtime as runtime
 
 LIMITS={'workers':[1,32],'max_memory_mb':[64,65536],'cpu_quota':[5,800]}
@@ -167,7 +168,8 @@ def webhook(a,args):
 
 def logs(a,args,clear=False):
     s=service(a,args);source=args.get('source','stdout');name=s['name']
-    if source not in ('stdout','stderr','access','error','journal'):raise ValueError('Invalid log source')
+    job=source[4:] if isinstance(source,str) and source.startswith('job:') and ats_background.JOB_RE.fullmatch(source[4:]) else None
+    if source not in ('stdout','stderr','access','error','journal') and not job:raise ValueError('Invalid log source')
     count=args.get('lines',300)
     if isinstance(count,bool) or not isinstance(count,int) or not 1<=count<=5000:raise ValueError('lines must be between 1 and 5000')
     grep=args.get('grep','')
@@ -178,11 +180,15 @@ def logs(a,args,clear=False):
     for key in ('stdout','stderr','access','error'):
         p=root/(key+'.log');exists=p.is_file() and not p.is_symlink()
         sources.append({'id':key,'label':key.title(),'exists':exists,'size_bytes':p.stat().st_size if exists else 0})
+    for j in ats_background.jobs(a,name):
+        p=root/ats_background.log_name(j['name']);exists=p.is_file() and not p.is_symlink()
+        sources.append({'id':'job:'+j['name'],'label':j['name'],'exists':exists,'size_bytes':p.stat().st_size if exists else 0})
+    file=root/(ats_background.log_name(job) if job else source+'.log')
     sources.append({'id':'journal','label':'Journal','exists':True,'size_bytes':0})
     if clear:
         if source=='journal':raise ValueError('Per-service journal cannot be cleared')
         with a.service_lock(name):
-            p=root/(source+'.log')
+            p=file
             if p.exists():
                 fd=os.open(p,os.O_WRONLY|os.O_TRUNC|os.O_NOFOLLOW);os.close(fd)
             a.audit_log('LOGS_CLEAR',name,{'source':source})
@@ -195,7 +201,7 @@ def logs(a,args,clear=False):
         if r.returncode:raise a.ServiceOpError(r.stderr[-500:])
         lines=matching(r.stdout.splitlines());size=len(r.stdout.encode())
     else:
-        p=root/(source+'.log');size=p.stat().st_size if p.exists() else 0;lines=[]
+        p=file;size=p.stat().st_size if p.exists() else 0;lines=[]
         if p.exists():
             fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
             with os.fdopen(fd,'rb') as f:
@@ -510,6 +516,7 @@ def run(a,op,args):
     if op in ('operations.get','operations.set','operations.collect','deployments.rollback','backups.verify','alerts.ack'):
         import ats_operations
         return ats_operations.run(a,op,args)
+    if op in ats_background.OPS:return ats_background.run(a,op,args)
     if op in ('backups.key','backups.key.add','backups.fetch'):
         import ats_offsite
         return ats_offsite.OPS[op](a,args)

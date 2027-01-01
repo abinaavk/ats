@@ -3034,6 +3034,9 @@ def _systemctl(action: str, name: str) -> None:
         import ats_move
         ats_move.may_start(sys.modules[__name__], name)       # a copy that a move switched off must not run beside the live one
         _own_service_logs(name)
+        import ats_background
+        if "." not in name:
+            ats_background.sync(sys.modules[__name__], name)  # its workers start and stop with it, from units made of its own
         # A deliberate start (deploy, webhook update, rollback, the Restart button) must not be refused because earlier
         # deliberate restarts used up systemd's start limit: merging four pull requests in a minute restarted the Monitor
         # four times and left it "start-limit-hit" and down, its rollback refused too. reset-failed clears that counter;
@@ -3052,6 +3055,9 @@ def _systemctl(action: str, name: str) -> None:
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()[-300:]
         raise ServiceOpError(f"systemctl {action} {name} failed" + (f": {detail}" if detail else ""))
+    if action == "stop" and "." not in name:
+        import ats_background
+        ats_background.cancel(sys.modules[__name__], name, note="The service was stopped")
 
 
 def _systemctl_and_verify(action: str, name: str) -> None:
@@ -7184,8 +7190,10 @@ async def mainmenu():
         import ats_tunnels
         ats_tunnels.first_run_prompt(sys.modules[__name__])      # once, when this server has no tunnel yet
     # Start the scheduler as a background task within the same event loop
+    import ats_background
     import ats_operations
     asyncio.create_task(ats_operations.worker(sys.modules[__name__]))
+    asyncio.create_task(ats_background.worker(sys.modules[__name__]))
     asyncio.create_task(auto_backup_scheduler())
     
     while True:
@@ -7376,11 +7384,13 @@ async def run_daemon():
     _daemon_task(ats_move.worker(sys.modules[__name__]))      # a move that was cut off ends with exactly one server serving
     _daemon_task(ats_fleet.backup_worker(registry))      # the registry holds every key: back it up daily
     if node and node['role'] == 'global':
+        import ats_background
         import ats_operations
         import ats_remote
         import ats_databases
         import ats_restore_test
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
+        _daemon_task(ats_background.worker(sys.modules[__name__]))
         _daemon_task(ats_databases.worker(sys.modules[__name__]))
         _daemon_task(ats_restore_test.worker(sys.modules[__name__]))
         _daemon_task(auto_backup_scheduler())
@@ -7404,9 +7414,11 @@ async def run_daemon():
     await ats_routing.recover(sys.modules[__name__])
     # Start tasks
     import ats_databases
+    import ats_background
     import ats_operations
     import ats_restore_test
     _daemon_task(ats_operations.worker(sys.modules[__name__]))
+    _daemon_task(ats_background.worker(sys.modules[__name__]))
     _daemon_task(ats_databases.worker(sys.modules[__name__]))
     _daemon_task(ats_restore_test.worker(sys.modules[__name__]))
     _daemon_task(auto_backup_scheduler())
