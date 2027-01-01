@@ -184,6 +184,7 @@ def may_start(a, name):
 
 
 # ── what a service is made of ────────────────────────────────────────────
+WITH_IT = ', and will be deleted with the old site here'           # what becomes of test copies after a move
 SETTINGS = ('runtime', 'branch', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'entrypoint', 'database_mode') + ats_apps.CARRIED
 
 
@@ -305,7 +306,7 @@ def check(a, args, alone=False):
     import ats_previews
     tries = [c for x in names for c in ats_previews.copies(a, x)]
     if tries:
-        notes.append(f"{'Its test copy stays' if len(tries) == 1 else 'Its test copies stay'} on this server, and will be deleted with the old site here.")
+        notes.append(f"{'Its test copy stays' if len(tries) == 1 else 'Its test copies stay'} on this server{WITH_IT}.")
     if len(names) > 1:
         notes.append(f"{', '.join(x for x in names if x != name)} moves too, because it uses the same database.")
     return {'name': name, 'names': names, 'domain': s['domain'], 'domains': [runtime.row(a, x)['domain'] for x in names], 'size': size, 'problems': problems, 'notes': notes,
@@ -1107,6 +1108,21 @@ def _places(a, name):
     return [*runtime.paths(a, {'name': name, 'storage_path': root}), a._unit_path(name), os.path.join(getattr(a, 'LOGROTATE_DIR', '/etc/logrotate.d'), 'ats-' + name)]
 
 
+def _fetch(a, directory, s, service):
+    """The other server's commit into the clone here. Its service may follow another branch, or another repository, than when this copy was made."""
+    url = service['repo_url']
+    if url != s.get('repo_url'):
+        runtime.user(a, ['git', 'remote', 'set-url', 'origin', url], directory)
+    problem = None
+    for branch in dict.fromkeys((service['settings'].get('branch') or 'main', s.get('branch') or 'main')):          # a new branch counts from the next update on
+        try:
+            runtime.git_remote(a, ['git', 'fetch', 'origin', branch], directory, url)
+            return runtime.user(a, ['git', 'cat-file', '-e', service['commit'] + '^{commit}'], directory)
+        except a.ServiceOpError as error:
+            problem = problem or error
+    raise problem
+
+
 def _take_service(a, ask, rec, about, service, note=None):
     """The code, the settings and the unit on this server, stopped."""
     import ats_operations
@@ -1138,12 +1154,13 @@ def _take_service(a, ask, rec, about, service, note=None):
         fresh = dict(s, **{k: service['settings'].get(k) for k in ats_apps.CARRIED})
         moved_on = ats_operations.commit(a, s) != service['commit']
         if moved_on:
-            runtime.step(a, 'clone', lambda: runtime.git_remote(a, ['git', 'fetch', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url')))
+            runtime.step(a, 'clone', lambda: _fetch(a, directory, s, service))
             runtime.step(a, 'checkout', lambda: runtime.at_commit(a, directory, service))
         if moved_on or any(fresh[k] != s.get(k) for k in ats_apps.CARRIED):
             runtime.step(a, 'build' if s['runtime'] in ats_apps.CONTAINERS else 'deps', lambda: runtime.dependencies(a, fresh))
             ats_apps.adopt(a, s, fresh)
-        wanted = {k: v for k, v in service['settings'].items() if v is not None and k not in ('runtime', 'database_mode', 'private', 'store') + ats_apps.CARRIED}
+        # An entry point that was taken away over there is taken away here too: only "nothing" says so.
+        wanted = {k: v for k, v in service['settings'].items() if (v is not None or k == 'entrypoint') and k not in ('runtime', 'database_mode', 'private', 'store') + ats_apps.CARRIED}
         runtime.sql(a, 'UPDATE services SET private=?, store=? WHERE name=?', (ats_gate.prepared(service['settings'].get('private')), service['settings'].get('store'), name))      # before its route is looked at
         runtime.configure(a, dict(wanted, name=name, domain=service['domain'], repo_url=service['repo_url'], env=env, auto_update=service['auto_update'], tunnel=given['tunnel']), balancing=True)
         runtime.sql(a, 'UPDATE services SET database_mode=? WHERE name=?', (service['settings']['database_mode'], name))

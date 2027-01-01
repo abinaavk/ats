@@ -1,5 +1,6 @@
 """Live copies of a site on a second server (ats_copies.py) between disposable servers that really run (tests/machine.py): two real
 PostgreSQL that stream over the real link, with a visitor who saves something all the time."""
+import sqlite3
 import subprocess
 import sys
 import time
@@ -362,11 +363,29 @@ class OtherTests(CopyCase):
         self.assertEqual(self.missing(writer.saved, value, ('lite', 'files')), {'lite': [], 'files': []})
         self.world.push(2)
         self.cloud.api('services.action', {'name': 'demo', 'action': 'update'})
-        self.cloud.api('services.update', {'name': 'demo', 'env': {'SECRET': 'changed'}}, ok=None)
+        self.cloud.api('services.config.set', {'name': 'demo', 'env': {'SECRET': 'changed'}})
         old = self.home.root / 'storage/api/demo/server.py'
         self.until(lambda: 'VERSION = 2' in old.read_text(), 40, 'the new version on the copy')
         self.switch(self.home)
-        self.assertEqual(self.state()['version'], 2)
+        self.assertEqual((self.state()['version'], self.state()['secret']), (2, 'changed'))
+
+    def test_the_copy_follows_when_the_site_goes_to_another_branch(self):
+        self.site(database=False)
+        self.introduce()
+        self.copy()
+        with sqlite3.connect(self.cloud.root / 'ats_home/ats.db') as db:                            # an entry point the site had once, and has no more
+            db.execute("UPDATE services SET entrypoint='old:app' WHERE name='demo'")
+        self.world.branch('dev', 3)
+        self.home.api('services.config.set', {'name': 'demo', 'branch': 'dev'})
+        self.home.api('services.action', {'name': 'demo', 'action': 'update'})
+        self.assertEqual(self.state()['version'], 3)
+        here = self.cloud.root / 'storage/api/demo/server.py'
+        self.until(lambda: 'VERSION = 3' in here.read_text(), 40, 'the new branch on the copy')
+        with sqlite3.connect(self.cloud.root / 'ats_home/ats.db') as db:
+            self.until(lambda: db.execute("SELECT entrypoint FROM services WHERE name='demo'").fetchone()[0] is None, 20, 'the entry point gone on the copy')
+        self.in_step(self.home)
+        self.switch(self.cloud)
+        self.assertEqual(self.state()['version'], 3)
 
     def test_what_stands_in_the_way_is_said_first(self):
         self.home.api('databases.setup')

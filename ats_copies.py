@@ -735,6 +735,7 @@ def check(a, args):
         found = ats_move.check(a, {'name': name})
         if mine:
             found['problems'].append(f"{name} has a live copy already.")
+    found['notes'] = [n.replace(ats_move.WITH_IT, '') for n in found['notes']]           # nothing is deleted here
     for x in found['names']:
         if ats_still.is_compose(a, x):
             found['problems'] += ats_still.problems(a, x)
