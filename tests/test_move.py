@@ -297,6 +297,7 @@ class CutTests(MoveCase):
 
     def test_the_new_server_dies_after_the_old_one_stopped_and_the_old_one_starts_again(self):
         self.cut('hold', 'after', self.cloud, database=True)
+        self.until(lambda: self.home.move(ID)['state'] == 'held', 30, 'the old server stopping')     # asked is not done: it stops them in a job of its own
         self.settled(self.home)                                                  # by itself, when its time is up
         self.cloud.boot()
         time.sleep(2)
@@ -342,6 +343,7 @@ class CutTests(MoveCase):
         self.writer = machine.Writer(self.world)
         process = self.cloud.start_api('move.take', self.offer())
         self.until(lambda: 'cloud' in self.world.down, 60)
+        self.until(lambda: self.home.move(ID)['state'] == 'held', 30, 'the old server stopping')
         self.until(lambda: self.home.move(ID)['state'] == 'offered', 60, 'the old server taking up its work again')
         self.settled(self.home)
         self.world.hook = None
