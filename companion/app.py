@@ -87,6 +87,8 @@ import outside_check     # asks Cloudflare to say when this Monitor and the serv
 app.register_blueprint(outside_check.bp)
 import versions          # published versions of ATS and this Monitor, and what changed in them
 app.register_blueprint(versions.bp)
+import phone_alerts      # alerts on the phones with the app, which ask for them here
+app.register_blueprint(phone_alerts.bp)
 import balance
 import copies
 import moves

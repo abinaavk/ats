@@ -365,8 +365,8 @@ def run_plan(store, plan):
                        (time.time(), '; '.join(errors)[:500] or None, time.time() + plan['interval_hours'] * 3600, *key))
         if errors:
             try:
-                import ats_notify
-                ats_notify.send(ats_notify.load(store), 'Backup failed', '; '.join(errors)[:500], 'warn')
+                import phone_alerts
+                phone_alerts.tell(store, 'Backup failed', '; '.join(errors)[:500], 'warn')
             except Exception:
                 pass
     finally:
