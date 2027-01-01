@@ -16,7 +16,8 @@ In the Monitor it is the **Test copies** tab of a service. A service can have fi
 | Time | 7 days unless you say otherwise, 30 at most. **Keep longer** gives it 7 more days from now |
 
 It follows its branch: a new commit is there within a few minutes, also when the branch was rewritten. A version that does not build or start
-leaves the earlier one running, and the tab says why. **Update now** does it at once.
+leaves the earlier one running, and the tab says why. **Update now** does it at once. It does not wait
+for the checks at GitHub, as a push to the live site does: a copy is there to look at work that is not finished.
 
 ## What it cannot reach
 
