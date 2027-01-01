@@ -1,6 +1,6 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "ee6dbe62c680847e2e01871c824eb764aad4e3ed",
+ "commit": "e287c5656929b090948c71cd36b3d4abe5395f4a",
  "files": {
   "access.py": "ad4f9843b5159e2f75571af8a16605e242e7a743599810871aa4706e947cbd0e",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
@@ -11,7 +11,7 @@
   "ai_sessions.py": "24b7a48db2e657c21aecb69c7a54f3f7816939de94897864a533519689dfc1b5",
   "api_keys.py": "957c16bcdf456deb6ea2a2818cc6b62b5ebe33c719a4e13c414bb14c809fd0c1",
   "api_v1.py": "5df78534625dc898b334dc17cea5543cdc6d55e1c8ef0a7ec6e06a865b7e2485",
-  "app.py": "5127d04a234818f79198b4816d49d9d09ae338104468fcbe4ec0ab7c83b747ee",
+  "app.py": "439557ade9a2f594829b5441b797f2c65aa65b49cc783ae6f675a6a5b0e6260b",
   "ats_config.py": "31bf2b8a4ae91eac79a0479137603891f58803317e20a36d47935dee7bfab07f",
   "backup_vault.py": "4896861d51f98e9f5d421233b9959d7fc8662a65edca3c8c51d75fcee7319630",
   "balance.py": "92506eb653267b727527d65af278c77038e62adaaab1a54ccc2f9790a646dfb4",
@@ -23,6 +23,7 @@
   "databases_api.py": "d368e140e3fd01444d0be0b36e525bad253dcea99445c07706cd4c0c57ab40d8",
   "deploy_checks.py": "c1617798c444c862c422a33a6a3fcf63b833b8f6bc2f68793db8385a04f6cb7b",
   "docker_api.py": "83c0260178fdc9bd8d065c430b8904ebfaeaec0a92d97358575d948cfe236b60",
+  "error_alerts.py": "d7764708e609e83ef82c4ae4b39db48d293eeca96c3ca090bf76806cce083ef5",
   "fleet_api.py": "c7caaef8a6b241748df47ddf6adf0a7daa29cc130e80901283b2d91c73d2d738",
   "git_hosts.py": "bc4bbc97ae329370d342987e90d4a31907f070bd38f1a13f3c560ac4ab12a932",
   "github_api.py": "a632eadb8a4d1ca4772b33951165f1936af7115cb0f53e23e846bb85cd5f8268",

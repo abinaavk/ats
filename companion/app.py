@@ -93,6 +93,8 @@ import phone_alerts      # alerts on the phones with the app, which ask for them
 app.register_blueprint(phone_alerts.bp)
 import visits            # visits and errors of every site, as Cloudflare counted them
 app.register_blueprint(visits.bp)
+import error_alerts      # a site is up, and its pages fail: from the same counts
+app.register_blueprint(error_alerts.bp)
 import balance
 import copies
 import moves
