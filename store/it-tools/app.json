@@ -1,0 +1,16 @@
+{
+ "name": "IT Tools",
+ "kind": "Tools",
+ "what": "Eighty small tools for people who build things: converters, generators, checkers.",
+ "site": "https://github.com/CorentinTh/it-tools",
+ "memory": 128,
+ "cpu": 50,
+ "download": 21,
+ "arch": [
+  "amd64",
+  "arm64"
+ ],
+ "first": "none",
+ "then": [],
+ "apps": ""
+}

@@ -28,14 +28,16 @@ if verb == 'config':
                 if '=' in line and line[0] != '#': k, v = line.rstrip('\n').split('=', 1); env[k] = re.sub(r'\\(.)', r'\1', v.strip('"'))
     def fill(m):
         if m[1] in env: return env[m[1]].replace('$', '$$')
-        sys.exit('error while interpolating services.web.environment: required variable ' + m[1] + ' is missing a value') if m[2] else None
-        return ''
-    def walk(x): return {k: walk(v) for k, v in x.items()} if isinstance(x, dict) else [walk(v) for v in x] if isinstance(x, list) else re.sub(r'(?<!\$)\$\{(\w+)(:\?)?[^}]*\}', fill, x) if isinstance(x, str) else x
+        sys.exit('error while interpolating services.web.environment: required variable ' + m[1] + ' is missing a value') if m[2] == ':?' else None
+        return m[3] if m[2] else ''
+    def walk(x): return {k: walk(v) for k, v in x.items()} if isinstance(x, dict) else [walk(v) for v in x] if isinstance(x, list) else re.sub(r'(?<!\$)\$\{(\w+)(:\?|:-)?([^}]*)\}', fill, x) if isinstance(x, str) else x
     model = walk(yaml.safe_load(open(files[0])))
     where = os.path.dirname(files[0])
     for part in model['services'].values():
         if 'build' in part: part['build'] = {'context': os.path.normpath(os.path.join(where, part['build']))}
-        for m in part.get('volumes') or []:
+        part['volumes'] = [x if isinstance(x, dict) else dict({'type': 'bind' if x[0] in './' else 'volume', 'source': x.split(':')[0], 'target': x.split(':')[1]}, **({'read_only': True} if x.endswith(':ro') else {})) for x in part.get('volumes') or []]
+        part['ports'] = [x if isinstance(x, dict) else {'target': int(str(x).split(':')[-1]), 'published': str(x).split(':')[0]} for x in part.get('ports') or []]
+        for m in part['volumes']:
             if m['type'] == 'bind': m['source'] = os.path.normpath(os.path.join(where, m['source']))
     print(json.dumps(model)); sys.exit()
 ours = json.load(open(files[0])); up = flag('up_' + project)
@@ -59,6 +61,7 @@ elif verb == 'up':
         device = v['driver_opts']['device']
         if 'pg' in device and not os.path.exists(device + '/PG_VERSION'):
             open(device + '/PG_VERSION', 'w').write('16'); os.chmod(device + '/PG_VERSION', 0o600); os.chown(device + '/PG_VERSION', 70, 70); os.chown(device, 70, 70); os.chmod(device, 0o700)
+    if 'build' not in web: open(up, 'w').close(); os.execvp('python3', ['python3', '-m', 'http.server', os.environ['ATS_PORT'], '--bind', '127.0.0.1', '--directory', '/var/empty' if os.path.isdir('/var/empty') else state])      # a ready image
     data = next(ours['volumes'][m['source']]['driver_opts']['device'] for m in web['volumes'] if m['target'] == '/data')
     open(up, 'w').close(); os.chdir(web['build']['context'])
     os.execvpe('python3', ['python3', 'server.py'], dict(os.environ, **{k: str(v).replace('$$', '$') for k, v in web['environment'].items()}, PORT=os.environ['ATS_PORT'], ATS_DATABASE_DIR=data))

@@ -1,0 +1,19 @@
+{
+ "name": "Memos",
+ "kind": "Notes and reading",
+ "what": "Short notes, written down as quickly as a message.",
+ "site": "https://usememos.com",
+ "memory": 256,
+ "cpu": 100,
+ "download": 29,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7"
+ ],
+ "first": "admin",
+ "then": [
+  "Open it and make the first account, which is the administrator."
+ ],
+ "apps": "Its phone apps cannot pass the sign-in. Once the first account is made and sign-ups are off in its settings, turn the sign-in off."
+}

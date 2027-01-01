@@ -1,0 +1,28 @@
+name: store
+
+# The apps of the store, in a real Docker. Only when something about them changes: it downloads some GB.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['store/**', 'ats_store.py', 'ats_compose.py', 'tests/store_real.py', '.github/workflows/store.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install test dependencies
+        run: python -m pip install pyyaml psutil prometheus_client flask
+      - name: Each app starts, answers, keeps its data and is updated
+        run: sudo -E env "PATH=$PATH" python tests/store_real.py

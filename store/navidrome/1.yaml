@@ -1,0 +1,13 @@
+# Navidrome, as its makers describe it: https://www.navidrome.org/docs/installation/docker/
+services:
+  navidrome:
+    image: navidrome/navidrome:latest
+    environment:
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - data:/data
+      - ${MUSIC}:/music:ro
+    ports:
+      - "4533:4533"
+volumes:
+  data:

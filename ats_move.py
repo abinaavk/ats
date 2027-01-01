@@ -326,7 +326,7 @@ def describe(a, names, copy=False):
         except a.ServiceOpError:
             branch = ''                                       # on an exact commit, after a rollback
         t = ats_balance.shared(a).get(name)
-        services.append({'name': name, 'domain': s['domain'], 'repo_url': s['repo_url'], 'settings': {k: s.get(k) for k in SETTINGS + (('private',) if ats_gate.known(s) else ()) if s.get(k) is not None or k not in ats_apps.CARRIED}, 'auto_update': bool(s.get('auto_update', 1)),
+        services.append({'name': name, 'domain': s['domain'], 'repo_url': s['repo_url'], 'settings': {k: s.get(k) for k in SETTINGS + (('private',) if ats_gate.known(s) else ()) + (('store',) if s.get('store') else ()) if s.get(k) is not None or k not in ats_apps.CARRIED}, 'auto_update': bool(s.get('auto_update', 1)),
                          'env': ats_api.read_env(a, s), 'commit': ats_operations.commit(a, s), 'detached': not branch, 'operations': ats_operations.config(a, name),
                          'tunnel': t['id'] if t else None, 'data': {k: v for k, v in (ats_datamap.records(a).get(name) or {}).items() if k in ('kind', 'engine', 'server', 'database', 'confirmed')}})
         for d, _ in _databases(a, name):
@@ -1143,8 +1143,8 @@ def _take_service(a, ask, rec, about, service, note=None):
         if moved_on or any(fresh[k] != s.get(k) for k in ats_apps.CARRIED):
             runtime.step(a, 'build' if s['runtime'] in ats_apps.CONTAINERS else 'deps', lambda: runtime.dependencies(a, fresh))
             ats_apps.adopt(a, s, fresh)
-        wanted = {k: v for k, v in service['settings'].items() if v is not None and k not in ('runtime', 'database_mode', 'private') + ats_apps.CARRIED}
-        runtime.sql(a, 'UPDATE services SET private=? WHERE name=?', (ats_gate.prepared(service['settings'].get('private')), name))      # before its route is looked at
+        wanted = {k: v for k, v in service['settings'].items() if v is not None and k not in ('runtime', 'database_mode', 'private', 'store') + ats_apps.CARRIED}
+        runtime.sql(a, 'UPDATE services SET private=?, store=? WHERE name=?', (ats_gate.prepared(service['settings'].get('private')), service['settings'].get('store'), name))      # before its route is looked at
         runtime.configure(a, dict(wanted, name=name, domain=service['domain'], repo_url=service['repo_url'], env=env, auto_update=service['auto_update'], tunnel=given['tunnel']), balancing=True)
         runtime.sql(a, 'UPDATE services SET database_mode=? WHERE name=?', (service['settings']['database_mode'], name))
         ats_gate.lead(a, runtime.row(a, name))

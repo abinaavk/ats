@@ -126,7 +126,8 @@ def detail(a,s):
     result['webhook']={**pushes(a,s),'url':'','secret':'',**ats_old_receiver.info(a,s['name'])}
     result['env']=read_env(a,s)
     result['docker']={'image':'ats-'+s['name']+':latest','container':'ats-'+s['name'],'container_port':s.get('container_port') or 8000} if s['runtime']=='docker' else None
-    import ats_previews
+    import ats_previews,ats_store
+    result['app']=(ats_store.about(s) or {}).get('name')
     copy=ats_previews.find(a,s['name']) or {}
     result.update(test_copy_of=copy.get('parent'),expires=copy.get('expires'))
     if s['runtime']=='compose':
@@ -545,6 +546,9 @@ def run(a,op,args):
         import ats_soon
         return ats_soon.run(a,op,args)
     if op in ats_gate.OPS:return ats_gate.run(a,op,args)
+    if op.startswith('store.'):
+        import ats_store
+        if op in ats_store.OPS:return ats_store.run(a,op,args)
     if op.startswith('linux.updates.'):
         import ats_patches
         if op in ats_patches.OPS:return ats_patches.run(a,op,args)

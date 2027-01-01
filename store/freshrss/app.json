@@ -1,0 +1,22 @@
+{
+ "name": "FreshRSS",
+ "kind": "Notes and reading",
+ "what": "News and blogs you follow, in one list, without an algorithm.",
+ "site": "https://freshrss.org",
+ "memory": 512,
+ "cpu": 100,
+ "download": 84,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7"
+ ],
+ "first": "admin",
+ "open": [
+  "/api"
+ ],
+ "then": [
+  "Open it, choose SQLite for the database, and make your account."
+ ],
+ "apps": "Reader apps use /api, which stays open and asks for the API password you set in your profile."
+}

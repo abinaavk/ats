@@ -1,0 +1,29 @@
+{
+ "name": "linkding",
+ "kind": "Notes and reading",
+ "what": "Your bookmarks in one place, with tags and a browser extension.",
+ "site": "https://linkding.link",
+ "memory": 512,
+ "cpu": 100,
+ "download": 135,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7"
+ ],
+ "first": "made",
+ "env": {
+  "LD_SUPERUSER_NAME": "admin"
+ },
+ "secrets": [
+  "LD_SUPERUSER_PASSWORD"
+ ],
+ "login": [
+  "LD_SUPERUSER_NAME",
+  "LD_SUPERUSER_PASSWORD"
+ ],
+ "then": [
+  "Sign in with the name and password shown here. You can change the password in its settings."
+ ],
+ "apps": ""
+}

@@ -190,6 +190,10 @@ def user(a, argv, directory, timeout=600, stream=False):
 def git_remote(a, argv, directory, url, timeout=600, stream=True):
     """A git command that talks to the repository (clone, fetch, pull). A failure that looks like GitHub refusing access
     ends with what to do about it (log the service user in with gh), instead of git's bare "could not read Username"."""
+    import ats_store
+    app = ats_store.which(url)
+    if app:                                                  # from the app store: its repository is made on the spot
+        return ats_store.git(a, app, lambda argv: user(a, argv, directory, timeout=timeout, stream=stream), argv)
     try:
         return user(a, argv, directory, timeout=timeout, stream=stream)
     except a.ServiceOpError as error:
@@ -326,6 +330,13 @@ def validate(a, args, current=None):
         raise ValueError('auto_update must be boolean')
     s['auto_update'] = bool(s.get('auto_update', True))
     s['private'] = ats_gate.prepared(s.get('private'))
+    import ats_store
+    if not current:
+        s['store'] = ats_store.prepared(a, s, s.get('store'))
+        if s['store'] and s['runtime'] != 'compose':
+            raise ValueError('An app from the store runs with Docker Compose')
+    elif s['repo_url'] != current['repo_url'] and ats_store.which(s['repo_url']):
+        raise ValueError('Install an app from the App store as a service of its own')
     return s
 
 
@@ -470,8 +481,8 @@ def deploy(a, args, staged=None, preview=None):
                 step(a, 'start', start)
                 step(a, 'health', health)
             secret = a.generate_webhook_secret()
-            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint,app_server,build_command,start_command,static_dir,compose_file,compose_service,node,private)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']) + tuple(s.get(k) for k in ats_apps.FIELDS) + (s['private'],))
+            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint,app_server,build_command,start_command,static_dir,compose_file,compose_service,node,private,store)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']) + tuple(s.get(k) for k in ats_apps.FIELDS) + (s['private'], s['store']))
             ats_gate.arrived(a, s['domain'])
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
@@ -1124,6 +1135,8 @@ def configure(a, args, balancing=False):
         elif new['domain'] != old['domain']:
             hostname_free(a, new, new_cf)                          # never repoint another app's hostname
         restart = any(k in args and args[k] != old.get(k) for k in ('port','workers','max_memory_mb','cpu_quota','container_port','env')) or new['entrypoint'] != (old.get('entrypoint') or None)
+        import ats_store
+        restart = restart or new['domain'] != old['domain'] and ats_store.about(old) is not None       # it is told its address
         columns = ('domain','port','repo_url','branch','workers','max_memory_mb','cpu_quota','container_port','auto_update','tunnel','entrypoint')
         try:
             with open(a._unit_path(name)) as stream:
@@ -1187,6 +1200,7 @@ def configure(a, args, balancing=False):
                 elif new['port'] != old['port']: cf.add_route(old['domain'], new['port'], dns=False)
             a.run_root(['systemctl','daemon-reload'])
             if old['runtime'] == 'compose': sql(a, 'UPDATE services SET container_port=? WHERE name=?', (new['container_port'], name))      # its file is made anew at the start
+            if ats_store.about(old): sql(a, 'UPDATE services SET domain=? WHERE name=?', (new['domain'], name))                      # and says its address
             if restart and active and not deferred:
                 import ats_balance
                 with ats_balance.turn(a, name): a._systemctl_and_verify('restart',name)
@@ -1199,7 +1213,7 @@ def configure(a, args, balancing=False):
                 warning = old_cf.remove_dns(old['domain'])        # the rename worked: the old name's record is now dead weight
                 if warning: getattr(a, 'api_log', lambda *x: None)(warning, 'warning')
         except Exception:
-            if old['runtime'] == 'compose': sql(a, 'UPDATE services SET container_port=? WHERE name=?', (old['container_port'], name))
+            if old['runtime'] == 'compose': sql(a, 'UPDATE services SET container_port=?, domain=? WHERE name=?', (old['container_port'], old['domain'], name))
             if created_dns:
                 new_cf.remove_dns(new['domain'])                  # undo the record this change created
             if moved_dns:
@@ -1983,6 +1997,9 @@ def run(a, op, args):
         # Stage the replacement checkout; the old code is retained until the new
         # service has passed health checks, then removed.
         repo=a.validate_git_url(args.get('repo_url','')); branch=a.validate_branch(args.get('branch') or s['branch'])
+        import ats_store
+        if repo!=s['repo_url'] and (ats_store.which(repo) or ats_store.about(s)):
+            raise a.ServiceOpError('An app from the store and a repository of your own are two services. Install or deploy the other one beside it, then delete this one','conflict')
         with ats_balance.turn(a,name), global_lock(a), a.service_lock(name):
             directory,_=paths(a,s)
             staging=tempfile.mkdtemp(prefix='.ats-redeploy-',dir=os.path.dirname(directory))

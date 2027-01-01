@@ -1,0 +1,13 @@
+# Memos, as its makers describe it: https://usememos.com/docs/deploy/docker-compose
+services:
+  memos:
+    image: neosmemo/memos:stable
+    environment:
+      MEMOS_INSTANCE_URL: ${ATS_APP_URL}
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - data:/var/opt/memos
+    ports:
+      - "5230:5230"
+volumes:
+  data:

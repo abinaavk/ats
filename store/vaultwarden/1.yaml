@@ -1,0 +1,15 @@
+# Vaultwarden, as its makers describe it: https://github.com/dani-garcia/vaultwarden/wiki/Using-Docker-Compose
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    environment:
+      DOMAIN: ${ATS_APP_URL}
+      SIGNUPS_ALLOWED: ${SIGNUPS_ALLOWED:-true}
+      IP_HEADER: CF-Connecting-IP
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - data:/data
+    ports:
+      - "8080:80"
+volumes:
+  data:

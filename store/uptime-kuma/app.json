@@ -1,0 +1,19 @@
+{
+ "name": "Uptime Kuma",
+ "kind": "For your server",
+ "what": "Watches websites and devices, tells you when one goes down, and makes a status page.",
+ "site": "https://github.com/louislam/uptime-kuma",
+ "memory": 512,
+ "cpu": 100,
+ "download": 590,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7"
+ ],
+ "first": "admin",
+ "then": [
+  "Open it and make the administrator account."
+ ],
+ "apps": "A status page for everybody needs the sign-in off, or /status left open with /assets, /api and /socket.io."
+}

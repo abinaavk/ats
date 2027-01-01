@@ -766,6 +766,7 @@ class DatabaseManager:
             ("entrypoint", "TEXT"),                      # Python: the module:object gunicorn loads; NULL: app:app
             ("app_server", "TEXT"), ("build_command", "TEXT"), ("start_command", "TEXT"), ("static_dir", "TEXT"), ("node", "TEXT"),   # ats_apps.py; all NULL: as before
             ("compose_file", "TEXT"), ("compose_service", "TEXT"),      # ats_compose.py
+            ("store", "TEXT"),                           # the folders given to an app from the store (ats_store.py)
             ("private", "TEXT"),                         # who may sign in to a private site (ats_gate.py); NULL: everybody can open it
         ):
             if col in existing_cols:
@@ -1385,6 +1386,11 @@ def validate_git_url(url: str) -> str:
     if url.startswith("https://"):
         if len(url) <= len("https://"):
             raise ValueError("Invalid Git URL format.")
+    elif url.startswith("ats-app:"):                 # an app from the store
+        import ats_store
+        if not ats_store.which(url):
+            raise ValueError("Invalid app name.")
+        return url
     elif url.startswith("git@"):
         if ":" not in url[4:]:
             raise ValueError("Invalid Git URL format.")

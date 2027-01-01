@@ -1,0 +1,28 @@
+{
+ "name": "Stirling PDF",
+ "kind": "Tools",
+ "what": "Merge, split, sign, convert and shrink PDFs without sending them to anyone.",
+ "site": "https://www.stirlingpdf.com",
+ "memory": 4096,
+ "cpu": 200,
+ "download": 666,
+ "arch": [
+  "amd64",
+  "arm64"
+ ],
+ "first": "made",
+ "env": {
+  "SECURITY_INITIALLOGIN_USERNAME": "admin"
+ },
+ "secrets": [
+  "SECURITY_INITIALLOGIN_PASSWORD"
+ ],
+ "login": [
+  "SECURITY_INITIALLOGIN_USERNAME",
+  "SECURITY_INITIALLOGIN_PASSWORD"
+ ],
+ "then": [
+  "Sign in with the name and password shown here. Its first start takes a minute or two."
+ ],
+ "apps": ""
+}

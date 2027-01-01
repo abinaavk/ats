@@ -1,0 +1,18 @@
+{
+ "name": "Actual Budget",
+ "kind": "Private and safe",
+ "what": "Your money and budget, month by month. Nobody else sees it.",
+ "site": "https://actualbudget.org",
+ "memory": 512,
+ "cpu": 100,
+ "download": 116,
+ "arch": [
+  "amd64",
+  "arm64"
+ ],
+ "first": "admin",
+ "then": [
+  "Open it and set its password."
+ ],
+ "apps": ""
+}

@@ -1,0 +1,13 @@
+# Trilium, as its makers describe it: https://docs.triliumnotes.org/user-guide/setup/server/installation/docker
+services:
+  trilium:
+    image: triliumnext/trilium:stable
+    environment:
+      TRILIUM_DATA_DIR: /home/node/trilium-data
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - data:/home/node/trilium-data
+    ports:
+      - "8080:8080"
+volumes:
+  data:

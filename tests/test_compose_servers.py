@@ -60,6 +60,17 @@ class MovedCompose(test_move.MoveCase):
         self.assertEqual((got['runtime'], got['compose']['web'], got['compose']['volumes']), ('compose', 'web', ['data', 'pg']))
         self.assertFalse(json.loads((self.cloud.root / 'storage/api/demo/.ats.compose.json').read_text())['services']['db'].get('ports'))
 
+    def test_an_app_from_the_store_moves_and_goes_on_there(self):
+        made = self.home.api('store.install', {'app': 'memos', 'name': 'demo', 'domain': 'demo.example.com'})
+        self.assertEqual(made['title'], 'Memos')
+        (self.data(self.home) / 'data/memos.db').write_text('notes')
+        self.move()
+        self.one(self.cloud)
+        self.assertEqual((self.data(self.cloud) / 'data/memos.db').read_text(), 'notes')
+        self.assertEqual({x['id']: x['installed'][0]['name'] for x in self.cloud.api('store.list')['apps'] if x['installed']}, {'memos': 'demo'})
+        self.assertEqual(self.cloud.api('services.get', {'name': 'demo'})['git']['branch'], 'main')
+        self.assertTrue(self.cloud.api('store.update', {'name': 'demo'})['updated'])
+
     def calls(self, m):
         return (m.state / 'docker/calls.log').read_text()
 

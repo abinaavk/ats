@@ -153,6 +153,10 @@ def plan(a, args):
     import ats_background
     jobs = [j['name'] for j in ats_background.jobs(a, s['name'])]
     problems, notes = [], [elsewhere] if elsewhere else []
+    import ats_store
+    app = ats_store.about(s)
+    if app:
+        problems.append(f"{app['name']} comes from the app store, so there is no branch of it to try.")
     elsewhere_now = _asleep(a, s['name'])
     if elsewhere_now:
         problems.append(elsewhere_now)
