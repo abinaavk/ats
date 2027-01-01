@@ -13,7 +13,7 @@
  ],
  "first": "admin",
  "then": [
-  "Open it, choose SQLite, and make the administrator account."
+  "Open it and make the administrator account."
  ],
  "apps": "A status page for everybody needs the sign-in off, or /status left open with /assets, /api and /socket.io."
 }

@@ -91,7 +91,11 @@ class Real(base.HostAPI):
         host = ident + '.example.com'
         made = self.call('store.install', {'app': ident, 'name': ident, 'domain': host, 'folders': {f['key']: self.media for f in app.get('folders') or ()}})
         took = time.monotonic() - began
-        status, body = self.look(made['port'], host)
+        for _ in range(60):                                         # some say that they are starting, for a while
+            status, body = self.look(made['port'], host)
+            if status == 200 and '<' in body:
+                break
+            time.sleep(2)
         if status != 200 or '<' not in body:
             raise RuntimeError(f'answered {status}: {body[:200]!r}')
         title = (re.search(r'<title[^>]*>([^<]*)', body) or [None, '?'])[1].strip()

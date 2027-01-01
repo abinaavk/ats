@@ -4,6 +4,7 @@ services:
     image: louislam/uptime-kuma:2
     environment:
       TZ: ${ATS_APP_TZ}
+      UPTIME_KUMA_DB_TYPE: sqlite
     volumes:
       - data:/app/data
     ports:
