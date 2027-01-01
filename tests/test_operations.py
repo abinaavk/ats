@@ -100,7 +100,7 @@ class OperationsTests(unittest.TestCase):
         database.write_bytes(bytes(20 * 1024 ** 2))                          # compresses about 1000 to 1
         made = ats_api.backup_create(self.a, {'name': 'demo'})
         row = self.a.db.query('SELECT id FROM backups WHERE filename=?', (made['filename'],), fetch_one=True)
-        self.assertIn('verified_at', ops.verify_backup(self.a, {'name': 'demo', 'id': row['id']}))
+        self.assertIsNone(ops.check_archive(self.a, {'name': 'demo', 'id': row['id']}))
 
     def test_local_http_checks_do_not_follow_redirects_and_alert_recovery(self):
         class Handler(BaseHTTPRequestHandler):
@@ -170,7 +170,7 @@ class OperationsTests(unittest.TestCase):
         for fail in (False, True):
             with ops.connection(self.a) as c: c.execute('UPDATE ops_config SET next_backup=0 WHERE name=?', ('demo',))
             if fail:
-                with mock.patch.object(ops, 'verify_backup', side_effect=ValueError('corrupt archive')): ops.collect(self.a)
+                with mock.patch.object(ops, 'check_archive', side_effect=ValueError('corrupt archive')): ops.collect(self.a)
             else: ops.collect(self.a)
         self.assertEqual(len(ats_api.backup_list(self.a, {'name': 'demo'})['backups']), 2)
         self.assertTrue(any(x['kind'] == 'backup' and x['active'] for x in ops.get(self.a, {'name': 'demo'})['alerts']))

@@ -218,7 +218,9 @@ def alert(a, key, name, kind, message, active):
         ats_oplog.event(a, 'ALERT_RAISED' if active else 'ALERT_CLEARED', name, {'kind': kind, 'message': message if active else ''}, ats_oplog.SYSTEM)
 
 
-def verify_backup(a, args):
+def check_archive(a, args):
+    """The quick check of a scheduled backup right after it was made: its checksum, and that its ZIP reads from end to end. Whether it
+    really restores is what ats_restore_test.py finds out."""
     import ats_api
     s = runtime.row(a, args.get('name', ''))
     backup = ats_api.find_backup(a, args)
@@ -238,12 +240,15 @@ def verify_backup(a, args):
                     raise ValueError('Backup compression ratio exceeds verification limit')
             a._plan_zip_extraction(z, str(path.parent / '.verify-unused'))
             if z.testzip(): raise a.ServiceOpError('Backup archive integrity check failed')
-        now = time.time()
-        with connection(a) as c:
-            c.execute('UPDATE ops_config SET verified_at=? WHERE name=?', (now, s['name']))
-            c.execute('UPDATE ops_backups SET verified_at=? WHERE backup_id=? AND name=?', (now, backup['id'], s['name']))
+        mark_verified(a, s['name'], backup['id'])
         a.audit_log('BACKUP_VERIFIED', s['name'], {'filename': backup['filename']})
-        return {'verified_at': now, 'filename': backup['filename'], 'kind': 'archive_integrity', 'restore_tested': False}
+
+
+def mark_verified(a, name, backup_id):
+    now = time.time()
+    with connection(a) as c:
+        c.execute('UPDATE ops_config SET verified_at=? WHERE name=?', (now, name))
+        c.execute('UPDATE ops_backups SET verified_at=? WHERE backup_id=? AND name=?', (now, backup_id, name))
 
 
 def sample(a, s, now):
@@ -362,7 +367,7 @@ def scheduled_backups(a):
                 with connection(a) as c:
                     c.execute('INSERT INTO ops_backups(name,backup_id,created) VALUES (?,?,?)', (name, record['id'], now))
                     c.execute('UPDATE ops_config SET last_backup=?,last_error=NULL WHERE name=?', (now, name))
-                verify_backup(a, {'name': name, 'id': record['id']})
+                check_archive(a, {'name': name, 'id': record['id']})
                 _apply_retention(a, name, cfg['retain_count'])
                 made += 1
                 alert(a, name + ':backup', name, 'backup', 'Scheduled backup failed', False)
@@ -406,6 +411,9 @@ def collect(a, backups=True):
             for row in c.execute('SELECT name FROM ops_config').fetchall():
                 if row['name'] not in names:
                     c.execute('DELETE FROM ops_config WHERE name=?', (row['name'],))
+            # The databases ATS manages raise alerts under their own names: without them here, a failed backup of one was silent after a minute.
+            import ats_databases
+            names |= {d['name'] for d in ats_databases._rows(a, 'SELECT name FROM managed_databases')}
             # A deleted service can no longer recover, so its alerts would stay "active" (and on the fleet page) forever.
             for row in c.execute("SELECT DISTINCT name FROM ops_alerts WHERE active=1 AND name!='SYSTEM'").fetchall():
                 if row['name'] not in names:
@@ -484,7 +492,9 @@ def run(a, op, args):
     if op == 'operations.set': return set_config(a, args)
     if op == 'operations.collect': return collect(a)
     if op == 'deployments.rollback': return rollback(a, args)
-    if op == 'backups.verify': return verify_backup(a, args)
+    if op == 'backups.verify':
+        import ats_restore_test
+        return ats_restore_test.verify(a, args)
     if op == 'alerts.ack':
         ident = args.get('id')
         if isinstance(ident, bool) or not isinstance(ident, int) or ident < 1: raise ValueError('Invalid alert id')

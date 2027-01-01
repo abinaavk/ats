@@ -9,6 +9,7 @@
                           answers with the result, or with a job ID to ask about again when it takes longer.
     POST /agent/v1/move   the server a site is being moved to asks the old one for what it needs. The Monitor passes on only
                           questions of a move it started, from that move's new server to its old one (moves.py).
+    POST /agent/v1/backup a server fetches, part by part, an uploaded backup the owner is giving it back (backup_vault.py).
 
 Neither endpoint uses the browser sign-in: a join is authorized by its code, a poll by the server's key (same signature,
 120-second window and one-use nonce as every other signed request). They exist only in control mode
@@ -29,6 +30,7 @@ JOIN_PATH = '/agent/v1/join'
 POLL_PATH = '/agent/v1/poll'
 AI_PATH = '/agent/v1/ai'
 MOVE_PATH = '/agent/v1/move'
+BACKUP_PATH = '/agent/v1/backup'
 HOLD = float(os.environ.get('MONITOR_AGENT_HOLD', '25'))
 MAX_POLL_BODY = 5 * 1024 * 1024
 
@@ -148,6 +150,15 @@ def move():
         return refused
     import moves
     return jsonify(dict(moves.answer(*who, data), monitor_id=node['id']))
+
+
+@bp.post(BACKUP_PATH)
+def backup():
+    refused, node, who, data = _signed(BACKUP_PATH, 4096)
+    if refused:
+        return refused
+    import central_backups
+    return jsonify(dict(central_backups.backup_vault.part(central_backups._store(), who[1], data), monitor_id=node['id']))
 
 
 def _run_ai(store, jid):
