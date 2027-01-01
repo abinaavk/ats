@@ -80,7 +80,8 @@ def _token():
 
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
-def _call(method, path, token=None, body=None, params=None):
+def _call(method, path, token=None, body=None, params=None, raw=None):
+    """`raw`: (content type, bytes), for the few requests whose body is not JSON."""
     token = token or _token()
     url = API + path + ('?' + urllib.parse.urlencode(params) if params else '')
     headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'User-Agent': 'ats-monitor'}
@@ -88,6 +89,8 @@ def _call(method, path, token=None, body=None, params=None):
     if body is not None:
         data = json.dumps(body).encode()
         headers['Content-Type'] = 'application/json'
+    elif raw is not None:
+        headers['Content-Type'], data = raw
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with _opener.open(req, timeout=TIMEOUT) as response:
