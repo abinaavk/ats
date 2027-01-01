@@ -449,6 +449,7 @@ def ats_call(op, args=None, timeout=SYNC_TIMEOUT):
 
 
 # What an operation without a job of its own is about, so that it takes turns with the jobs for the same thing.
+TESTS = 'system:restore-tests'          # test restores and fetches touch nothing live, so nobody's deploy waits for one
 LOCKS = (('cloudflare.', 'system:cloudflare'), ('tunnels.', 'system:cloudflare'), ('databases.', 'system:databases'), ('settings.', 'system:settings'))
 # Answers that hold a secret nobody can see again: given to whoever waits for them, never kept.
 SHOWN_ONCE = {'databases.create', 'databases.secret', 'balance.credentials'}
@@ -1012,6 +1013,49 @@ def backups_restore():
     return _job_accepted(start_job('backups.restore', name, args), 'backups.restore', name)
 
 
+@bp.route('/backups/tests', methods=['GET'])
+def backups_tests():
+    """What was backed up here, and when a test restore last showed that it comes back."""
+    n = request.args.get('name')
+    return _sync('backups.tests.list', {'name': _name(n)} if n else {})
+
+
+@bp.route('/backups/tests', methods=['PUT'])
+def backups_tests_set():
+    src = _body()
+    _reject_unknown(src, {'every'}, 'test restores')
+    if src.get('every') not in ('day', 'week', 'off'):
+        raise ApiError('every must be day, week or off')
+    return _sync('backups.tests.set', {'every': src['every']})
+
+
+@bp.route('/backups/key', methods=['POST'])
+def backups_key():
+    """This server's own backup key, or one more key for it to open older copies with. Asked directly, never as a job: a job is a file."""
+    src = _body()
+    _reject_unknown(src, {'key'}, 'backup key')
+    if 'key' not in src:
+        return _sync('backups.key')
+    if not isinstance(src['key'], str) or not re.fullmatch('[0-9a-f]{64}', src['key']):
+        raise ApiError('key is not valid')
+    return _sync('backups.key.add', {'key': src['key']})
+
+
+def _ticket(value):
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{32}', value):
+        raise ApiError('ticket is not valid')
+    return value
+
+
+@bp.route('/backups/fetch', methods=['POST'])
+def backups_fetch():
+    """Take a backup the Monitor is giving back (backup_vault.py) into this service's list."""
+    src = _body()
+    _reject_unknown(src, {'name', 'ticket'}, 'fetch')
+    name = _name(src.get('name'))
+    return _job_accepted(start_job('backups.fetch', name, {'name': name, 'ticket': _ticket(src.get('ticket'))}, lock=TESTS), 'backups.fetch', name)
+
+
 @bp.route('/backups', methods=['DELETE'])
 def backups_delete():
     src = _body()
@@ -1463,4 +1507,4 @@ def verify_backup():
     _reject_unknown(src, {'name', 'id'}, 'verification')
     name = _name(src.get('name'))
     args = {'name': name, 'id': _int(src.get('id'), 'id', 1, 2147483647)}
-    return _job_accepted(start_job('backups.verify', name, args), 'backups.verify', name)
+    return _job_accepted(start_job('backups.verify', name, args, lock=TESTS), 'backups.verify', name)
