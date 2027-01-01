@@ -112,6 +112,8 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
   beside the running one, so a build that fails changes nothing.
 - A service can have workers (programs that always run beside it) and scheduled tasks: see [docs/background.md](docs/background.md). They follow
   the site when it moves, and never run on two servers at once.
+- A push whose checks at GitHub the Monitor waited for (`webhook.deliver` with `exact`) brings exactly the checked commit, not what was
+  pushed after it, and never an older one than what runs.
 - A push that arrives while the service is being updated, or while its server is offline, waits (up to an hour) and then runs.
 - Cloudflare sync repairs current service routes and preserves unrelated routes
   and catch-all rules. Unowned routes require manual review rather than automatic
