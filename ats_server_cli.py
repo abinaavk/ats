@@ -15,9 +15,38 @@ import ats_adapter
 from ats_cluster import Store
 
 
+def version_command(action, back=False):
+    """What runs here and what is out, or the update itself. Works without the Monitor, for when an update has cut the server off from it."""
+    import ats_status
+    import ats_update
+    folder = ats_update.directories()['ats']
+    try:
+        if action == 'update':
+            done = ats_update.server_update('ats', back=back)
+            ats = done['ats']
+            print(f"ATS {ats['before']} -> {ats['after']}" if ats['changed'] else f"ATS {ats['before']}: nothing newer is out")
+            print('ATS restarts in a few seconds. Your sites keep running.' if done['restart'] else 'Nothing was restarted.')
+            return
+        access = ats_update.check_access(folder)
+    except ats_update.UpdateError as error:
+        raise SystemExit(f'ATS: {error}')
+    here = ats_status.repo_info(folder)
+    print(f"ATS {here.get('short') or 'unknown'}" + (f", main branch of {here['date'][:10]}" if here.get('commit') and not here.get('version') and here.get('branch') == 'main' else ''))
+    if access.get('undone'):
+        print(f"{access['undone']} did not start here, so the version before it was put back.")
+    if not access['ok']:
+        print('Could not look for a newer one: ' + access['error'])
+    elif access.get('newer'):
+        print(f"{access['newer']} is out. Install it with: server update")
+    else:
+        print('Nothing newer is out.')
+    if access.get('previous'):
+        print(f"Before this it ran {access['previous']}. Put it back with: server update --back")
+
+
 def _main():
     parser = argparse.ArgumentParser(description='ATS multi-server configuration (signed HTTPS management and automatic Global setup)')
-    parser.add_argument('action', choices=['configure', 'show', 'export', 'rotate', 'serve', 'map', 'unmap', 'pair', 'disconnect', 'reconnect', 'revoke', 'tunnel', 'service', 'adapter', 'setup', 'replace-credentials', 'doctor', 'pair-code', 'rotate-global', 'backup', 'backups', 'restore', 'backup-push', 'backup-fetch', 'join', 'leave', 'monitor', 'convert-to-global', 'address'])
+    parser.add_argument('action', choices=['configure', 'show', 'export', 'rotate', 'serve', 'map', 'unmap', 'pair', 'disconnect', 'reconnect', 'revoke', 'tunnel', 'service', 'adapter', 'setup', 'replace-credentials', 'doctor', 'pair-code', 'rotate-global', 'backup', 'backups', 'restore', 'backup-push', 'backup-fetch', 'join', 'leave', 'monitor', 'convert-to-global', 'address', 'version', 'update'])
     parser.add_argument('--monitor', help='join: the Monitor\'s HTTPS address')
     parser.add_argument('--role', choices=['local', 'global'])
     parser.add_argument('--name')
@@ -44,6 +73,7 @@ def _main():
     parser.add_argument('--generate-secret', action='store_true', help='map: create a fresh webhook secret and show it once')
     parser.add_argument('--replace-mapping', action='store_true')
     parser.add_argument('--json', action='store_true', help='doctor: machine-readable output')
+    parser.add_argument('--back', action='store_true', help='update: put the version that ran before this one back')
     parser.add_argument('--domain', help='address, join: this server\'s own address, for example gaiaserver.example.com. pair: the Global\'s HTTPS address, used with --code')
     parser.add_argument('--remove', action='store_true', help='address: this server has no address of its own')
     parser.add_argument('--first', action='store_true', help='address: give this server <its name>.<main domain>, unless it has one')
@@ -80,6 +110,8 @@ def _main():
             parser.error('map needs exactly one of --secret-file or --generate-secret')
     if args.action == 'join' and not args.monitor:
         parser.error('join requires --monitor, and --code unless the Monitor already has this server (make the code in the Monitor: Settings → Servers → Add a server)')
+    if args.action in ('version', 'update'):
+        return version_command(args.action, args.back)
     store = Store()
     if args.action in ('join', 'leave', 'monitor', 'convert-to-global', 'address'):
         return monitor_command(store, args, parser)
