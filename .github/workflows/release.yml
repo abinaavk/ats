@@ -1,0 +1,45 @@
+name: release
+
+# Started by hand (Actions > release > Run workflow). It makes a DRAFT: nobody can install it until someone presses Publish on it, which also
+# makes the tag. The version and its notes are the top section of CHANGELOG.md. See docs/releases.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  draft:
+    needs: tests
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The version and its files
+        run: |
+          python3 tools/release.py notes > "$RUNNER_TEMP/notes.md"
+          python3 tools/release.py files "$RUNNER_TEMP/files"
+          echo "VERSION=$(python3 tools/release.py version)" >> "$GITHUB_ENV"
+      - name: Draft
+        run: |
+          # A version that is out never changes. An earlier draft of this one is replaced.
+          if gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --silent 2>/dev/null; then
+            echo "::error::$VERSION is out already. Add a section for the next version at the top of CHANGELOG.md."; exit 1
+          fi
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$VERSION\") | .id" |
+            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
+          gh release create "$VERSION" "$RUNNER_TEMP"/files/* --draft --target "$GITHUB_SHA" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          echo "$VERSION is a draft. Servers see it once you press Publish on the Releases page." >> "$GITHUB_STEP_SUMMARY"
