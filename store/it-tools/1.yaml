@@ -1,0 +1,6 @@
+# IT Tools: https://github.com/CorentinTh/it-tools
+services:
+  it-tools:
+    image: corentinth/it-tools:latest
+    ports:
+      - "8080:80"

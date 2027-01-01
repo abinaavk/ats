@@ -1,0 +1,15 @@
+# linkding, as its makers describe it: https://linkding.link/installation/
+services:
+  linkding:
+    image: sissbruecker/linkding:latest
+    environment:
+      LD_SUPERUSER_NAME: ${LD_SUPERUSER_NAME:-admin}
+      LD_SUPERUSER_PASSWORD: ${LD_SUPERUSER_PASSWORD:?}
+      LD_CSRF_TRUSTED_ORIGINS: ${ATS_APP_URL}
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - data:/etc/linkding/data
+    ports:
+      - "9090:9090"
+volumes:
+  data:

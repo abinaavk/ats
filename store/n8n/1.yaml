@@ -1,0 +1,18 @@
+# n8n, as its makers describe it: https://docs.n8n.io/hosting/installation/docker/
+services:
+  n8n:
+    image: n8nio/n8n:stable
+    environment:
+      N8N_HOST: ${ATS_APP_HOST}
+      N8N_PROTOCOL: https
+      N8N_PROXY_HOPS: "1"
+      N8N_WEBHOOK_URL: ${ATS_APP_URL}/
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      GENERIC_TIMEZONE: ${ATS_APP_TZ}
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - data:/home/node/.n8n
+    ports:
+      - "5678:5678"
+volumes:
+  data:

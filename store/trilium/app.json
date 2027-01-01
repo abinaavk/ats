@@ -1,0 +1,19 @@
+{
+ "name": "Trilium Notes",
+ "kind": "Notes and reading",
+ "what": "A large notebook: notes in a tree, with links, drawings and a diary.",
+ "site": "https://triliumnotes.org",
+ "memory": 512,
+ "cpu": 100,
+ "download": 132,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7"
+ ],
+ "first": "admin",
+ "then": [
+  "Open it, choose a new document, and set its password."
+ ],
+ "apps": "Its desktop app cannot pass the sign-in to keep a copy. Once the password is set, turn the sign-in off for that."
+}

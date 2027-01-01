@@ -1,0 +1,6 @@
+# Excalidraw: https://docs.excalidraw.com/docs/introduction/development#self-hosting
+services:
+  excalidraw:
+    image: excalidraw/excalidraw:latest
+    ports:
+      - "8080:80"

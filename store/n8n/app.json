@@ -1,0 +1,21 @@
+{
+ "name": "n8n",
+ "kind": "For your server",
+ "what": "Connects other services and does things by itself: when this happens, do that.",
+ "site": "https://n8n.io",
+ "memory": 1024,
+ "cpu": 100,
+ "download": 297,
+ "arch": [
+  "amd64",
+  "arm64"
+ ],
+ "first": "admin",
+ "open": [
+  "/webhook"
+ ],
+ "then": [
+  "Open it and make the owner account."
+ ],
+ "apps": "Its addresses for webhooks (/webhook) stay open, so that other services reach it."
+}

@@ -158,9 +158,10 @@ def _tracked(directory, relative):
     return any(os.path.basename(x) not in EMPTY for x in done.stdout.splitlines())
 
 
-def convert(model, name, directory, data, wanted=None, port=None, tracked=None, images=None):
+def convert(model, name, directory, data, wanted=None, port=None, tracked=None, images=None, outside=None):
     """Compose's own reading of the file (`docker compose config`) -> (our file, notes). Raises Refused.
-    `images` says which folders each image keeps data in. Every text in it already has its dollar signs doubled, so only the variables put in here are filled in."""
+    `images` says which folders each image keeps data in. `outside`: folders of the server an administrator gave to an app from the store, and where it
+    may see them (ats_store.py); only for reading. Every text in it already has its dollar signs doubled, so only the variables put in here are filled in."""
     tracked = tracked or (lambda relative: _tracked(directory, relative))
     parts, notes, out = model.get('services') or {}, [], {}
     if not parts:
@@ -227,6 +228,9 @@ def convert(model, name, directory, data, wanted=None, port=None, tracked=None, 
                     volumes[mount['source']] = True
                 elif posixpath.basename(mount['target'].rstrip('/')) not in MADE:
                     mount['source'] = nameless(part, mount['target'])
+            elif mount['type'] == 'bind' and mount.get('read_only') and (outside or {}).get(os.path.realpath(mount['source'])) == mount['target']:
+                mount = {'type': 'bind', 'source': os.path.realpath(mount['source']), 'target': mount['target'], 'read_only': True, 'bind': {'create_host_path': False}}
+                notes.append(f"{part} reads {mount['source']} on this server. It cannot change it, and the backups leave it out.")
             elif mount['type'] == 'bind':
                 real = within(part, mount['source'], 'a folder')
                 relative = os.path.relpath(real, directory)
@@ -309,6 +313,7 @@ def _dotenv(env):
 def render(a, s, env=None):
     """Read the Compose file of a service with its variables and write ours. Returns the notes, or None when nothing changed."""
     import ats_api
+    import ats_store
     directory, data = runtime.paths(a, s)
     docker, name = plugin(a), find(directory, s.get('compose_file'))
     if not name:
@@ -321,7 +326,7 @@ def render(a, s, env=None):
             stream.seek(0)
             if '/.env\n' not in stream.read():
                 stream.write('/.env\n')
-    files = {mine: _dotenv(env)}
+    files = {mine: _dotenv(dict(ats_store.variables(a, s), **env))}
     try:
         with open(dotenv) as stream:
             ours = stream.readline() == MARK
@@ -344,7 +349,7 @@ def render(a, s, env=None):
     try:
         model = json.loads(text)
         images = _keeps(a, docker, model, s['name'], ((read(a, s) or {}).get('x-ats') or {}).get('images') or {})
-        made, notes = convert(model, s['name'], directory, data, s.get('compose_service'), s.get('container_port') or None, images=images)
+        made, notes = convert(model, s['name'], directory, data, s.get('compose_service'), s.get('container_port') or None, images=images, outside=ats_store.outside(a, s))
     except Refused as error:
         raise a.ServiceOpError(f'{error}.', 'validation') from None
     for part in made['services'].values():                 # a live copy runs exactly the images the other server runs

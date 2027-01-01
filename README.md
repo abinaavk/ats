@@ -83,6 +83,11 @@ Databases page or option **B**. See [docs/databases.md](docs/databases.md). With
 minute of the last days, as a new database or in its own place: [docs/rewind.md](docs/rewind.md). Administrators, and people they
 allow, can look at the rows of a database without changing them: [docs/tables.md](docs/tables.md).
 
+## App store
+
+Apps such as Jellyfin, Navidrome, Vaultwarden and Uptime Kuma, installed from the Monitor with a name and an address, and looked after like any other service:
+[docs/app-store.md](docs/app-store.md).
+
 ## Private sites
 
 A sign-in in front of any site, without a change to its code: the people you name open it, everyone else sees a sign-in page. Parts of it can stay open for webhooks and apps:

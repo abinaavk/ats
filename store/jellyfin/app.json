@@ -1,0 +1,26 @@
+{
+ "name": "Jellyfin",
+ "kind": "Films and music",
+ "what": "Your films, series and music, in the browser and in apps on phones and TVs.",
+ "site": "https://jellyfin.org",
+ "memory": 2048,
+ "cpu": 200,
+ "download": 716,
+ "arch": [
+  "amd64",
+  "arm64"
+ ],
+ "first": "admin",
+ "folders": [
+  {
+   "key": "MEDIA",
+   "label": "Folder with your films and music",
+   "hint": "Jellyfin reads it and never changes it.",
+   "inside": "/media"
+  }
+ ],
+ "then": [
+  "Follow its set-up in the browser. Your folder is /media there."
+ ],
+ "apps": "Its phone and TV apps cannot pass the sign-in. Once its administrator account is made, turn the sign-in off."
+}

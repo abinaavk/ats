@@ -1,0 +1,17 @@
+{
+ "name": "Excalidraw",
+ "kind": "Tools",
+ "what": "A whiteboard for sketches that look drawn by hand. Drawings stay in your browser.",
+ "site": "https://excalidraw.com",
+ "memory": 128,
+ "cpu": 50,
+ "download": 41,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7"
+ ],
+ "first": "none",
+ "then": [],
+ "apps": ""
+}

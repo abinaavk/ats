@@ -1,0 +1,12 @@
+# Actual Budget, as its makers describe it: https://actualbudget.org/docs/install/docker/
+services:
+  actual:
+    image: actualbudget/actual-server:latest
+    environment:
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - data:/data
+    ports:
+      - "5006:5006"
+volumes:
+  data:

@@ -1,0 +1,24 @@
+{
+ "name": "Vaultwarden",
+ "kind": "Private and safe",
+ "what": "Your passwords on your own server. Works with the Bitwarden apps and browser extensions.",
+ "site": "https://github.com/dani-garcia/vaultwarden",
+ "memory": 256,
+ "cpu": 100,
+ "download": 97,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7",
+  "armv6"
+ ],
+ "first": "open",
+ "env": {
+  "SIGNUPS_ALLOWED": "true"
+ },
+ "then": [
+  "Open it and make your account.",
+  "Then set SIGNUPS_ALLOWED to false under Configuration, Environment variables, so that nobody else can make one."
+ ],
+ "apps": "The Bitwarden apps and extensions cannot pass the sign-in. Once your account is made and SIGNUPS_ALLOWED is false, turn the sign-in off."
+}

@@ -1,0 +1,27 @@
+{
+ "name": "Navidrome",
+ "kind": "Films and music",
+ "what": "Your music collection as your own streaming service. Works with Subsonic apps such as Symfonium.",
+ "site": "https://www.navidrome.org",
+ "memory": 512,
+ "cpu": 100,
+ "download": 91,
+ "arch": [
+  "amd64",
+  "arm64",
+  "armv7"
+ ],
+ "first": "admin",
+ "folders": [
+  {
+   "key": "MUSIC",
+   "label": "Folder with your music",
+   "hint": "Navidrome reads it and never changes it.",
+   "inside": "/music"
+  }
+ ],
+ "then": [
+  "Open it and make the administrator account."
+ ],
+ "apps": "Music apps cannot pass the sign-in. Once its administrator account is made, turn the sign-in off."
+}

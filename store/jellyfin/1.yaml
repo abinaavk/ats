@@ -1,0 +1,16 @@
+# Jellyfin, as its makers describe it: https://jellyfin.org/docs/general/installation/container/
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    environment:
+      JELLYFIN_PublishedServerUrl: ${ATS_APP_URL}
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - config:/config
+      - cache:/cache
+      - ${MEDIA}:/media:ro
+    ports:
+      - "8096:8096"
+volumes:
+  config:
+  cache:

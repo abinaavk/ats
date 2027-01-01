@@ -1,0 +1,20 @@
+# Stirling PDF, as its makers describe it: https://docs.stirlingpdf.com/Server/Install/Docker/
+services:
+  stirling-pdf:
+    image: stirlingtools/stirling-pdf:latest
+    environment:
+      SECURITY_INITIALLOGIN_USERNAME: ${SECURITY_INITIALLOGIN_USERNAME:-admin}
+      SECURITY_INITIALLOGIN_PASSWORD: ${SECURITY_INITIALLOGIN_PASSWORD:?}
+      TZ: ${ATS_APP_TZ}
+    volumes:
+      - configs:/configs
+      - custom:/customFiles
+      - pipeline:/pipeline
+      - storage:/storage
+    ports:
+      - "8080:8080"
+volumes:
+  configs:
+  custom:
+  pipeline:
+  storage:
