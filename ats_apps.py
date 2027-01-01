@@ -30,7 +30,7 @@ import ats_static
 
 FIELDS = ('app_server', 'build_command', 'start_command', 'static_dir', 'node')
 CARRIED = FIELDS[:4]                           # what goes along to another server, which chooses its own Node.js
-FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app'}      # what an older ATS on another server does not know
+FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app', 'jobs': 'has background workers or scheduled tasks'}      # what an older ATS on another server does not know
 RUNTIMES = ('python', 'node', 'static', 'docker')
 BUILT = ('node', 'static')                     # these are built beside the running version; a Python app has its virtualenv in its folder
 RECORD = '.ats.build.json'                     # in the code folder: what the last build made, so that it is not taken for the app's own data

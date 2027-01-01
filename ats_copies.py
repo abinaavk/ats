@@ -37,6 +37,7 @@ import threading
 import time
 
 import ats_apps
+import ats_background
 import ats_balance
 import ats_databases
 import ats_datamap
@@ -948,6 +949,8 @@ def _settings(a, ask, rec, about):
             a._systemctl('stop', name)
             changed.append(name)
         before.setdefault('services', {})[name] = now
+    for name in rec['names']:
+        ats_background.take(a, name, (about.get('jobs') or {}).get(name) or [])
     for d in about['databases']:
         if (before.get('databases') or {}).get(d['record']['id']) != d:
             with ats_databases._lock(a):
@@ -1165,6 +1168,7 @@ def arrived(a, moving):
 
 
 def _become_primary(a, rec, epoch, **more):
+    ats_background.renew(a, rec['names'])                    # before this server may run any of them
     rec = _set(a, rec['id'], role='primary', epoch=epoch, sync=False, in_step=False, told='known', promoted=False, reseed=False, state='on', error=None, since=time.time(), **more)
     _permit(rec, True)
     if rec['engine']:

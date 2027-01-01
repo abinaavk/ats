@@ -32,7 +32,7 @@ server, so visitors would see their notes or orders appear and disappear. `balan
 looks in the site's database folder:
 
 - `ready`: nothing found that is kept on the server
-- `care`: live connections in memory, background jobs that every copy would run, a sign-in key made at each start, or code ATS cannot read
+- `care`: live connections in memory, background jobs that the app itself starts and every copy would run (those in the Jobs tab run on the main server only), a sign-in key made at each start, or code ATS cannot read
 - `data`: a database file or saved files; move them to a shared database or storage first
 
 It is a search for known patterns, not a proof. Someone who knows the site decides.

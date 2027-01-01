@@ -70,6 +70,7 @@ RUNTIMES = ('python', 'node', 'static', 'docker')
 ACTIONS = ('start', 'stop', 'restart', 'update', 'reinstall_deps', 'rebuild')
 JOB_ACTIONS = ('update', 'reinstall_deps', 'rebuild')
 LOG_SOURCES = ('stdout', 'stderr', 'access', 'error', 'journal')
+JOB_NAME_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')          # a worker or scheduled task of a service; its log is the source "job:NAME"
 BACKUP_SOURCES = ('local', 'gdrive')
 
 RANGES = {
@@ -480,7 +481,7 @@ def _sync(op, args=None, timeout=SYNC_TIMEOUT):
         return _ok(ats_call(op, args, timeout))
     args = args or {}
     name = next((str(args[k]) for k in ('name', 'service', 'domain', 'id', 'filename') if isinstance(args.get(k), (str, int))), 'server')
-    lock = next((lock for start, lock in LOCKS if op.startswith(start)), name if op.startswith(('services.', 'operations.', 'webhook.')) else 'system:' + op.split('.')[0])
+    lock = next((lock for start, lock in LOCKS if op.startswith(start)), name if op.startswith(('services.', 'operations.', 'webhook.', 'background.')) else 'system:' + op.split('.')[0])
     return _ok(run_job(op, name, args, lock))
 
 
@@ -970,12 +971,92 @@ def service_action(name):
     return _sync('services.action', args)
 
 
+def _log_source(source):
+    if source not in LOG_SOURCES and not (isinstance(source, str) and source.startswith('job:') and JOB_NAME_RE.fullmatch(source[4:])):
+        raise ApiError('source must be one of: ' + ', '.join(LOG_SOURCES) + ', or job: and the name of a job')
+    return source
+
+
+# ── workers and scheduled tasks (ATS docs/background.md) ────────────────────
+JOB_KEYS = {'kind', 'command', 'enabled', 'schedule', 'timezone', 'timeout_minutes', 'catch_up'}
+BACKGROUND_ACTIONS = ('start', 'stop', 'restart', 'run', 'cancel', 'pause', 'resume')
+
+
+def _job_name(value):
+    if not isinstance(value, str) or not JOB_NAME_RE.fullmatch(value):
+        raise ApiError('Name the job with small letters, digits and dashes, up to 31')
+    return value
+
+
+def _line(src, key, most):
+    if not isinstance(src[key], str) or len(src[key]) > most or re.search(r'[\x00-\x1f\x7f]', src[key]):
+        raise ApiError(f'{key} must be one line of text')
+    return src[key].strip()
+
+
+def _job_fields(src):
+    out = {}
+    if 'kind' in src:
+        if src['kind'] not in ('worker', 'task'):
+            raise ApiError('kind must be worker or task')
+        out['kind'] = src['kind']
+    for key, most in (('command', 500), ('schedule', 100), ('timezone', 64)):
+        if key in src:
+            out[key] = _line(src, key, most)
+    if 'timeout_minutes' in src:
+        out['timeout_minutes'] = _int(src['timeout_minutes'], 'timeout_minutes', 1, 1440)
+    for key in ('enabled', 'catch_up'):
+        if key in src:
+            if not isinstance(src[key], bool):
+                raise ApiError(f'{key} must be true or false')
+            out[key] = src[key]
+    return out
+
+
+@bp.route('/services/<name>/background', methods=['GET'])
+def background_list(name):
+    return _sync('background.list', {'name': _name(name)})
+
+
+@bp.route('/services/<name>/background', methods=['POST'])
+def background_new(name):
+    name, src = _name(name), _body()
+    _reject_unknown(src, JOB_KEYS | {'job'}, 'job')
+    return _sync('background.save', dict(_job_fields(src), name=name, job=_job_name(src.get('job')), new=True))
+
+
+@bp.route('/services/<name>/background/<job>', methods=['PATCH'])
+def background_edit(name, job):
+    name, src = _name(name), _body()
+    _reject_unknown(src, JOB_KEYS, 'job')
+    return _sync('background.save', dict(_job_fields(src), name=name, job=_job_name(job)))
+
+
+@bp.route('/services/<name>/background/<job>', methods=['DELETE'])
+def background_delete(name, job):
+    return _sync('background.delete', {'name': _name(name), 'job': _job_name(job)})
+
+
+@bp.route('/services/<name>/background/<job>/action', methods=['POST'])
+def background_action(name, job):
+    src = _body()
+    _reject_unknown(src, {'action'}, 'action')
+    if src.get('action') not in BACKGROUND_ACTIONS:
+        raise ApiError('action must be one of: ' + ', '.join(BACKGROUND_ACTIONS))
+    return _sync('background.action', {'name': _name(name), 'job': _job_name(job), 'action': src['action']})
+
+
+@bp.route('/services/<name>/background-times')
+def background_preview(name):
+    """The next times of a schedule, for the form."""
+    given = {'schedule': request.args.get('schedule', ''), 'timezone': request.args.get('timezone', 'UTC')}
+    return _sync('background.preview', dict(name=_name(name), schedule=_line(given, 'schedule', 100), timezone=_line(given, 'timezone', 64)))
+
+
 @bp.route('/services/<name>/logs', methods=['GET'])
 def service_logs(name):
     name = _name(name)
-    source = request.args.get('source', 'stdout')
-    if source not in LOG_SOURCES:
-        raise ApiError('source must be one of: ' + ', '.join(LOG_SOURCES))
+    source = _log_source(request.args.get('source', 'stdout'))
     args = {'name': name, 'source': source, 'lines': _int(request.args.get('lines', '300'), 'lines', 1, 5000)}
     grep = request.args.get('grep', '')
     if len(grep) > 200 or '\x00' in grep:
@@ -988,9 +1069,9 @@ def service_logs(name):
 @bp.route('/services/<name>/logs/clear', methods=['POST'])
 def service_logs_clear(name):
     name = _name(name)
-    source = _body().get('source')
-    if source not in LOG_SOURCES or source == 'journal':
-        raise ApiError('source must be one of: ' + ', '.join(s for s in LOG_SOURCES if s != 'journal'))
+    source = _log_source(_body().get('source'))
+    if source == 'journal':
+        raise ApiError('The journal cannot be cleared')
     return _sync('services.logs.clear', {'name': name, 'source': source})
 
 

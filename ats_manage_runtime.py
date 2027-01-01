@@ -774,6 +774,8 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
                 rebuilt = True
                 step(a, 'build' if s.get('runtime') == 'docker' else 'deps', lambda: dependencies(a, s, recreate=reinstall))
             node_unit = ats_apps.adopt(a, was, s)
+            import ats_background
+            ats_background.wait(a, name)
             say('Restarting the service...')
             def health():
                 if not a.health_check_deployment(name, s['port']):
@@ -1334,6 +1336,11 @@ def delete(a, args):
             if problem: raise a.ServiceOpError(problem)
             if a.check_systemd_active(name): raise a.ServiceOpError(name + ' is still running after the stop request; nothing else was deleted')
         step(a, 'stop', stop)
+
+        def jobs():
+            import ats_background
+            ats_background.forget(a, name)
+        jobs()
 
         def disable():
             problem = tolerant(['systemctl', 'disable', name], 'Disabling ' + name)

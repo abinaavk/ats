@@ -36,6 +36,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import ats_apps
+import ats_background
 import ats_balance
 import ats_databases
 import ats_datamap
@@ -151,7 +152,7 @@ def awake(*names):
         AWAKE.names = before
 
 
-READS = {'services.get', 'services.list', 'services.logs', 'services.logs.clear', 'services.resources', 'services.status_text', 'operations.get', 'backups.list', 'backups.read',
+READS = {'background.list', 'services.get', 'services.list', 'services.logs', 'services.logs.clear', 'services.resources', 'services.status_text', 'operations.get', 'backups.list', 'backups.read',
          'backups.verify', 'balance.status', 'databases.list', 'databases.backups', 'databases.backup.read', 'databases.where', 'repo.inspect', 'webhook.get', 'log.read'}
 
 
@@ -338,7 +339,7 @@ def describe(a, names, copy=False):
                 extensions = [r[0] for r in c.query("SELECT extname::text FROM pg_extension WHERE extname <> 'plpgsql'").rows]
             out.append({'record': d, 'secrets': held, 'verifiers': {k: v for k, v in verifiers.items() if v}, 'extensions': extensions, 'size': ats_databases.size_of(a, d)})
     engine = dict(ats_databases._main(a), **next((e for e in (ats_copies.engine_of(a, x) for x in databases) if e), {}))
-    return {'services': services, 'databases': out, 'engine': {'version': engine.get('version'), 'port': engine.get('port'), 'host': engine.get('host')}}
+    return {'services': services, 'jobs': {x: ats_background.carried(a, x) for x in names}, 'databases': out, 'engine': {'version': engine.get('version'), 'port': engine.get('port'), 'host': engine.get('host')}}
 
 
 # ── the server the services are on ──────────────────────────────────────────
@@ -499,7 +500,7 @@ def ask(a, args):
         return dict(_public(rec), final=rec.get('final'), work=_work(a, rec), dumps={k: {x: v[x] for x in ('size', 'sha256')} for k, v in (rec.get('dumps') or {}).items()})
     if what == 'describe':
         for name in rec['names']:
-            missing = ats_apps.features(runtime.row(a, name)) - set(args.get('features') or ())
+            missing = (ats_apps.features(runtime.row(a, name)) | ats_background.features(a, name)) - set(args.get('features') or ())
             if missing:                                                       # it would come up there without its build, or not at all
                 raise MoveError(f"{name} {' and '.join(sorted(ats_apps.FEATURES[x] for x in missing))}. The ATS on the other server is too old for that. Update it there first.", 'conflict')
         return describe(a, rec['names'], copy=bool(rec.get('copy')))
@@ -1246,6 +1247,8 @@ def take(a, args, send=None):
                 for service, old in zip(about['services'], before['services']):
                     if service != old:                                         # a push or a changed setting since the first look
                         _take_service(a, ask, rec, about, service)
+                for name in names:                                             # as they are now that the other server has stopped running them
+                    ats_background.take(a, name, (about.get('jobs') or {}).get(name) or [])
 
                 def last():
                     for name in names:

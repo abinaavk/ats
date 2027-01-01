@@ -100,7 +100,7 @@ class WritingTests(Base):
     def test_every_operation_that_changes_something_is_kept(self):
         """READS must hold only operations that look: anything else missing from the log would be a silent change."""
         for op in log.READS - {'operations.collect'}:
-            self.assertRegex(op, r'(list|get|check|read|suggest|status|status_text|logs|inspect|info|dependencies|backups|where|resources|local_state|settings|export|heads)$')
+            self.assertRegex(op, r'(list|get|check|read|suggest|status|status_text|logs|inspect|info|dependencies|backups|where|resources|local_state|settings|export|heads|preview)$')
 
     def test_a_broken_log_never_stops_the_work(self):
         self.app.ATS_HOME = os.path.join(self.tmp.name, 'missing', 'folder')

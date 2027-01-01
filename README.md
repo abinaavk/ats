@@ -108,6 +108,8 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
   Configuration. An app's own `gunicorn.conf.py` is used when it has one.
 - Next.js, Vite and other apps with a build, plain HTML sites and FastAPI: see [docs/app-types.md](docs/app-types.md). A new version is built
   beside the running one, so a build that fails changes nothing.
+- A service can have workers (programs that always run beside it) and scheduled tasks: see [docs/background.md](docs/background.md). They follow
+  the site when it moves, and never run on two servers at once.
 - A push that arrives while the service is being updated, or while its server is offline, waits (up to an hour) and then runs.
 - Cloudflare sync repairs current service routes and preserves unrelated routes
   and catch-all rules. Unowned routes require manual review rather than automatic

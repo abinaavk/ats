@@ -85,7 +85,10 @@ def pid(n):
         fields = open('/proc/%%s/stat' %% p).read().rsplit(')', 1)[1].split()
         return int(p) if fields[19] == began and fields[0] != 'Z' else None
     except (OSError, ValueError, IndexError): return None
+def wants(n): return [os.path.basename(p).removesuffix('.service') for p in glob.glob(units + '/' + n + '.service.wants/*')]
 def stop(n):
+    for bound in glob.glob(units + '/' + n + '.*.service'):       # the workers of a site are bound to it (ats_background.py)
+        if 'BindsTo=' + n + '.service' in open(bound).read(): stop(os.path.basename(bound).removesuffix('.service'))
     p = pid(n)
     if p:
         os.killpg(p, signal.SIGINT if n.startswith('ats-postgres') else signal.SIGTERM)
@@ -114,6 +117,9 @@ def start(n):
     command, cwd = get('ExecStart')[0].split(), (get('WorkingDirectory') or ['/'])[0]
     if n == 'ats-link': command = ['runuser', '-u', 'nobody', '--', sys.executable] + command[2:]
     elif n.startswith('ats-postgres'): command = ['runuser', '-u', 'postgres', '--'] + command
+    elif '.' in n:                                                # a worker or a task, with what its unit does when it ends
+        after = ''.join(x.removeprefix('+').replace('$$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS', '$([ $? = 0 ] && echo success || echo exit-code) exited $c') for x in get('ExecStopPost'))
+        command = ['sh', '-c', '%%s >> %%s 2>&1; c=$?; (exit $c); %%s' %% (get('ExecStart')[0], get('StandardOutput')[0].removeprefix('append:'), after.removeprefix("/bin/sh -c '").removesuffix("'") or 'true')]
     elif 'cloudflared' in n: command = ['sleep', '1000000']
     else: command = ['python3', 'server.py']
     log = open(state + '/' + n + '.log', 'ab')
@@ -124,12 +130,20 @@ def enabled(n, on):
     if on: open(path, 'w').close()
     elif os.path.exists(path): os.unlink(path)
 if verb == 'is-active': print('active' if pid(names[0]) else 'inactive'); sys.exit(0 if pid(names[0]) else 3)
+if verb == 'show' and '--property=Id' in ' '.join(sys.argv):
+    print('\\n\\n'.join('Id=%%s\\nActiveState=%%s\\nExecMainStatus=0\\nNRestarts=0\\nMemoryCurrent=1048576' %% (n, 'active' if pid(n.removesuffix('.service')) else 'inactive') for n in names)); sys.exit()
 if verb == 'show': print('ActiveState=' + ('active' if pid(names[0]) else 'inactive')); sys.exit()
 for n in names:
     n = n.removesuffix('.service')
-    if verb in ('enable', 'disable'): enabled(n, verb == 'enable')
+    if verb in ('enable', 'disable') and '.' in n:
+        link = units + '/' + n.split('.')[0] + '.service.wants/' + n + '.service'
+        if verb == 'enable': os.makedirs(os.path.dirname(link), exist_ok=True); os.path.islink(link) or os.symlink(units + '/' + n + '.service', link)
+        elif os.path.islink(link): os.unlink(link)
+    elif verb in ('enable', 'disable'): enabled(n, verb == 'enable')
     if verb in ('stop', 'restart') or (verb == 'disable' and now): stop(n)
-    if verb in ('start', 'restart') or (verb == 'enable' and now): start(n)
+    if verb in ('start', 'restart') or (verb == 'enable' and now):
+        start(n)
+        for w in wants(n) if pid(n) else (): start(w)
 '''
 
 DAEMON = '''
@@ -138,7 +152,7 @@ sys.path.insert(0, %(root)r)
 spec = importlib.util.spec_from_file_location('ats_daemon_app', %(fixture)r)
 app = importlib.util.module_from_spec(spec); sys.modules['ats_daemon_app'] = app; spec.loader.exec_module(app)
 import threading
-import ats_agent, ats_balance, ats_cluster, ats_copies, ats_move, ats_remote
+import ats_agent, ats_background, ats_balance, ats_cluster, ats_copies, ats_move, ats_remote
 if %(real)r:                                                  # answers a real Monitor, as the daemon does
     ats_remote.OPS_DB, ats_remote.LOG_APP = app.DB_FILE, app
     ats_agent.start(ats_cluster.Store())
@@ -153,6 +167,7 @@ def line(app, kept=[]):                                       # as ats_copies.wo
         server = ats_copies.serve(app)
         if server: kept[:] = [server]
 threading.Thread(target=again, args=(.3, line), daemon=True).start()
+threading.Thread(target=again, args=(.3, ats_background.tick), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.rounds), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.tick), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.keep_out), daemon=True).start()
@@ -276,7 +291,7 @@ LOGROTATE_DIR = {str(self.root / "rotate")!r}
 SYSTEM_UNIT_DIRS = ({str(self.root / "lib")!r},)
 SYSV_INIT_DIR = {str(self.root / "init.d")!r}
 RESTART_SETTLE_SECONDS = .2
-import ats_api, ats_copies, ats_databases, ats_move
+import ats_api, ats_background, ats_copies, ats_databases, ats_move
 ats_databases.FIRST_PORT = {ports}
 ats_copies.FIRST_PORT, ats_copies.LINK_PORT, ats_copies.LINK_USER = {ports + 2}, {self.link_port}, 'nobody'
 ats_copies.private_addresses = lambda: ['127.0.0.1']
@@ -294,7 +309,7 @@ ats_databases.GATE_USER = 'nogroup'
                     'FAKE_STATE': str(self.state), 'ATS_RUN_DIR': str(self.state / 'run'), 'PATH': f'{self.root / "bin"}:{os.environ["PATH"]}',
                     'ATS_CLOUDFLARE_API': world.cf.url, 'ATS_TUNNEL_DIR': str(self.root / 'cloudflared'), 'ATS_CLOUDFLARED_BIN': str(self.root / 'bin/cloudflared'),
                     'ATS_DB_SOCKET_DIR': str(self.root / 'socket'), 'ATS_DB_GATE_DIR': str(self.root / 'gate'), 'ATS_DB_STATE': str(self.root / 'gate-state/gateway.json'),
-                    'ATS_COPIES_RUN': str(self.root / 'run-copies'), 'ATS_LINK_RUN': str(self.root / 'run-link'), 'ATS_LINK_DIR': str(self.root / 'link'), 'ATS_LINK_LIB': str(self.root / 'link-lib'),
+                    'ATS_COPIES_RUN': str(self.root / 'run-copies'), 'ATS_JOBS_RUN': str(self.root / 'run-jobs'), 'ATS_LINK_RUN': str(self.root / 'run-link'), 'ATS_LINK_DIR': str(self.root / 'link'), 'ATS_LINK_LIB': str(self.root / 'link-lib'),
                     'ATS_AGENT_ALLOW_HTTP': '1', 'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': f'url.{world.origin}.insteadOf', 'GIT_CONFIG_VALUE_0': REPO,
                     'GIT_CONFIG_KEY_1': 'safe.directory', 'GIT_CONFIG_VALUE_1': '*', 'NO_PROXY': '*', 'no_proxy': '*'}
         store = ats_cluster.Store(self.env['ATS_CLUSTER_DB'])
@@ -349,7 +364,7 @@ ats_databases.GATE_USER = 'nogroup'
         for path in self.root.glob('storage/ats-postgres/*/postmaster.pid'):
             path.unlink()                                     # a fresh boot has other process numbers; PostgreSQL would see that itself
         import shutil
-        for folder in (*self.root.glob('socket*'), self.root / 'run-copies', self.root / 'run-link'):
+        for folder in (*self.root.glob('socket*'), self.root / 'run-copies', self.root / 'run-link', self.root / 'run-jobs'):
             shutil.rmtree(folder, ignore_errors=True)         # /run is empty after a boot
         self.jobs = []
 
@@ -525,7 +540,9 @@ class World:
         self.machines[name].api('cloudflare.accounts.add', {'token': token(name)})
         return self.machines[name]
 
-    def push(self, version):
+    def push(self, version, files=()):
+        for name, text in dict(files).items():
+            (self.origin / name).write_text(text)
         (self.origin / 'package.json').write_text('{}')
         (self.origin / 'server.py').write_text(SERVER.replace('VERSION = 1', f'VERSION = {version}'))
         git(self.origin, 'add', '-A')
