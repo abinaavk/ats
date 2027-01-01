@@ -149,8 +149,9 @@ def plan(a, args):
     import ats_background
     jobs = [j['name'] for j in ats_background.jobs(a, s['name'])]
     problems, notes = [], [elsewhere] if elsewhere else []
-    if _asleep(a, s['name']):
-        problems.append(f"{s['name']} was moved to another server. Make the test copy there.")
+    elsewhere_now = _asleep(a, s['name'])
+    if elsewhere_now:
+        problems.append(elsewhere_now)
     if len(copies(a, s['name'])) >= MOST:
         problems.append(f"{s['name']} has {MOST} test copies, which is the most. Delete one first.")
     if s['runtime'] in ats_apps.CONTAINERS and any(True for _ in linked) and not _web_address(a):
@@ -169,8 +170,10 @@ def plan(a, args):
 
 
 def _asleep(a, name):
+    """Why a site that runs on another server cannot be tried here, or None."""
     import ats_move
-    return ats_move.asleep(a, name)
+    rec = ats_move.asleep(a, name)
+    return ats_move.why(rec, name) if rec else None
 
 
 def _web_address(a):
@@ -437,8 +440,12 @@ def tick(a):
             try:
                 gone = not a.db.query('SELECT 1 FROM services WHERE name=?', (rec['parent'],), fetch_one=True)
                 if time.time() >= rec['expires'] or gone or rec['state'] == 'making' and time.time() - rec['created'] > 7200:
-                    with ats_oplog.operation(a, 'preview.expired', name, actor=ats_oplog.SCHEDULE):
-                        remove(a, name)
+                    try:
+                        with ats_oplog.operation(a, 'preview.expired', name, actor=ats_oplog.SCHEDULE):
+                            remove(a, name)
+                    except a.ServiceOpError as error:
+                        _set(a, name, problem=f'It could not be deleted: {error}'[:1000])
+                        raise
                 elif rec['state'] == 'ready' and time.time() - rec['checked'] > FOLLOW:
                     s = dict(runtime.row(a, name))
                     _set(a, name, checked=time.time())

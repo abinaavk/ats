@@ -152,7 +152,7 @@ sys.path.insert(0, %(root)r)
 spec = importlib.util.spec_from_file_location('ats_daemon_app', %(fixture)r)
 app = importlib.util.module_from_spec(spec); sys.modules['ats_daemon_app'] = app; spec.loader.exec_module(app)
 import threading
-import ats_agent, ats_background, ats_balance, ats_cluster, ats_copies, ats_move, ats_remote
+import ats_agent, ats_background, ats_balance, ats_cluster, ats_copies, ats_move, ats_previews, ats_remote
 if %(real)r:                                                  # answers a real Monitor, as the daemon does
     ats_remote.OPS_DB, ats_remote.LOG_APP = app.DB_FILE, app
     ats_agent.start(ats_cluster.Store())
@@ -169,6 +169,7 @@ def line(app, kept=[]):                                       # as ats_copies.wo
 threading.Thread(target=again, args=(.3, line), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_background.tick), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.rounds), daemon=True).start()
+threading.Thread(target=again, args=(.5, ats_previews.tick), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.tick), daemon=True).start()
 threading.Thread(target=again, args=(.3, ats_copies.keep_out), daemon=True).start()
 def judged():
@@ -539,6 +540,18 @@ class World:
         self.cf.add_token(token(name), self.cf.accounts)
         self.machines[name].api('cloudflare.accounts.add', {'token': token(name)})
         return self.machines[name]
+
+    def branch(self, name, version, files=(), new=True, amend=False):
+        """A commit on another branch of the repository; the live one stays checked out."""
+        git(self.origin, 'checkout', '-q', *(['-b'] if new else []), name)
+        try:
+            self.push(version, files)
+            if amend:                                             # one commit in place of two: the branch was rewritten
+                git(self.origin, 'reset', '-q', '--soft', 'main')
+                git(self.origin, 'commit', '-q', '-m', f'v{version} again')
+            return git(self.origin, 'rev-parse', 'HEAD')
+        finally:
+            git(self.origin, 'checkout', '-q', 'main')
 
     def push(self, version, files=()):
         for name, text in dict(files).items():

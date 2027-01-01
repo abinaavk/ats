@@ -645,6 +645,10 @@ def _policy():
     declare(m + 'service_redeploy', _redeploy)
     declare(m + 'service_build', service('deploy'))
     declare(m + 'service_rollback', service('deploy'))
+    for endpoint in ('previews_list', 'previews_plan', 'preview_logs'):
+        declare(m + endpoint, service('read'))
+    for endpoint in ('preview_new', 'preview_update', 'preview_extend', 'preview_delete'):      # it runs code of the repository with the service's variables
+        declare(m + endpoint, service('deploy'))
     declare(m + 'background_list', service('read'))
     declare(m + 'background_preview', service('read'))
     declare(m + 'background_new', service('deploy'))                    # it decides which program runs

@@ -111,6 +111,8 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
   beside the running one, so a build that fails changes nothing.
 - An app of several containers with a Compose file runs as one service, with its database and files in the backups: see
   [docs/compose.md](docs/compose.md).
+- A branch or pull request can be tried at an address of its own, with a copy of the data, before it goes live: see
+  [docs/test-copies.md](docs/test-copies.md).
 - A service can have workers (programs that always run beside it) and scheduled tasks: see [docs/background.md](docs/background.md). They follow
   the site when it moves, and never run on two servers at once.
 - A push that arrives while the service is being updated, or while its server is offline, waits (up to an hour) and then runs.

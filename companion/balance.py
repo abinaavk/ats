@@ -614,7 +614,7 @@ def services():
     server = _store().server(request.args.get('server'))
     listed = _call(server, 'GET', '/api/manage/services').get('services') or []
     return jsonify(ok=True, data={'services': [{'name': s['name'], 'domain': s.get('domain')} for s in listed
-                                               if isinstance(s, dict) and SERVICE_RE.fullmatch(str(s.get('name', '')))]})
+                                               if isinstance(s, dict) and not s.get('test_copy_of') and SERVICE_RE.fullmatch(str(s.get('name', '')))]})
 
 
 def _look(server, service):

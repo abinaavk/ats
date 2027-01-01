@@ -155,7 +155,8 @@ def _call(server, method, path, body=None, timeout=None):
 
 def _services(server):
     data = _call(server, 'GET', '/api/manage/services')
-    return [s for s in data.get('services') or [] if isinstance(s, dict) and SERVICE_RE.fullmatch(str(s.get('name', ''))) and s.get('name') != '*']
+    return [s for s in data.get('services') or [] if isinstance(s, dict) and SERVICE_RE.fullmatch(str(s.get('name', ''))) and s.get('name') != '*'
+            and not s.get('test_copy_of')]                 # a test copy holds the live site's data, which is backed up
 
 
 def _data(server):
