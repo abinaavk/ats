@@ -6,10 +6,12 @@ import copy
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -18,6 +20,7 @@ import test_findings as base
 import ats_compose as compose
 import ats_inspect
 import ats_manage_runtime as runtime
+import ats_restore_test
 
 REAL = (Path(__file__).parent / 'compose_config.json').read_text()
 FILE = '''services:
@@ -243,6 +246,45 @@ class Services(base.AppTestCase):
         for bad in (['../x', 0, 0, 0o644], ['/etc/passwd', 0, 0, 0o644], ['volumes', 'a', 0, 0o644], ['volumes', 1, -1, 0o644]):
             with self.assertRaisesRegex(ValueError, 'Invalid owner'):
                 compose.own(self.app, 'shop', lambda what, **k: {'owners': [bad], 'more': False})
+
+    def test_what_a_container_left_in_its_volume_is_not_followed(self):
+        outside, folder = Path(self.env.root, 'outside'), Path(self.env.root, 'unpacked')
+        for path in (outside, folder / 'volumes'):
+            path.mkdir(parents=True)
+        (outside / 'mine').write_text('mine')
+        (folder / 'volumes/a').write_text('a')
+        os.symlink(outside, folder / 'volumes/folder')
+        os.symlink(outside / 'mine', folder / 'volumes/file')
+        os.symlink('/nowhere', folder / 'volumes/broken')
+        os.mkfifo(folder / 'volumes/pipe')
+        self.assertEqual(list(ats_restore_test._only_files(str(folder))), ['volumes/a'])
+        self.assertEqual((os.listdir(folder / 'volumes'), (outside / 'mine').read_text()), (['a'], 'mine'))
+
+    def test_a_test_restore_opens_the_archive(self):
+        self.render({})
+        folder = self.data / 'volumes/data'
+        with sqlite3.connect(folder / 'app.db') as db:
+            db.execute('CREATE TABLE notes(n)')
+            db.executemany('INSERT INTO notes VALUES (?)', [(n,) for n in range(7)])
+        db.close()
+        (folder / 'private').write_text('x')
+        os.chmod(folder / 'private', 0o600)
+        os.symlink('private', folder / 'link')
+        os.mkfifo(folder / 'pipe')
+        backup = lambda: self.app.create_local_backup(self.row(), retain_legacy=False)
+        self.assertTrue(backup())
+        tested = lambda: ats_restore_test.test_service(self.app, self.row(), ats_restore_test.newest(self.app, self.row()))
+        with mock.patch.object(ats_restore_test, '_left_out', wraps=ats_restore_test._left_out) as left:
+            result = tested()
+        self.assertEqual(left.call_args[0][2], {'volumes/data/app.db', 'volumes/data/private'})
+        self.assertEqual((result['state'], result['message']), ('passed', '1 database with 1 table and 7 rows, and 1 other file came back'))
+        path = folder / 'app.db'
+        raw = bytearray(path.read_bytes())
+        raw[5000:] = b'\xff' * (len(raw) - 5000)
+        path.write_bytes(raw)
+        time.sleep(1.1)                                                                            # a backup's name has the second it was made
+        self.assertTrue(backup())
+        self.assertEqual(tested()['state'], 'failed')
 
     def test_settings_are_checked(self):
         good = dict(runtime='compose', compose_file='deploy/prod.yml', compose_service='web')
