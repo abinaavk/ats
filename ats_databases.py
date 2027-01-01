@@ -46,7 +46,7 @@ FIRST_PORT, FIRST_GATE_PORT = 5433, 5480
 LIMITS = {'seconds': (1, 60, 10), 'rows': (1, 10000, 1000)}
 KEEP_NIGHTLY, KEEP_BEFORE_RESTORE, KEEP_SCHEDULED = 7, 3, 3
 OPS = {'databases.' + x for x in ('list', 'setup', 'engine', 'create', 'rename', 'secret', 'limits', 'host', 'public', 'link', 'unlink', 'used_by',
-                                  'backups', 'backup', 'backup.read', 'backup.delete', 'backup.test', 'backup.fetch', 'restore', 'revive', 'delete', 'where', 'where.set')}
+                                  'backups', 'backup', 'backup.read', 'backup.delete', 'backup.test', 'backup.fetch', 'restore', 'revive', 'delete', 'where', 'where.set', 'rewind', 'rewind.set')}
 
 
 ON = threading.local()             # .engine: the PostgreSQL that this thread means, when it is not the ordinary one
@@ -304,6 +304,7 @@ password_encryption = 'scram-sha-256'
 idle_in_transaction_session_timeout = '10min'
 wal_level = replica                     # a copy on a second server can be added later without a restart of the design
 max_wal_size = 512MB
+max_slot_wal_keep_size = 2GB             # a receiver of the changes that is gone (ats_rewind.py) never fills the disk
 logging_collector = off                 # systemd's journal keeps the log
 log_min_error_statement = panic         # never the SQL of a failed statement: it can hold people's data
 log_parameter_max_length_on_error = 0
@@ -318,10 +319,14 @@ local all ats_admin peer map=ats
 local all +ats_maintenance scram-sha-256
 local samerole all scram-sha-256
 local replication ats_copy scram-sha-256
+local replication ats_archive peer map=ats
 host  all ats_admin all reject
 host  samerole all 127.0.0.1/32 scram-sha-256
 host  samerole all ::1/128 scram-sha-256
 """
+
+
+IDENT = f'ats root ats_admin\nats {OS_USER} ats_admin\nats {OS_USER} ats_archive\n'      # ats_archive: receives the changes for ats_rewind.py, as PostgreSQL's own user
 
 
 def _postgres_unit(a, e):
@@ -452,7 +457,7 @@ def initdb(e):
 
 def write_config(e, more=None):
     """ATS's files in an instance's folder."""
-    for leaf, text in {'ats.conf': _config_text(e), 'pg_hba.conf': HBA, 'pg_ident.conf': f'ats root ats_admin\nats {OS_USER} ats_admin\n', **(more or {})}.items():
+    for leaf, text in {'ats.conf': _config_text(e), 'pg_hba.conf': HBA, 'pg_ident.conf': IDENT, **(more or {})}.items():
         path = os.path.join(e['data'], leaf)
         runtime.atomic(path, text)
         shutil.chown(path, user=OS_USER, group=OS_USER)
@@ -1401,10 +1406,11 @@ def view(a, d, sizes=None, last=None):
 def listing(a, args=None):
     """Everything the Databases page shows. Works, and says so, while PostgreSQL is stopped or not set up."""
     import ats_datamap
+    import ats_rewind
     e = engine(a)
     state = {'ready': bool(e.get('port')), 'running': False, 'version': None, 'error': None, 'installed': bool(bindir()), 'can_install': bool(runtime.package_manager()),
              'port': e.get('port'), 'data': e.get('data'), 'host': e.get('host'), 'tunnel': e.get('tunnel'), 'suggested_host': 'database.' + a.MAIN_DOMAIN,
-             'gateway': False, 'drive': not a.drive_problem()}
+             'gateway': False, 'drive': not a.drive_problem(), 'rewind': ats_rewind.status(a)}
     sizes = {}
     if state['ready']:
         try:
@@ -1421,7 +1427,7 @@ def listing(a, args=None):
             with contextlib.suppress(DatabaseError, pg.PgError, pg.PgTimeout, pg.PgUnavailable), on(own), admin(a, timeout=5) as c:
                 sizes.update(c.query("SELECT datname::text, pg_database_size(oid) FROM pg_database WHERE datname LIKE '%\\_____'").rows)
         state['gateway'] = bool(_rows(a, 'SELECT 1 FROM managed_databases WHERE public=1')) and bool(a.check_systemd_active(GATEWAY))
-    return {'engine': state, 'databases': [view(a, d, sizes) for d in _rows(a, 'SELECT * FROM managed_databases ORDER BY name')],
+    return {'engine': state, 'databases': [dict(view(a, d, sizes), rewind=ats_rewind.windows_of(a, d) if state['rewind']['on'] else []) for d in _rows(a, 'SELECT * FROM managed_databases ORDER BY name')],
             'services': ats_datamap.overview(a, refresh=bool((args or {}).get('refresh')))}
 
 
@@ -1452,12 +1458,16 @@ def upkeep(a):
 
 async def worker(a):
     import asyncio
-    while True:
-        try:
-            await asyncio.to_thread(upkeep, a)
-        except Exception:
-            a.logger.exception('Database upkeep failed')
-        await asyncio.sleep(600)
+    import ats_rewind
+
+    async def look():
+        while True:
+            try:
+                await asyncio.to_thread(upkeep, a)
+            except Exception:
+                a.logger.exception('Database upkeep failed')
+            await asyncio.sleep(600)
+    await asyncio.gather(look(), ats_rewind.worker(a))
 
 
 def tunnel_user(a):
@@ -1472,9 +1482,11 @@ def run(a, op, args):
     import ats_datamap
     import ats_offsite
     import ats_restore_test
+    import ats_rewind
     simple = {'databases.list': listing, 'databases.backups': backups, 'databases.backup.read': backup_read, 'databases.setup': setup,
               'databases.backup.test': ats_restore_test.verify_database, 'databases.backup.fetch': ats_offsite.fetch_database,
-              'databases.where': ats_datamap.get, 'databases.where.set': ats_datamap.set_where}
+              'databases.where': ats_datamap.get, 'databases.where.set': ats_datamap.set_where,
+              'databases.rewind': ats_rewind.rewind, 'databases.rewind.set': ats_rewind.set_settings}
     locked = {'databases.engine': engine_action, 'databases.create': create, 'databases.rename': rename, 'databases.secret': change_secret,
               'databases.limits': set_limits, 'databases.host': set_host, 'databases.public': set_public, 'databases.link': link, 'databases.unlink': unlink,
               'databases.used_by': set_used_by, 'databases.backup': backup, 'databases.backup.delete': backup_delete, 'databases.restore': restore,

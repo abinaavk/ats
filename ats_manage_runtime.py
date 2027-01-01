@@ -145,6 +145,7 @@ STEP_TITLES = {
     'validate': 'Validating the config', 'write': 'Writing the config', 'restart': 'Restarting', 'checkout': 'Checking out the commit',
     'recover': 'Restoring the previous code', 'prepare': 'Updating package lists', 'install': 'Installing packages', 'enable': 'Starting the service',
     'access': 'Granting access', 'verify': 'Verifying', 'fetch_backup': 'Getting the backup from the Monitor', 'restore_test': 'Restoring it in a place of its own and opening what is in it',
+    'rewind_set': 'Keeping the history of the databases', 'rewind_replay': 'Going back to that moment, in a place of its own', 'rewind_take': 'Taking the database out of it',
     'move_tunnel': 'Preparing the address on the old server', 'move_copy': 'Copying the files while the site runs', 'move_databases': 'Copying the databases while they run',
     'move_hold': 'Stopping the service on the old server', 'move_last': 'Copying what changed since', 'move_check': 'Starting it on this server and checking it',
     'move_release': 'Taking over from the old server', 'copy_engine': 'Giving the databases a PostgreSQL of their own', 'copy_round': 'Copying the last changes while the site runs',
