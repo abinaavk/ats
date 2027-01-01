@@ -166,6 +166,46 @@ class RealGitUpdateTests(base.AppTestCase):
         self.assertEqual((self.dir / 'app.py').read_text(), 'dev-2 fixed\n')
         self.assertEqual(git(self.dir, 'branch', '--show-current'), 'dev')
 
+    def deliver(self, commit):
+        import ats_manage_runtime
+        return ats_manage_runtime.run(self.app, 'webhook.deliver', {'name': 'svc', 'delivery': 'd' + commit[:8], 'commit': commit, 'exact': True})
+
+    def head(self, where=None):
+        return git(where or self.origin, 'rev-parse', 'HEAD')
+
+    def test_a_push_whose_checks_passed_brings_that_commit_and_not_the_ones_after_it(self):
+        self.commit('2\n')
+        checked = self.head()
+        self.commit('3 not checked yet\n')
+        self.assertTrue(self.deliver(checked)['updated'])
+        self.assertEqual((self.head(self.dir), (self.dir / 'app.py').read_text()), (checked, '2\n'))
+        newest = self.head()
+        self.assertTrue(self.deliver(newest)['updated'])
+        self.assertFalse(self.deliver(checked)['updated'])                         # its checks ended late: what runs is newer already
+        self.assertEqual((self.head(self.dir), self.restarts()), (newest, 2))
+        self.assertEqual(self.app.list_webhook_events('svc', 5)[0]['result'], 'updated')
+
+    def test_a_checked_commit_that_was_taken_off_the_branch_is_not_deployed(self):
+        running = self.head()
+        self.commit('2\n')
+        gone = self.head()
+        git(self.origin, 'reset', '-q', '--hard', running)
+        self.commit('2 again\n')
+        with self.assertRaisesRegex(self.app.ServiceOpError, 'not on main any more'):
+            self.deliver(gone)
+        self.assertEqual((self.head(self.dir), self.restarts()), (running, 0))
+
+    def test_a_checked_commit_reaches_a_service_that_was_rolled_back(self):
+        old = self.head()
+        self.commit('2\n')
+        self.deliver(self.head())
+        git(self.dir, 'checkout', '-q', '--detach', old)                          # what a rollback leaves
+        self.commit('3\n')
+        checked = self.head()
+        self.commit('4\n')
+        self.assertTrue(self.deliver(checked)['updated'])
+        self.assertEqual((self.head(self.dir), git(self.dir, 'branch', '--show-current')), (checked, 'main'))
+
     def test_a_failed_update_that_never_moved_the_code_restores_nothing(self):
         before = git(self.dir, 'rev-parse', 'HEAD')
         git(self.dir, 'remote', 'set-url', 'origin', str(Path(self.tmp.name) / 'gone'))

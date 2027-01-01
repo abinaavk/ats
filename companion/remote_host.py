@@ -142,6 +142,8 @@ def deliver(host, value, path, method, arguments):
     args = {'name': name, 'delivery': delivery}
     if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40,64}', commit):
         args['commit'] = commit
+        if value.get('exact') is True:
+            args['exact'] = True            # the checks of this commit passed, not of what was pushed after it
     if isinstance(ref, str) and len(ref) <= 200:
         args['ref'] = ref
     store = cluster_support.Store()

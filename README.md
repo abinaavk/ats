@@ -108,6 +108,8 @@ Version visibility and one-click update, one-time pairing codes, key rotation, a
   that belong to the repository are replaced and saved as a patch in `logs/`.
 - Python services run `app:app` with gunicorn unless you name another entry point (`module:object`) when deploying or in
   Configuration. An app's own `gunicorn.conf.py` is used when it has one.
+- A push whose checks at GitHub the Monitor waited for (`webhook.deliver` with `exact`) brings exactly the checked commit, not what was
+  pushed after it, and never an older one than what runs.
 - A push that arrives while the service is being updated, or while its server is offline, waits (up to an hour) and then runs.
 - Cloudflare sync repairs current service routes and preserves unrelated routes
   and catch-all rules. Unowned routes require manual review rather than automatic
