@@ -766,6 +766,7 @@ class DatabaseManager:
             ("entrypoint", "TEXT"),                      # Python: the module:object gunicorn loads; NULL: app:app
             ("app_server", "TEXT"), ("build_command", "TEXT"), ("start_command", "TEXT"), ("static_dir", "TEXT"), ("node", "TEXT"),   # ats_apps.py; all NULL: as before
             ("compose_file", "TEXT"), ("compose_service", "TEXT"),      # ats_compose.py
+            ("private", "TEXT"),                         # who may sign in to a private site (ats_gate.py); NULL: everybody can open it
         ):
             if col in existing_cols:
                 continue
@@ -1514,7 +1515,8 @@ class CloudflareManager:
         target = self.route_for(domain)
         if target is None:
             return
-        if port is not None and target in (f'http://localhost:{port}', f'http://127.0.0.1:{port}'):
+        import ats_gate
+        if port is not None and (target in (f'http://localhost:{port}', f'http://127.0.0.1:{port}') or ats_gate.leads_here(sys.modules[__name__], target)):
             return
         raise ValueError(f"{domain} is already routed by the Cloudflare tunnel (to {target or 'an unnamed service'}). "
                          "Remove that route from the tunnel config first, or use another domain.")
@@ -1570,7 +1572,10 @@ class CloudflareManager:
 
     def add_route(self, domain: str, port: int, dns: bool = True, move: bool = False):
         """Add the tunnel route and, when a Cloudflare token is stored, its DNS record.
-        Returns the DNS outcome ('created', ...) or None. If DNS fails the route change is rolled back and the error raised."""
+        Returns the DNS outcome ('created', ...) or None. If DNS fails the route change is rolled back and the error raised.
+        A private site's rule leads to the sign-in in front of it, whoever asks (ats_gate.py)."""
+        import ats_gate
+        port = ats_gate.target(sys.modules[__name__], domain, port)
         with self.locked():
             try:
                 previous = self._change(lambda ingress: self._set_rule(ingress, domain, port))
@@ -1590,6 +1595,8 @@ class CloudflareManager:
 
     def set_routes(self, wanted: Dict[str, int]) -> bool:
         """Add or correct several routes with one restart of the tunnel (each one takes about ten seconds)."""
+        import ats_gate
+        wanted = {domain: ats_gate.target(sys.modules[__name__], domain, port) for domain, port in wanted.items()}
         def change(ingress):
             return any([self._set_rule(ingress, domain, port) for domain, port in wanted.items()])
         with self.locked():
@@ -7427,6 +7434,7 @@ async def run_daemon():
         import ats_soon
         import ats_patches
         _daemon_task(ats_patches.worker(sys.modules[__name__]))       # which Linux updates wait on this server
+        _daemon_task(ats_gate.worker(sys.modules[__name__]))       # the sign-in in front of private sites
         _daemon_task(ats_soon.worker(sys.modules[__name__]))          # what visitors see while a site is down
         _daemon_task(ats_docker.worker(sys.modules[__name__]))        # old images and build cache of ATS's own services
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
@@ -7463,6 +7471,7 @@ async def run_daemon():
     import ats_soon
     import ats_patches
     _daemon_task(ats_patches.worker(sys.modules[__name__]))       # which Linux updates wait on this server
+    _daemon_task(ats_gate.worker(sys.modules[__name__]))       # the sign-in in front of private sites
     _daemon_task(ats_soon.worker(sys.modules[__name__]))
     _daemon_task(ats_docker.worker(sys.modules[__name__]))
     _daemon_task(ats_operations.worker(sys.modules[__name__]))

@@ -16,6 +16,7 @@ import threading
 import time
 
 import ats_apps
+import ats_gate
 import ats_github
 import ats_old_receiver
 import ats_steady
@@ -145,7 +146,7 @@ STEP_TITLES = {
     'files': 'Deleting service files', 'backups': 'Deleting backups', 'record': 'Removing the service from ATS', 'reload': 'Reloading systemd',
     'validate': 'Validating the config', 'write': 'Writing the config', 'restart': 'Restarting', 'checkout': 'Checking out the commit',
     'recover': 'Restoring the previous code', 'prepare': 'Updating package lists', 'install': 'Installing packages', 'enable': 'Starting the service',
-    'access': 'Granting access', 'verify': 'Verifying', 'fetch_backup': 'Getting the backup from the Monitor', 'restore_test': 'Restoring it in a place of its own and opening what is in it',
+    'access': 'Granting access', 'sign_in': 'Starting the sign-in', 'verify': 'Verifying', 'fetch_backup': 'Getting the backup from the Monitor', 'restore_test': 'Restoring it in a place of its own and opening what is in it',
     'rewind_set': 'Keeping the history of the databases', 'rewind_replay': 'Going back to that moment, in a place of its own', 'rewind_take': 'Taking the database out of it',
     'move_tunnel': 'Preparing the address on the old server', 'move_copy': 'Copying the files while the site runs', 'move_databases': 'Copying the databases while they run',
     'move_hold': 'Stopping the service on the old server', 'move_last': 'Copying what changed since', 'move_check': 'Starting it on this server and checking it',
@@ -324,6 +325,7 @@ def validate(a, args, current=None):
     if 'auto_update' in args and not isinstance(args['auto_update'], bool):
         raise ValueError('auto_update must be boolean')
     s['auto_update'] = bool(s.get('auto_update', True))
+    s['private'] = ats_gate.prepared(s.get('private'))
     return s
 
 
@@ -451,6 +453,7 @@ def deploy(a, args, staged=None, preview=None):
             logrotate(a, s)
             a.run_root(['systemctl', 'daemon-reload'])
             def route():
+                ats_gate.expect(a, s)
                 outcome = cf.add_route(s['domain'], s['port'])
                 if outcome == 'unmanaged' and getattr(cf, 'tunnel', None) and cf.tunnel.get('account'):
                     log(a, f"No DNS record was made for {s['domain']}: its domain is not in this tunnel's Cloudflare account, or the account's token may not see it. "
@@ -467,8 +470,9 @@ def deploy(a, args, staged=None, preview=None):
                 step(a, 'start', start)
                 step(a, 'health', health)
             secret = a.generate_webhook_secret()
-            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint,app_server,build_command,start_command,static_dir,compose_file,compose_service,node)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']) + tuple(s.get(k) for k in ats_apps.FIELDS))
+            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint,app_server,build_command,start_command,static_dir,compose_file,compose_service,node,private)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']) + tuple(s.get(k) for k in ats_apps.FIELDS) + (s['private'],))
+            ats_gate.arrived(a, s['domain'])
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
@@ -491,6 +495,8 @@ def deploy(a, args, staged=None, preview=None):
             if route_created:
                 try: cf.remove_route(s['domain'])
                 except Exception: pass
+            try: ats_gate.arrived(a, s['domain'])
+            except Exception: pass
             for path in locations:
                 if os.path.isdir(path) and not os.path.islink(path): shutil.rmtree(path)
                 elif os.path.lexists(path): os.unlink(path)
@@ -1148,6 +1154,7 @@ def configure(a, args, balancing=False):
                 if before_unit is not None:
                     backup_unit(a, name, before_unit)
                 atomic(a._unit_path(name), wanted_unit, 0o644)
+            if moving or new['domain'] != old['domain'] or new['port'] != old['port']: ats_gate.expect(a, new)
             if moving:
                 # Into the new tunnel first (its DNS record is repointed there), then out of the old one.
                 outcome = new_cf.add_route(new['domain'], new['port'], dns=True, move=True)
@@ -1185,6 +1192,9 @@ def configure(a, args, balancing=False):
                 with ats_balance.turn(a, name): a._systemctl_and_verify('restart',name)
             sql(a, 'UPDATE services SET '+','.join(k+'=?' for k in columns)+',updated_at=CURRENT_TIMESTAMP WHERE name=?', tuple(new[k] for k in columns)+(name,))
             a.audit_log('CONFIG_UPDATE', name, {'fields': sorted(set(args)-{'name'})})
+            if ats_gate.known(new):
+                ats_gate.arrived(a, new['domain'])
+                ats_gate.sync(a)                                  # the sign-in leads on to the new port from now on
             if new['domain'] != old['domain']:
                 warning = old_cf.remove_dns(old['domain'])        # the rename worked: the old name's record is now dead weight
                 if warning: getattr(a, 'api_log', lambda *x: None)(warning, 'warning')
@@ -1204,6 +1214,8 @@ def configure(a, args, balancing=False):
                 else:
                     atomic(path, data.decode(), 0o644 if path.endswith('.service') else 0o600)
                     if not path.endswith('.service'): shutil.chown(path,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
+            try: ats_gate.arrived(a, new['domain'])
+            except Exception: pass
             for path, (cf, data) in saved_routes.items():
                 try:
                     with open(path) as stream: untouched = stream.read() == data
@@ -1307,7 +1319,7 @@ def cloudflare(a, op, args):
         routes = []
         for entry in config['ingress']:
             owner = owners.get(entry.get('hostname'))
-            routes.append(dict(entry, owner=owner['name'] if owner else None, ok=bool(owner and entry.get('service') in (f'http://localhost:{owner["port"]}',f'http://127.0.0.1:{owner["port"]}'))))
+            routes.append(dict(entry, owner=owner['name'] if owner else None, ok=bool(owner and ats_gate.right(a, owner, entry.get('service')))))
         if op == 'cloudflare.status':
             t = getattr(cf, 'tunnel', None) or {}
             return {'service':_unit_of(a, cf),'active':a.check_systemd_active(_unit_of(a, cf)),'config_path':cf.config_path,'routes':routes,'missing':[s['name'] for s in services if not any(r.get('hostname')==s['domain'] for r in routes)],'orphans':[],'dns':{'configured':cf.dns_client() is not None},

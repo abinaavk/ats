@@ -677,6 +677,8 @@ def _policy():
     declare(m + 'service_rollback', service('deploy'))
     for endpoint in ('previews_list', 'previews_plan', 'preview_logs'):
         declare(m + endpoint, service('read'))
+    declare(m + 'private_get', service('read'))
+    declare(m + 'private_set', service('edit'))
     for endpoint in ('preview_new', 'preview_update', 'preview_extend', 'preview_delete'):      # it runs code of the repository with the service's variables
         declare(m + endpoint, service('deploy'))
     declare(m + 'background_list', service('read'))

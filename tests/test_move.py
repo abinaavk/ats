@@ -159,6 +159,50 @@ class MoveTests(MoveCase):
         self.assertEqual(writer.two, 0)
         self.everything(writer.saved)
 
+    def test_a_private_site_stays_private_and_its_people_signed_in(self):
+        import http.client
+        import urllib.parse
+        self.deploy(False)
+
+        def ask(method='GET', path='/state', body=None, **headers):
+            served = self.world.serving()
+            if not served:                                                       # before the move its DNS record is not ATS's: by the tunnel it has
+                served = [(self.home, int(r['service'].rsplit(':', 1)[1])) for _, rules in self.home.connectors() for r in rules if r.get('hostname') == 'demo.example.com']
+            (server, port), = served
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            try:
+                c.request(method, path, body, {'Host': 'demo.example.com', **headers})
+                r = c.getresponse()
+                return server.name, r.status, r.headers.get('Set-Cookie')
+            finally:
+                c.close()
+        self.until(lambda: ask()[1] == 200, what='the site answering')
+        self.home.api('private.set', {'name': 'demo', 'on': True, 'people': [{'name': 'Asha', 'password': 'correct horse'}]})
+        self.assertEqual(ask(), ('home', 401, None))
+        form = urllib.parse.urlencode({'name': 'Asha', 'password': 'correct horse'})
+        cookie = ask('POST', '/.ats-gate/in', form)[2].split(';')[0]
+        self.assertEqual(ask(Cookie=cookie)[1], 200)
+        seen, over = set(), threading.Event()
+
+        def look():                                                              # nobody gets in without a sign-in at any moment of the move
+            while not over.is_set():
+                try:
+                    seen.add(ask()[1])
+                except (OSError, ValueError, http.client.HTTPException):
+                    pass
+                time.sleep(.02)
+        watcher = threading.Thread(target=look)
+        watcher.start()
+        try:
+            self.assertEqual(self.move()['state'], 'open')
+        finally:
+            over.set()
+            watcher.join()
+        self.assertNotIn(200, seen)
+        self.assertEqual(ask()[:2], ('cloud', 401))
+        self.assertEqual(ask(Cookie=cookie)[:2], ('cloud', 200))
+        self.assertEqual(self.cloud.api('private.get', {'name': 'demo'})['people'], ['Asha'])
+
     def test_cancelling_leaves_nothing_on_the_new_server_and_the_old_one_as_it_was(self):
         self.cloud.api('databases.setup')
         self.deploy()

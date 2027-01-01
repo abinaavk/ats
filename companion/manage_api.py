@@ -1043,6 +1043,30 @@ def _log_source(source):
     return source
 
 
+# ── private sites (ATS docs/private-sites.md) ────────────────────────────────
+@bp.route('/services/<name>/private')
+def private_get(name):
+    """Who may open the site. Names only: no password, and nothing it could be found from."""
+    return _sync('private.get', {'name': _name(name)})
+
+
+@bp.route('/services/<name>/private', methods=['PUT'])
+def private_set(name):
+    name, src = _name(name), _body()
+    _reject_unknown(src, {'on', 'people', 'open'}, 'sign-in')
+    args = {'name': name, 'on': _bool(src.get('on'), 'on')}
+    if 'people' in src:
+        people = src['people']
+        if not isinstance(people, list) or len(people) > 50 or not all(isinstance(p, dict) and set(p) <= {'name', 'password'} and all(isinstance(v, str) and len(v) <= 200 for v in p.values()) for p in people):
+            raise ApiError('people must be a list of names and passwords')
+        args['people'] = people
+    if 'open' in src:
+        if not isinstance(src['open'], list) or len(src['open']) > 20 or not all(isinstance(x, str) and len(x) <= 200 for x in src['open']):
+            raise ApiError('open must be a list of up to 20 addresses')
+        args['open'] = src['open']
+    return _job_accepted(start_job('private.set', name, args), 'private.set', name)
+
+
 # ── test copies (ATS docs/test-copies.md) ───────────────────────────────────
 # A copy is always reached through its service, so who may manage the service may manage its copies, and nobody else. ATS checks that they
 # belong together.

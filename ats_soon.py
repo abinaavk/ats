@@ -368,7 +368,7 @@ def sites(a):
     """{port: kind} of the websites on this server that visitors can come to. A copy that waits on a second server has none."""
     import ats_copies
     waiting = {n for rec in ats_copies.read(a).values() if rec['role'] == 'secondary' for n in rec['names']}
-    rows = a.db.query("SELECT name, port, runtime, domain FROM services")
+    rows = a.db.query("SELECT name, port, runtime, domain FROM services", fetch_all=True)
     return {int(r['port']): 'container' if r['runtime'] in ('docker', 'compose') else 'app' for r in rows if r['port'] and r['domain'] and r['name'] not in waiting}
 
 
@@ -388,6 +388,10 @@ def round_(a):
     import pwd
     unit = a._unit_path(UNIT)
     ports = sites(a) if on(a) and not problem() else {}
+    if ports:                                                # and the sign-in in front of the private sites, which ATS starts again
+        import ats_gate
+        gate = ats_gate.port(a)
+        ports.update({gate: 'app'} if gate else {})
     if not ports:                                            # off, or there is no site
         if os.path.exists(unit):
             a.run_root(['systemctl', 'disable', '--now', UNIT])
@@ -446,7 +450,7 @@ def get(a, args=None):
             with open(os.path.join(_run_folder(), 'state.json')) as stream:
                 state = json.load(stream)
             out['problem'] = state.get('problem') and f"This server's network rules could not be changed: {state['problem']}"
-            names = {r['port']: r['name'] for r in a.db.query('SELECT name, port FROM services')}
+            names = {r['port']: r['name'] for r in a.db.query('SELECT name, port FROM services', fetch_all=True)}
             out['down'] = sorted(names[p] for p in state.get('down', []) if p in names and p in ports)
         except (OSError, ValueError):
             pass                                             # it starts within a few seconds

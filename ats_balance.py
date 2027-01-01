@@ -436,6 +436,9 @@ def check(a, args, moving=False):
     import ats_previews
     if ats_previews.find(a, name):
         problems.append('%s is a test copy, which stays on this server by itself until it is deleted.' % name)
+    import ats_gate
+    if ats_gate.known(s) and not moving:
+        problems.append('%s asks visitors to sign in. That works on one server only: turn its sign-in off first.' % name)
     if s['runtime'] == 'compose' and not moving:
         problems.append("%s is a Docker Compose app with its own volumes. Every copy would have different data, so it cannot be load balanced." % name)
     directory, database = runtime.paths(a, s)

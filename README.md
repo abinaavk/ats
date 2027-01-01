@@ -83,6 +83,11 @@ Databases page or option **B**. See [docs/databases.md](docs/databases.md). With
 minute of the last days, as a new database or in its own place: [docs/rewind.md](docs/rewind.md). Administrators, and people they
 allow, can look at the rows of a database without changing them: [docs/tables.md](docs/tables.md).
 
+## Private sites
+
+A sign-in in front of any site, without a change to its code: the people you name open it, everyone else sees a sign-in page. Parts of it can stay open for webhooks and apps:
+[docs/private-sites.md](docs/private-sites.md).
+
 ## The "Back soon" page
 
 While a site restarts or is down, its visitors see a short page that opens the site as soon as it is back, in place of Cloudflare's error. Every check still sees that the site is down:
