@@ -18,6 +18,7 @@ import time
 from urllib.parse import urlsplit
 
 import ats_apps
+import ats_gate
 import ats_manage_runtime as runtime
 
 OPS = {'preview.list', 'preview.plan', 'preview.create', 'preview.update', 'preview.extend', 'preview.delete', 'preview.logs'}
@@ -296,6 +297,8 @@ def create(a, args):
     left = sorted(x['name'] for x in said if (x['action'] == 'left' or x['name'] in without) and x['name'] not in own)
     shared = {t['id'] for t in ats_balance.shared(a).values()}
     wanted = {k: s.get(k) for k in ('runtime', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'entrypoint') + ats_apps.CARRIED if s.get(k) is not None}
+    if ats_gate.known(s):
+        wanted['private'] = s['private']                      # the copy of a private site is private, for the same people
     wanted.update(name=label, domain=new['domain'], repo_url=s['repo_url'], branch=ref, auto_update=False, database_mode=s.get('database_mode') or 'local', storage_root=runtime.base(s))
     if s.get('tunnel') and s['tunnel'] not in shared:
         wanted['tunnel'] = s['tunnel']

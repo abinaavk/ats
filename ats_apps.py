@@ -25,12 +25,14 @@ import subprocess
 import tarfile
 import tempfile
 
+import ats_gate
 import ats_manage_runtime as runtime
 import ats_static
 
 FIELDS = ('app_server', 'build_command', 'start_command', 'static_dir', 'compose_file', 'compose_service', 'node')
 CARRIED = FIELDS[:6]                           # what goes along to another server, which chooses its own Node.js
-FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app', 'jobs': 'has background workers or scheduled tasks', 'compose': 'is a Docker Compose app', 'still': 'is a Docker Compose app with a live copy'}      # what an older ATS on another server does not know
+FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app', 'jobs': 'has background workers or scheduled tasks', 'compose': 'is a Docker Compose app', 'still': 'is a Docker Compose app with a live copy',
+            'private': 'asks visitors to sign in'}      # what an older ATS on another server does not know
 RUNTIMES = ('python', 'node', 'static', 'docker', 'compose')
 CONTAINERS = ('docker', 'compose')
 BUILT = ('node', 'static')                     # these are built beside the running version; a Python app has its virtualenv in its folder
@@ -444,7 +446,7 @@ def _python(a, s, directory):
 
 def features(s):
     """Which of FEATURES a service needs."""
-    return {x for x, used in (('static', s['runtime'] == 'static'), ('build', s.get('build_command') or s.get('start_command')), ('asgi', s.get('app_server') == 'asgi'), ('compose', s['runtime'] == 'compose')) if used}
+    return {x for x, used in (('static', s['runtime'] == 'static'), ('build', s.get('build_command') or s.get('start_command')), ('asgi', s.get('app_server') == 'asgi'), ('compose', s['runtime'] == 'compose'), ('private', ats_gate.known(s))) if used}
 
 
 def new_style(s):

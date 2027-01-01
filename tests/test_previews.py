@@ -75,6 +75,16 @@ class Copies(base.AppTestCase):
         listed = {s['name']: s for s in ats_api.run(self.app, 'services.list', {})['services']}
         self.assertEqual((listed[made['name']]['test_copy_of'], listed['shop'].get('test_copy_of')), ('shop', None))
 
+    def test_the_copy_of_a_private_site_is_private_for_the_same_people(self):
+        import ats_gate
+        text = ats_gate.prepared({'people': [{'name': 'Asha', 'password': 'correct horse'}]})
+        runtime.sql(self.app, 'UPDATE services SET private=? WHERE name=?', (text, 'shop'))
+        self.make()
+        self.assertEqual(ats_gate.prepared(self.made[0]['private']), text)
+        runtime.sql(self.app, 'UPDATE services SET private=NULL WHERE name=?', ('shop',))
+        self.make(branch='main')
+        self.assertNotIn('private', self.made[1])
+
     def test_a_saved_domain_is_where_the_address_goes(self):
         with mock.patch.object(ats_api, 'settings', lambda a: {'domains': ['example.com', 'other.org']}):
             self.assertEqual(previews._zone(self.app, 'a.b.example.com'), 'example.com')       # Cloudflare's certificate covers one level

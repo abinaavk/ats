@@ -250,7 +250,7 @@ class InstallTests(unittest.TestCase):
         class Refused(Exception):
             def __init__(self, text, code):
                 super().__init__(text)
-        self.a = types.SimpleNamespace(ATS_HOME=self.home, db=types.SimpleNamespace(query=lambda *_: [dict(r) for r in self.rows]), run_root=root, check_systemd_active=lambda n: self.active,
+        self.a = types.SimpleNamespace(ATS_HOME=self.home, db=types.SimpleNamespace(query=lambda *_, fetch_all=False: [dict(r) for r in self.rows] if fetch_all else None), run_root=root, check_systemd_active=lambda n: self.active,
                                        _unit_path=lambda n: f'{self.home}/units/{n}.service', ServiceOpError=Refused)
         for change in (mock.patch.dict(os.environ, {f'ATS_SOON_{k}': f'{self.home}/{k}' for k in ('DIR', 'RUN', 'LIB')}), mock.patch.object(ats_soon, 'problem', lambda: None), mock.patch.object(ats_soon, 'USER', 'root')):
             change.start()

@@ -121,6 +121,7 @@ def start(n):
         after = ''.join(x.removeprefix('+').replace('$$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS', '$([ $? = 0 ] && echo success || echo exit-code) exited $c') for x in get('ExecStopPost'))
         command = ['sh', '-c', '%%s >> %%s 2>&1; c=$?; (exit $c); %%s' %% (get('ExecStart')[0], get('StandardOutput')[0].removeprefix('append:'), after.removeprefix("/bin/sh -c '").removesuffix("'") or 'true')]
     elif 'cloudflared' in n: command = ['sleep', '1000000']
+    elif n == 'ats-gate': command, cwd = [sys.executable] + command[1:], '/'
     else: command = ['python3', 'server.py']
     log = open(state + '/' + n + '.log', 'ab')
     p = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -301,6 +302,8 @@ ats_copies.private_addresses = lambda: ['127.0.0.1']
 _run = ats_api.run                                            # every server here has ports of its own, as if it were alone on its machine
 ats_api.run = lambda a, op, args: {{'port': next(p for p in range({ports + 10}, {ports + 40}) if not a.db.query('SELECT 1 FROM services WHERE port=?', (p,), fetch_one=True))}} if op == 'ports.suggest' else _run(a, op, args)
 ats_databases.GATE_USER = 'nogroup'
+import ats_gate
+ats_gate.USER, ats_gate.FIRST_PORT = 'root', {ports + 9}
 {settings}
 {world.settings}
 ''')
@@ -313,6 +316,7 @@ ats_databases.GATE_USER = 'nogroup'
                     'ATS_CLOUDFLARE_API': world.cf.url, 'ATS_TUNNEL_DIR': str(self.root / 'cloudflared'), 'ATS_CLOUDFLARED_BIN': str(self.root / 'bin/cloudflared'),
                     'ATS_DB_SOCKET_DIR': str(self.root / 'socket'), 'ATS_DB_GATE_DIR': str(self.root / 'gate'), 'ATS_DB_STATE': str(self.root / 'gate-state/gateway.json'),
                     'ATS_COPIES_RUN': str(self.root / 'run-copies'), 'ATS_JOBS_RUN': str(self.root / 'run-jobs'), 'ATS_LINK_RUN': str(self.root / 'run-link'), 'ATS_LINK_DIR': str(self.root / 'link'), 'ATS_LINK_LIB': str(self.root / 'link-lib'),
+                    'ATS_GATE_DIR': str(self.root / 'private'), 'ATS_GATE_LIB': str(self.root / 'private-lib'),
                     'ATS_AGENT_ALLOW_HTTP': '1', 'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': f'url.{world.origin}.insteadOf', 'GIT_CONFIG_VALUE_0': REPO,
                     'GIT_CONFIG_KEY_1': 'safe.directory', 'GIT_CONFIG_VALUE_1': '*', 'NO_PROXY': '*', 'no_proxy': '*'}
         store = ats_cluster.Store(self.env['ATS_CLUSTER_DB'])

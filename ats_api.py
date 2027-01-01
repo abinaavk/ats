@@ -15,6 +15,7 @@ import time
 import zipfile
 import ats_apps
 import ats_background
+import ats_gate
 import ats_manage_runtime as runtime
 
 LIMITS={'workers':[1,32],'max_memory_mb':[64,65536],'cpu_quota':[5,800]}
@@ -81,14 +82,14 @@ def routes(a):
 
 
 def summary(a,s):
-    result={k:v for k,v in s.items() if k not in ('webhook_secret',)}
+    result={k:v for k,v in s.items() if k not in ('webhook_secret','private')}
     result['repo_url']=a.redact_repo_url(s['repo_url'])
     result['path']=a.get_service_path(s['storage_path'],s['name'])
     # The app's own gunicorn.conf.py decides its workers (see generate_systemd_service): the Workers setting does not apply then.
     result['own_gunicorn_config']=s.get('runtime')=='python' and os.path.isfile(os.path.join(result['path'],'gunicorn.conf.py'))
     try:status=command(['systemctl','is-active',s['name']]).stdout.strip()
     except (OSError,subprocess.SubprocessError):status='unknown'
-    result.update(status=status or 'unknown',healthy=status=='active',auto_update=bool(s.get('auto_update',1)),webhook_configured=bool(s.get('webhook_secret')))
+    result.update(status=status or 'unknown',healthy=status=='active',auto_update=bool(s.get('auto_update',1)),webhook_configured=bool(s.get('webhook_secret')),private=bool(ats_gate.known(s)))
     last=a.db.query('SELECT * FROM deployments WHERE service_name=? ORDER BY id DESC LIMIT 1',(s['name'],),fetch_one=True)
     result['last_deploy']=dict(last) if last else None
     return result
@@ -116,7 +117,7 @@ def detail(a,s):
     except ats_tunnels.TunnelError as error:
         own=[];result['tunnel']={'id':s.get('tunnel'),'name':None,'error':str(error)}
     found=next((r for r in own if r.get('hostname')==s['domain']),{})
-    result['cloudflare']={'route_present':bool(found),'correct':found.get('service') in (f'http://localhost:{s["port"]}',f'http://127.0.0.1:{s["port"]}')}
+    result['cloudflare']={'route_present':bool(found),'correct':ats_gate.right(a,s,found.get('service'))}
     backup=a.db.query('SELECT COUNT(*) AS n,MAX(timestamp) AS last FROM backups WHERE service_name=?',(s['name'],),fetch_one=True)
     result['backups']={'count':backup['n'],'last':backup['last']}
     mode=s.get('database_mode') or 'local'
@@ -543,6 +544,7 @@ def run(a,op,args):
     if op in ('soon.get','soon.set'):
         import ats_soon
         return ats_soon.run(a,op,args)
+    if op in ats_gate.OPS:return ats_gate.run(a,op,args)
     if op.startswith('linux.updates.'):
         import ats_patches
         if op in ats_patches.OPS:return ats_patches.run(a,op,args)

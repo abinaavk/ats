@@ -250,9 +250,10 @@ def ensure_hostname_free(a, domain, tunnel_id, port=None):
 def leftover_routes(a, s, own_config):
     """Managers of other tunnels here that still send this service's hostname to its port: a service that changed tunnels keeps
     its old route while the DNS record still points at the old tunnel."""
+    import ats_gate
     wanted = {'http://localhost:%s' % s['port'], 'http://127.0.0.1:%s' % s['port']}
     return [manager(a, t['id']) for t, target in routed_by(a, s['domain'])
-            if os.path.realpath(t['config']) != os.path.realpath(own_config) and target in wanted]
+            if os.path.realpath(t['config']) != os.path.realpath(own_config) and (target in wanted or ats_gate.leads_here(a, target))]
 
 
 def services_on(a, ident, default):
