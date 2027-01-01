@@ -46,8 +46,12 @@ elif verb == 'ps':
     paused = os.path.exists(flag('paused_' + project))
     if '--quiet' in rest: print('abc' if on and paused == ('paused' in rest) else '', end='')
     else: print('\n'.join(json.dumps({'Service': n, 'State': 'running' if on else 'exited', 'Status': 'Up 2 minutes', 'Health': ''}) for n in ours['services']))
-elif verb == 'pause': open(flag('paused_' + project), 'w').close()
-elif verb == 'unpause' and os.path.exists(flag('paused_' + project)): os.unlink(flag('paused_' + project))
+elif verb in ('pause', 'unpause') and os.path.exists(flag('paused_' + project)) != (verb == 'pause'):
+    import signal
+    try: os.killpg(os.getpgid(int(open(os.path.join(os.environ['FAKE_STATE'], 'pid_' + project[4:])).read().split()[0])), signal.SIGSTOP if verb == 'pause' else signal.SIGCONT)
+    except (OSError, ValueError, IndexError): pass
+    if verb == 'pause': open(flag('paused_' + project), 'w').close()
+    else: os.unlink(flag('paused_' + project))
 elif verb in ('stop', 'down') and os.path.exists(up): os.unlink(up)
 elif verb == 'up':
     web = ours['services'][ours['x-ats']['web']]

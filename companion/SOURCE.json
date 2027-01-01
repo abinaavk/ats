@@ -1,6 +1,6 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "79663b4ad38fd8876b67b5d777709fe2b2e189d1",
+ "commit": "cab04750a3d858fa5cd4c4d2fc30ef8565ea9476",
  "files": {
   "access.py": "ad4f9843b5159e2f75571af8a16605e242e7a743599810871aa4706e947cbd0e",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
@@ -18,7 +18,7 @@
   "central_backups.py": "e8107ae6728ca6ae297fe6986523ffb31a28ee85d3095d1dc39870bacbbc85c9",
   "cloudflare_central.py": "1223f5b7fa798af3401b5d40d2ec483cf3e84b4e10658498b281a51dde34106a",
   "cluster_support.py": "37c9b18aecea05beddf20770ce876315e501708af24801981b0dbd5809b9bb50",
-  "copies.py": "4189a5a10ab5cd05b3206916d33b0b4780a988f305073b5e4183f179d43f7c8b",
+  "copies.py": "18322d646f9ffa677624781f25aa9e1a690c56bd87e85cb5e00b6a76e4d98e83",
   "copies_judge.py": "3155cb5ef50d7aa7cb9f3f56bc9fbf54fff8858bf1dc758682839df0199a1adf",
   "databases_api.py": "d368e140e3fd01444d0be0b36e525bad253dcea99445c07706cd4c0c57ab40d8",
   "deploy_checks.py": "c1617798c444c862c422a33a6a3fcf63b833b8f6bc2f68793db8385a04f6cb7b",

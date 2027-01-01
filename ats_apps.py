@@ -30,7 +30,7 @@ import ats_static
 
 FIELDS = ('app_server', 'build_command', 'start_command', 'static_dir', 'compose_file', 'compose_service', 'node')
 CARRIED = FIELDS[:6]                           # what goes along to another server, which chooses its own Node.js
-FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app', 'jobs': 'has background workers or scheduled tasks', 'compose': 'is a Docker Compose app'}      # what an older ATS on another server does not know
+FEATURES = {'static': 'is a static site', 'build': 'is built by ATS', 'asgi': 'runs as an ASGI app', 'jobs': 'has background workers or scheduled tasks', 'compose': 'is a Docker Compose app', 'still': 'is a Docker Compose app with a live copy'}      # what an older ATS on another server does not know
 RUNTIMES = ('python', 'node', 'static', 'docker', 'compose')
 CONTAINERS = ('docker', 'compose')
 BUILT = ('node', 'static')                     # these are built beside the running version; a Python app has its virtualenv in its folder

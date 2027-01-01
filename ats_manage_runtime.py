@@ -995,7 +995,7 @@ def build_settings(a, args):
                 fresh.clean()
 
 
-REBUILT = {'.ats.build.json', '.ats.compose.json', '.ats.compose.env', 'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env', '.ats.database.json'}
+REBUILT = {'.ats.build.json', '.ats.compose.json', '.ats.compose.images.json', '.ats.compose.env', 'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env', '.ats.database.json'}
 DATA_FILE = re.compile(r'\.(db|sqlite|sqlite3|db3)(-wal|-shm|-journal)?$', re.I)
 
 
