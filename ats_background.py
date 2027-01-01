@@ -267,6 +267,9 @@ def unit_text(a, s, job, main):
         out += [f'BindsTo={unit}', 'StartLimitIntervalSec=0']
         how = ['Type=simple', 'Restart=always', 'RestartSec=5']
     else:
+        # A run that fails is on the site's page and raises its own alert. Without this, systemd keeps the unit as failed as well, which was
+        # announced a second time as "1 failed service", also on a server that the site had moved away from.
+        out.append('CollectMode=inactive-or-failed')
         # Bound to nothing: every tie systemd has would also start a running task over when the site restarts, so it would run twice.
         # ATS starts it only while the site is up here, and stops it when it stops the site (cancel).
         how = ['Type=oneshot', f"TimeoutStartSec={job['timeout_minutes'] * 60 if job['timeout_minutes'] else 'infinity'}"]
@@ -431,9 +434,6 @@ def _ended(a, r):
         _log(a, runtime.row(a, r['service']), r, {'ok': 'Finished', 'failed': 'Failed', 'cancelled': 'Cancelled', 'interrupted': 'Interrupted'}.get(run['status'], run['status']) +
              (f" with exit code {run['code']}" if run['code'] else '') + (f". {run['note']}" if run['note'] else ''))
     if run['status'] in ('ok', 'failed', 'interrupted'):
-        # The run is on the site's page and raises its own alert below. Left as failed in systemd, it was announced a second time as
-        # "1 failed service", also on a server that the site had moved away from.
-        subprocess.run(['systemctl', 'reset-failed', f"{r['service']}.{r['name']}.service"], capture_output=True, timeout=30)
         words = f"The task {r['name']} failed" + (f" with exit code {run['code']}" if run['code'] else '') + (f". {run['note']}" if run['note'] else '')
         ats_operations.alert(a, f"{r['service']}:task:{r['name']}", r['service'], 'task', words, run['status'] != 'ok')
 

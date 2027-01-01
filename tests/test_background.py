@@ -148,7 +148,7 @@ class Jobs(base.AppTestCase):
     def test_a_task_is_bound_to_nothing_that_would_start_it_again(self):
         self.task(timeout_minutes=5)
         unit = Path(self.app._unit_path('shop.clean')).read_text()
-        for line in ('Type=oneshot', 'TimeoutStartSec=300', 'ExecStopPost=+/bin/sh'):
+        for line in ('CollectMode=inactive-or-failed', 'Type=oneshot', 'TimeoutStartSec=300', 'ExecStopPost=+/bin/sh'):
             self.assertIn(line, unit)
         for tie in ('BindsTo', 'Requires', 'Requisite', 'PartOf', 'Restart=', '[Install]'):
             self.assertNotIn(tie, unit)
@@ -241,7 +241,6 @@ class Jobs(base.AppTestCase):
             self.assertEqual(self.runs()[0], expected)
             alert = self.app.db.query("SELECT active,message FROM ops_alerts WHERE alert_key='shop:task:clean'", fetch_one=True)
             self.assertEqual(bool(alert and alert['active']), expected[0] == 'failed', text)
-            self.assertIn('reset-failed', self.calls('shop.clean.service')[-1])       # one alert, not a second one for a failed unit
         self.api('background.action', job='clean', action='run')
         self.assertEqual(self.api('background.action', job='clean', action='cancel')['jobs'][0]['runs'][0]['status'], 'cancelled')
         self.assertTrue(self.calls('stop shop.clean.service'))
