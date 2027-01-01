@@ -49,12 +49,33 @@ def ask(port, method='GET', accept='text/html,*/*', body=None, source=None, host
         c.close()
 
 
+class Listener(socket.socket):
+    over = False
+
+    def accept(self):
+        try:
+            return super().accept()
+        finally:
+            if self.over:
+                raise SystemExit                     # ends its thread
+
+
 class PageTests(unittest.TestCase):
     def setUp(self):
-        self.listener = socket.create_server(('127.0.0.1', 0))
-        self.addCleanup(self.listener.close)
+        self.listener = Listener()
+        self.listener.bind(('127.0.0.1', 0))
+        self.listener.listen()
         self.port = self.listener.getsockname()[1]
-        threading.Thread(target=ats_soon.serve, args=(self.listener, 20), daemon=True).start()
+        self.page = threading.Thread(target=ats_soon.serve, args=(self.listener, 20), daemon=True)
+        self.page.start()
+        self.addCleanup(self.end)
+
+    def end(self):
+        """The thread is gone before the number of its socket is free again. On a busy machine it once answered for a site of a later test."""
+        self.listener.over = True
+        self.listener.shutdown(socket.SHUT_RDWR)
+        self.page.join(10)
+        self.listener.close()
 
     def test_people_get_a_page_and_programs_get_json_and_both_are_told_that_it_is_down(self):
         for accept, kind in (('text/html,application/xhtml+xml', 'text/html'), ('application/json', 'application/json'), ('*/*', 'application/json')):
@@ -147,10 +168,17 @@ class RulesTests(unittest.TestCase):
         rules.set({8001}, 8)                                         # before the entries end by themselves
         rules.set({8001, 8002}, 8.2)
         self.assertEqual(len(said), 3)
-        rules.set(set(), 9)
-        self.assertEqual(said[3], 'add table ip ats_soon\ndelete table ip ats_soon\n')
+        rules.set(set(), 9)                                          # empty at once, and gone when nobody is being given the page any more
+        self.assertIn('redirect', said[3])
+        self.assertNotIn('elements', said[3])
         rules.set(set(), 10)
         self.assertEqual(len(said), 4)
+        rules.set({8001}, 11)
+        rules.set(set(), 12)
+        rules.set(set(), 12 + ats_soon.STAY)
+        self.assertEqual((len(said), said[6]), (7, 'add table ip ats_soon\ndelete table ip ats_soon\n'))
+        rules.set(set(), 40)
+        self.assertEqual(len(said), 7)
 
 
 def _nft():
@@ -206,7 +234,7 @@ class RealTests(unittest.TestCase):
             began = time.monotonic()
             self.until(lambda: self.status() == 200)
             seen.setdefault('back', []).append(time.monotonic() - began)
-            self.assertNotIn(b'ats_soon', subprocess.run(['nft', 'list', 'tables'], capture_output=True).stdout)
+            self.assertNotIn(b'elements', subprocess.run(['nft', 'list', 'table', 'ip', 'ats_soon'], capture_output=True).stdout)
             for _ in range(50):
                 self.assertEqual(self.status(), 200)
             server.shutdown()
@@ -218,6 +246,7 @@ class RealTests(unittest.TestCase):
         print('\n  the page steps in after', ', '.join(f'{x:.2f}' for x in seen['gone']), 's and steps aside after', ', '.join(f'{x:.2f}' for x in seen['back']), 's')
         self.ports({})                                               # the site was deleted
         self.until(lambda: self.status() is None)
+        self.until(lambda: b'ats_soon' not in subprocess.run(['nft', 'list', 'tables'], capture_output=True).stdout, ats_soon.STAY + 5)
 
     def test_the_rules_end_by_themselves_when_the_program_dies(self):
         self.until(lambda: self.status() == 503)
