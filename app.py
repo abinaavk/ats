@@ -764,6 +764,7 @@ class DatabaseManager:
             ("tunnel", "TEXT"),                          # the tunnel (ats_tunnels.py) that serves it; NULL: the default tunnel
             ("entrypoint", "TEXT"),                      # Python: the module:object gunicorn loads; NULL: app:app
             ("app_server", "TEXT"), ("build_command", "TEXT"), ("start_command", "TEXT"), ("static_dir", "TEXT"), ("node", "TEXT"),   # ats_apps.py; all NULL: as before
+            ("compose_file", "TEXT"), ("compose_service", "TEXT"),      # ats_compose.py
         ):
             if col in existing_cols:
                 continue
@@ -1791,8 +1792,12 @@ def health_check_deployment(name: str, port: int, max_retries: int = 5) -> bool:
     """After a deploy, update, redeploy or rollback: the unit is active, its port is open AND the app answers HTTP correctly
     (see check_http_health). An app that starts but answers every request with an error is not healthy."""
     path, expected = _health_target(name)
+    import ats_compose
+    patience = ats_compose.patience(sys.modules[__name__], name)                  # seconds: a database of its own may have to start first
+    end, wrong = time.monotonic() + (patience or 0), 0
+    max_retries = patience or max_retries
     for attempt in range(max_retries):
-        print_status(f"Health check attempt {attempt + 1}/{max_retries}...", "info")
+        print_status(f"Health check attempt {attempt + 1}" + ("" if patience else f"/{max_retries}") + "...", "info")
 
         if not check_systemd_active(name):
             print(f"  {C_YELLOW}└─ Service not active in systemd{C_RESET}")
@@ -1804,10 +1809,13 @@ def health_check_deployment(name: str, port: int, max_retries: int = 5) -> bool:
             if ok:
                 print_status(f"Health check PASSED (GET {path}: {seen})", "success")
                 return True
+            wrong += str(seen).startswith("HTTP")          # it is up and answers with an error: more patience changes nothing
             print(f"  {C_YELLOW}└─ GET {path} on port {port}: {seen}" + (f", expected HTTP {expected}" if expected else "") + f"{C_RESET}")
         else:
             print(f"  {C_YELLOW}└─ Port {port} not responding{C_RESET}")
 
+        if wrong >= 5 or patience and time.monotonic() > end:
+            break
         if attempt < max_retries - 1:
             time.sleep(2)
 
@@ -3008,7 +3016,7 @@ def _own_service_logs(name: str) -> None:
         import grp, pwd, stat as st
         row = db.query("SELECT name, storage_path, runtime FROM services WHERE name=?", (name,), fetch_one=True)
         row = dict(row) if row else None
-        if not row or row.get("runtime") == "docker":
+        if not row or row.get("runtime") in ("docker", "compose"):
             return
         logs = os.path.join(get_service_path(row["storage_path"], row["name"]), "logs")
         user, group = _unit_run_as(name)
@@ -3036,6 +3044,9 @@ def _systemctl(action: str, name: str) -> None:
         _own_service_logs(name)
         import ats_background
         if "." not in name:
+            import ats_compose
+            if db.query("SELECT 1 FROM services WHERE name=? AND runtime='compose'", (name,), fetch_one=True):
+                ats_compose.sync(sys.modules[__name__], name)     # its file as the settings and variables are now
             ats_background.sync(sys.modules[__name__], name)  # its workers start and stop with it, from units made of its own
         # A deliberate start (deploy, webhook update, rollback, the Restart button) must not be refused because earlier
         # deliberate restarts used up systemd's start limit: merging four pull requests in a minute restarted the Monitor
@@ -3599,7 +3610,7 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
 
             # Exactly what a first deploy and the Monitor's redeploy install. New code whose packages do not install is not kept:
             # this used to be only a warning, and a repository without requirements.txt lost the Flask its first deploy had.
-            log("[4/6] Building the Docker image..." if runtime == "docker" else "[4/6] Installing dependencies...")
+            log("[4/6] Building the Docker images..." if runtime in ats_apps.CONTAINERS else "[4/6] Installing dependencies...")
             if not built:
                 current = dict(_svc_dict(svc), name=name, runtime=runtime)
                 ats_manage_runtime.dependencies(sys.modules[__name__], current)
@@ -3650,8 +3661,8 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                         os.unlink(service_path)
                     os.rename(saved, service_path)
                     ats_apps.unadopt(sys.modules[__name__], dict(svc), unit_before)
-                    if runtime == "docker":
-                        ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime="docker"))
+                    if runtime in ats_apps.CONTAINERS:
+                        ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime=runtime))
                     _systemctl("start", name)
                     restored = "; the previous code was put back and started"
                     log("Previous code restored and started", "success")
@@ -4394,8 +4405,9 @@ def create_local_backup(svc, retain_legacy=True):
             audit_log("BACKUP_FAILED", name, {"stage": "path_check", "path": db_path})
             return None
 
-        db_files, db_folders, scan_warnings = _backup_contents(db_path, _free_bytes(BACKUP_DIR), name)
-        if not db_files and not in_app:
+        packed = svc['runtime'] == 'compose'                 # its volumes: one archive that keeps the owners (ats_compose.py)
+        db_files, db_folders, scan_warnings = ([], [], []) if packed else _backup_contents(db_path, _free_bytes(BACKUP_DIR), name)
+        if not db_files and not in_app and not packed:
             logger.warning(f"[{name}] Backup skipped: no files in {db_path}")
             print_status(f"No files to backup in {db_path}", "warning")
             audit_log("BACKUP_SKIPPED", name, {"reason": "no_files", "path": db_path})
@@ -4413,6 +4425,10 @@ def create_local_backup(svc, retain_legacy=True):
             shutil.chown(scratch, user=SERVICE_USER, group=SERVICE_GROUP)
             os.chmod(scratch, 0o700)
             plan, backup_warnings, snapshots = _snapshot_databases(db_path, db_files, scratch, name)
+            if packed:
+                import ats_compose
+                if ats_compose.archive(sys.modules[__name__], dict(svc), os.path.join(scratch, ats_compose.ARCHIVE)):
+                    plan[ats_compose.ARCHIVE] = os.path.join(scratch, ats_compose.ARCHIVE)
             app_plan, app_warnings, app_snapshots = _plan_app_folder(svc, scratch)
             plan.update(app_plan)
             snapshots += app_snapshots

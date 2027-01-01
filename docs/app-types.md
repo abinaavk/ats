@@ -8,6 +8,7 @@ A service has one runtime, chosen when it is deployed:
 | `node` | Express, Next.js, Nuxt, NestJS, SvelteKit | `npm start`, or a start command of its own |
 | `static` | plain HTML; Vite, Astro, React, Docusaurus | ATS's own small web server on the finished files |
 | `docker` | anything with a Dockerfile | a container |
+| `compose` | an app of several containers with a Compose file | see [compose.md](compose.md) |
 
 `runtime: auto` in a deploy lets ATS read it from the code. The deploy dialog of the Monitor always looks and fills in what it found.
 Nothing in the repository is run for that.

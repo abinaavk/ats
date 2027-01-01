@@ -405,7 +405,7 @@ def _entry(a, name, role=None):
     return t
 
 
-def check(a, args):
+def check(a, args, moving=False):
     """What stands in the way of balancing a site: on the server it runs on, or (role member) on a server that would get a copy."""
     import ats_manage_runtime as runtime
     name, problems = _name(a, args), []
@@ -433,6 +433,8 @@ def check(a, args):
         elif _account_for(a, cfg, s['domain'], (current or {}).get('account')) is None:
             problems.append('No Cloudflare account added on this server can manage %s. Add the one that holds the domain in Settings > This server > Tunnels, '
                             'with a token that has Cloudflare Tunnel > Edit, Zone > Read and DNS > Edit.' % s['domain'])
+    if s['runtime'] == 'compose' and not moving:
+        problems.append("%s is a Docker Compose app with its own volumes. Every copy would have different data, so it cannot be load balanced." % name)
     directory, database = runtime.paths(a, s)
     import ats_api
     env = ats_api.read_env(a, s)
@@ -456,7 +458,7 @@ def _mark(a, tunnel_id, name, role):
         return t
 
 
-def start(a, args):
+def start(a, args, moving=False):
     """Give a site a tunnel of its own on the server it runs on. The site stays up: its DNS record moves only once the new
     tunnel is connected, and everything is put back if a step fails."""
     import ats_manage_runtime as runtime
@@ -467,7 +469,7 @@ def start(a, args):
         if mine.get('role') != 'owner':
             raise _error(a, 'This server only has a copy of %s' % name)
         return dict(_public(a, name, mine), created=False)
-    problems = check(a, {'name': name})['problems']
+    problems = check(a, {'name': name}, moving)['problems']
     if problems:
         raise _error(a, ' '.join(problems))
     outcome, seen = probe(a, s)

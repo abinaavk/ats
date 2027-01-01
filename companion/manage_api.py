@@ -66,7 +66,7 @@ UNIT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$')
 JOB_ID_RE = re.compile(r'^[0-9a-f]{16}$')
 REPO_RE = re.compile(r'^(?:https://|git@)[^\s\x00-\x1f\x7f]{1,2040}$')
 
-RUNTIMES = ('python', 'node', 'static', 'docker')
+RUNTIMES = ('python', 'node', 'static', 'docker', 'compose')
 ACTIONS = ('start', 'stop', 'restart', 'update', 'reinstall_deps', 'rebuild')
 JOB_ACTIONS = ('update', 'reinstall_deps', 'rebuild')
 LOG_SOURCES = ('stdout', 'stderr', 'access', 'error', 'journal')
@@ -81,11 +81,11 @@ RANGES = {
     'cpu_quota': (5, 800),
 }
 ENTRYPOINT_RE = re.compile(r'[A-Za-z_./][A-Za-z0-9_./]{0,150}:[A-Za-z_][A-Za-z0-9_]{0,60}(?:\(\))?')
-INSTALLABLE = ('cloudflared', 'docker', 'git', 'node', 'nodejs-lts', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
+INSTALLABLE = ('cloudflared', 'docker', 'docker-compose', 'git', 'node', 'nodejs-lts', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
 DEPLOY_KEYS = {'name', 'domain', 'port', 'repo_url', 'branch', 'runtime', 'storage_root', 'workers', 'database_mode',
                'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'new_tunnel', 'entrypoint',
-               'build_command', 'start_command', 'static_dir', 'app_server'}
-BUILD_KEYS = {'build_command', 'start_command', 'static_dir', 'app_server'}        # how a service is built and started (ATS docs/app-types.md)
+               'build_command', 'start_command', 'static_dir', 'app_server', 'compose_file', 'compose_service'}
+BUILD_KEYS = {'build_command', 'start_command', 'static_dir', 'app_server', 'compose_file', 'compose_service'}        # how a service is built and started (ATS docs/app-types.md, docs/compose.md)
 PATCH_KEYS = {'domain', 'port', 'branch', 'repo_url', 'workers', 'max_memory_mb', 'cpu_quota',
               'container_port', 'env', 'auto_update', 'tunnel', 'entrypoint'}
 TUNNEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')       # a tunnel's ID (UUID) or name on its ATS server
@@ -276,6 +276,8 @@ def _validate_deploy(src):
         out['runtime'] = 'auto' if src['runtime'] == 'auto' else _runtime(src['runtime'])      # auto: ATS reads it from the code
     if src.get('storage_root') not in (None, ''):
         out['storage_root'] = _abs_path(src['storage_root'], 'storage_root')
+    if src.get('runtime') == 'compose' and src.get('container_port') in (None, ''):        # left open: the Compose file says it
+        src = {k: v for k, v in src.items() if k != 'container_port'}
     _resource_fields(src, out, ('workers', 'max_memory_mb', 'cpu_quota', 'container_port'))
     if 'env' in src:
         out['env'] = _env(src['env'])
@@ -954,8 +956,11 @@ def service_build(name):
     """Change how a service is built and started, and do it. ATS builds beside the running version, which stays when that fails."""
     name = _name(name)
     src = _body()
-    _reject_unknown(src, BUILD_KEYS, 'build')
-    return _job_accepted(start_job('services.build', name, dict(_build_fields(src), name=name)), 'services.build', name)
+    _reject_unknown(src, BUILD_KEYS | {'container_port'}, 'build')
+    args = dict(_build_fields(src), name=name)
+    if 'container_port' in src:                             # Compose only; none: the Compose file says it
+        args['container_port'] = None if src['container_port'] in (None, '') else _int(src['container_port'], 'container_port')
+    return _job_accepted(start_job('services.build', name, args), 'services.build', name)
 
 
 @bp.route('/services/<name>/action', methods=['POST'])

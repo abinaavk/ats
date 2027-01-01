@@ -7,6 +7,7 @@ backup on the server is restored in a place of its own and opened:
 |---|---|---|
 | A service | The archive is unpacked in a private folder beside the backups, the way a real restore does it. Every SQLite database in it goes through SQLite's integrity check, as the service's own user | files, tables, rows |
 | A managed database | A PostgreSQL of its own is made for these minutes, with its own folder and no port, and the dump is loaded there | tables, rows |
+| A Docker Compose app | The archive of its volumes is unpacked too. Its SQLite databases are checked; a PostgreSQL or MySQL of its own is checked for missing files, not started | files, tables, rows |
 
 Your sites keep running, nothing live is written to, and what was unpacked is deleted again. Once a week the newest copy on Google Drive is
 fetched, decrypted and tested in the same way.

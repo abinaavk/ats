@@ -239,6 +239,11 @@ def inspect_tree(root):
     plain = static_folder(root, names) if runtime is None else None
     if plain:
         runtime, app = 'static', dict(framework='Plain HTML', runtime='static', build_command=None, start_command=None, static_dir=plain, note=None)
+    import ats_compose
+    compose = ats_compose.look(root)
+    # A Compose file that only starts a database for development does not make the app a Compose app: it has to hold the website.
+    if compose and compose['web'] and ('Dockerfile' not in names or len(compose['services']) > 1) and next(x for x in compose['services'] if x['name'] == compose['web'])['ports']:
+        runtime = 'compose'
     ports, databases, reads_port, entries, sockets = [], [], False, [], False
     for rel, text in _files(root):
         entries += _entrypoints(rel, text)
@@ -292,7 +297,7 @@ def inspect_tree(root):
                 cur['mixed'] = True
         if d.get('variable') and not cur.get('variable'):
             cur['variable'] = d['variable']
-    dbs = list(summary.values())[:5]
+    dbs = [] if runtime == 'compose' else list(summary.values())[:5]
     container = next((p['port'] for p in ports if p['kind'] == 'dockerfile'), None)
     fixed = [p for p in ports if p['kind'] in ('flask', 'node', 'uvicorn') and not reads_port]
     entries = sorted(entries) if runtime == 'python' else []
@@ -302,11 +307,12 @@ def inspect_tree(root):
         # One worker when the app holds WebSockets: with two, people who are connected to different ones do not see each other.
         app = dict(framework='ASGI app (FastAPI, Starlette, Quart)' if asgi else None, runtime='python', build_command=None, app_server='asgi' if asgi else None,
                    workers=(1 if sockets else 2) if asgi else None, note=None)
-    if runtime == 'docker':
+    if runtime in ('docker', 'compose'):
         app = None
     return {
         'runtime': runtime,
-        'framework': app['framework'] if app else None,
+        'framework': app['framework'] if app else 'Docker Compose' if runtime == 'compose' else None,
+        'compose': compose,
         'app': app,
         'entrypoint': entries[0][1] if entries else None,
         'entrypoint_source': entries[0][2] if entries else None,
@@ -328,7 +334,9 @@ def advice(s_storage, name, result):
     """Words for the deploy dialog: where a local database should live, or why a remote one is not backed up."""
     folder = os.path.join(s_storage, 'database', name) if s_storage and name else None
     lines = []
-    if result.get('database_mode') == 'local' and folder:
+    if result.get('runtime') == 'compose':
+        lines.append(f"Its volumes and data folders are kept in {folder or 'the database folder of the service'}, and ATS backs them up.")
+    elif result.get('database_mode') == 'local' and folder:
         lines.append(f'Keep the database files in {folder} (the app sees it as ATS_DATABASE_DIR). It is the folder ATS backs '
                      'up and the only one besides the app folder the service may write to.')
     elif result.get('database_mode') == 'remote':

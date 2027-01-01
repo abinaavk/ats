@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -260,6 +261,18 @@ def _left_out(a, s, held, made):
     return missing
 
 
+def _only_files(folder):
+    """The files below a folder, by name. Links and the like, which a container may have left in its volume, are removed: what comes next runs as root and must not follow them."""
+    for root, folders, leaves in os.walk(folder):
+        for leaf in folders + leaves:
+            path = os.path.join(root, leaf)
+            kind = os.lstat(path).st_mode
+            if stat.S_ISREG(kind):
+                yield os.path.relpath(path, folder).replace(os.sep, '/')
+            elif not stat.S_ISDIR(kind):
+                os.unlink(path)
+
+
 def _check_service(a, s, b, newest):
     with tempfile.TemporaryDirectory(prefix=SCRATCH, dir=a.BACKUP_DIR, ignore_cleanup_errors=True) as scratch:
         shutil.chown(scratch, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
@@ -271,6 +284,11 @@ def _check_service(a, s, b, newest):
                 size, held = sum(x.file_size for x in entries), {x.filename for x in entries}
             _room(a, scratch, size, 'it')
             a._safe_extract_zip(archive, folder)              # the unpacking of a real restore, which also checks every file's checksum
+            if s['runtime'] == 'compose':                     # the data of a Compose app is one archive inside it
+                import ats_compose
+                _room(a, scratch, size, 'it')
+                if ats_compose.unpack(folder):
+                    held = set(_only_files(folder))
         except (zipfile.BadZipFile, ValueError, EOFError, zipfile.zlib.error) as error:
             raise Bad(f'it could not be unpacked ({str(error)[:200]})') from None
         for root, _, leaves in os.walk(folder):

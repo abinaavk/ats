@@ -725,6 +725,9 @@ def check(a, args):
         found = ats_move.check(a, {'name': name})
         if mine:
             found['problems'].append(f"{name} has a live copy already.")
+    for x in found['names']:
+        if runtime.row(a, x)['runtime'] == 'compose':
+            found['problems'].append(f'{x} is a Docker Compose app. Its volumes cannot be kept in step on two servers, so it gets no live copy. You can move it, and back it up.')
     found.update(_facts(a), files=[])
     for x in found['names']:
         value = ats_datamap.records(a).get(x) or {}

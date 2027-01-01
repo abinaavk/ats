@@ -241,14 +241,18 @@ def unit_text(a, s, job, main):
         elif key.strip() not in OURS and not re.match(r'Environment="?(PORT|PATH)=', line):
             keep.append(line)
     before = []
-    if s['runtime'] == 'docker':
+    if s['runtime'] in ats_apps.CONTAINERS:
         given = shlex.split(start)
         docker = given[0]
         for option in ('--publish', '--name'):
             if option in given:
                 at = given.index(option)
                 del given[at:at + 2]
-        given[2:2] = ['--name', 'ats-' + service]
+        if s['runtime'] == 'compose':                          # the part that answers visitors, once more, with another command
+            import ats_compose
+            given = given[:given.index('up')] + ['run', '--rm', '--no-deps', '-T', '--name', 'ats-' + service, (ats_compose.read(a, s) or {'x-ats': {'web': 'web'}})['x-ats']['web']]
+        else:
+            given[2:2] = ['--name', 'ats-' + service]
         command = ats_apps.quoted(given + words)
         quiet = lambda words: f'-/bin/sh -c "{docker} {words} ats-{service} >/dev/null 2>&1"'       # what docker says here does not belong in the job's log
         before = ['ExecStartPre=' + quiet('rm -f')]
