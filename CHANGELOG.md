@@ -15,4 +15,5 @@ The first numbered version. From here on a server installs versions like this on
 - The tables of a database can be looked at from the Monitor, without being able to change them.
 - Docker Compose apps can have a live copy on a second server. It is about a minute behind; changing places on purpose loses nothing.
 - The Linux updates that wait on a server can be seen and installed from the Monitor, security updates on their own. ATS never restarts the server or removes a package for them.
+- Any site can ask its visitors to sign in, without a change to its code. Turn it on in the Sign-in tab of a service.
 - While a site restarts or is down, its visitors see a "Back soon" page in place of Cloudflare's error. Each server has a switch for it in Settings > This server.

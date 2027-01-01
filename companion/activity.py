@@ -22,6 +22,7 @@ RULES = [
     ('DELETE', rf'/api/manage/services/{NAME}', 'service_deleted', 'path'),
     ('POST', rf'/api/manage/services/{NAME}/redeploy', 'service_redeployed', 'path'),
     ('POST', rf'/api/manage/services/{NAME}/build', 'service_built', 'path'),
+    ('PUT', rf'/api/manage/services/{NAME}/private', 'sign_in_changed', 'path'),
     ('POST', rf'/api/manage/services/{NAME}/tests', 'test_copy_made', 'path'),
     ('PATCH', rf'/api/manage/services/{NAME}/tests/[^/]+', 'test_copy_kept', 'path'),
     ('DELETE', rf'/api/manage/services/{NAME}/tests/[^/]+', 'test_copy_deleted', 'path'),

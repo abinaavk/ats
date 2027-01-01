@@ -88,6 +88,7 @@ OPS = [(m, re.compile(p), kind, op) for m, p, kind, op in (
     ('PATCH', r'/api/manage/services/([^/]+)', 'service', 'services.config.set'),
     ('POST', r'/api/manage/services/([^/]+)/redeploy', 'service', 'services.redeploy'),
     ('POST', r'/api/manage/services/([^/]+)/build', 'service', 'services.build'),
+    ('PUT', r'/api/manage/services/([^/]+)/private', 'service', 'private.set'),
     ('POST', r'/api/manage/services/([^/]+)/tests', 'service', 'preview.create'),
     ('PATCH', r'/api/manage/services/([^/]+)/tests/[^/]+', 'service', 'preview.extend'),
     ('DELETE', r'/api/manage/services/([^/]+)/tests/[^/]+', 'service', 'preview.delete'),
