@@ -694,7 +694,32 @@ def refresh_unit(a, name, s, say=None):
     return current
 
 
-def update(a, name, s, log=None, rebuild=False, reinstall=False):
+def _inside(a, directory, old, new):
+    return user(a, ['git', 'merge-base', old, new], directory) == user(a, ['git', 'rev-parse', old], directory)
+
+
+def _still_there(a, s, directory, commit):
+    """After a fetch: this commit has to be on the branch."""
+    branch = s.get('branch') or 'main'
+    try:
+        on_branch = _inside(a, directory, commit, 'FETCH_HEAD')
+    except a.ServiceOpError:
+        on_branch = False                                     # unknown here: it was taken off the branch before it was fetched
+    if not on_branch:
+        raise a.ServiceOpError(f'{commit[:7]} is not on {branch} any more, so there is nothing to deploy', 'conflict')
+
+
+def _bring(a, s, directory, commit):
+    """The code of exactly this commit, which has to be on the branch and newer than what is here. What is newer already stays."""
+    git_remote(a, ['git', 'fetch', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url'))
+    _still_there(a, s, directory, commit)
+    if _inside(a, directory, commit, 'HEAD'):
+        return 'Already up to date'
+    return user(a, ['git', 'merge', '--ff-only', commit], directory)
+
+
+def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
+    """`commit`: bring exactly this one, the one whose checks passed, and not what was pushed after it."""
     started = time.time()
     # Progress goes to whoever asked (the CLI menu prints it, webhooks log it). Only step names and short
     # commit ids are reported, never git output, so a repository URL or token cannot leak through it.
@@ -727,9 +752,12 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             adopt_gh(a, name, s, directory, say)
             if ats_apps.staged(s):
                 # Built beside the running version: until it is complete nothing here changes, and a build that fails stays a message.
-                say(f'Getting the latest code of origin/{branch}...')
+                say(f'Getting {commit[:7]} from origin/{branch}...' if commit else f'Getting the latest code of origin/{branch}...')
                 step(a, 'clone', lambda: git_remote(a, ['git', 'fetch', 'origin', branch], directory, s.get('repo_url')))
                 wanted = user(a, ['git', 'rev-parse', 'FETCH_HEAD'], directory)
+                if commit:                                        # the one whose checks passed; what is newer already stays
+                    _still_there(a, s, directory, commit)
+                    wanted = before if current_branch == branch and _inside(a, directory, commit, 'HEAD') else commit
                 if current_branch == branch and user(a, ['git', 'rev-list', '--count', wanted + '..' + before], directory) != '0':
                     raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
                                            'Look at it with: git log origin/' + branch + '..HEAD, then redeploy or reset it by hand.', 'conflict')
@@ -740,11 +768,12 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
             if current_branch != branch:
                 say(f'Switching to branch {branch}...')
                 if not ats_apps.staged(s): git_remote(a,['git','fetch','origin',branch],directory,s.get('repo_url'))
-                user(a,['git','checkout','-B',branch,wanted if ats_apps.staged(s) else 'FETCH_HEAD'],directory)
-            say(f'Pulling the latest code from origin/{branch}...')
+                user(a,['git','checkout','-B',branch,wanted if ats_apps.staged(s) else commit or 'FETCH_HEAD'],directory)
+            say(f'Getting {commit[:7]} from origin/{branch}...' if commit else f'Pulling the latest code from origin/{branch}...')
             try:
                 output = (user(a, ['git', 'merge', '--ff-only', wanted], directory) if ats_apps.staged(s) else        # exactly what was built
-                          step(a, 'clone', lambda: git_remote(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url'))))
+                          step(a, 'clone', lambda: _bring(a, s, directory, commit) if commit else
+                               git_remote(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url'))))
             except a.ServiceOpError as error:
                 if 'fast-forward' in str(error):
                     raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
@@ -1814,6 +1843,8 @@ def run(a, op, args):
         if not isinstance(ref, str) or len(ref) > 200 or (commit is not None and (not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40,64}', commit))) \
                 or not isinstance(delivery, str) or (delivery and not re.fullmatch('[A-Za-z0-9_-]{1,100}', delivery)):
             raise ValueError('Invalid delivery')
+        if args.get('exact') not in (None, True) or args.get('exact') and not commit:
+            raise ValueError('exact needs the commit')
         event = a.record_webhook_event(name, 'push', ref, commit, 'accepted', 'Sent by the Monitor', delivery=delivery, signature='verified')
         if not s.get('auto_update', 1):
             a.update_webhook_event(event, 'skipped', 'Auto update is turned off for this service')
@@ -1825,7 +1856,7 @@ def run(a, op, args):
         try:
             while True:
                 try:
-                    outcome = update(a, name, row(a, name), log=getattr(a, 'api_log', None))
+                    outcome = update(a, name, row(a, name), log=getattr(a, 'api_log', None), **({'commit': commit} if args.get('exact') else {}))
                     break
                 except a.ServiceBusyError:
                     if time.monotonic() >= deadline: raise
