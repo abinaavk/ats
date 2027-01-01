@@ -83,7 +83,7 @@ Databases page or option **B**. See [docs/databases.md](docs/databases.md).
 
 ## Fleet operations
 
-Version visibility and one-click update, one-time pairing codes, key rotation, a fleet overview (CPU, memory, disk), alerts
+Numbered versions ([docs/releases.md](docs/releases.md)), one-click update and a way back, one-time pairing codes, key rotation, a fleet overview (CPU, memory, disk), alerts
 (ntfy, Telegram, webhook), registry backups and restore, and the audit trail are described in
 [docs/fleet-operations.md](docs/fleet-operations.md).
 

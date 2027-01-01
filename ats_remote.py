@@ -188,7 +188,7 @@ def _dispatch(store, data, authenticated=None):
         if not isinstance(data.get('back', False), bool):
             raise PublicError('back must be true or false')
         try:
-            return ats_update.update(data.get('targets', 'both'), restart=data.get('restart', True), back=data.get('back', False))
+            return ats_update.update(data.get('targets', 'both'), restart=data.get('restart', True), **({'back': True} if data.get('back') else {}))
         except ats_update.UpdateError as exc:
             raise PublicError(str(exc)) from None
     if isinstance(kind, str) and kind.startswith('term.'):
