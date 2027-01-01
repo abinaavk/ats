@@ -399,6 +399,17 @@ TUNNEL_BACKOFF = (5, 10)
 
 
 def restart_tunnel(unit, runner=run):
+    """Restart cloudflared while a second one serves its sites (ats_steady)."""
+    if runner is not run:
+        return _restart_tunnel(unit, runner)
+    import ats_steady
+    try:
+        ats_steady.restart(unit, lambda: _restart_tunnel(unit, runner))
+    except ats_steady.Refused as error:
+        raise ValueError(str(error)) from None
+
+
+def _restart_tunnel(unit, runner):
     """Restart cloudflared, tolerating a slow start that systemd recovers by itself."""
     failure = None
     for attempt in range(TUNNEL_RETRIES):

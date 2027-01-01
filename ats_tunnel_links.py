@@ -7,7 +7,7 @@ server. Two things do ride on a tunnel, and resetting that tunnel cuts them for 
 * on the server that runs the Monitor, the Monitor's own hostname (a route to its local port, 9998 by default). Every server's
   outbound connection goes to that hostname, so resetting that tunnel briefly cuts every server off from the Monitor.
 
-Every deploy, port or domain change restarts the tunnel that serves the app. Keeping these "server link" routes on a tunnel of
+Every new site, port or domain change restarts the tunnel that serves the app (its sites stay up, see ats_steady). Keeping these "server link" routes on a tunnel of
 their own (the server tunnel, `server_tunnel` in ATS's config.yml) means app work never restarts it.
 
 Moving routes (tunnels.routes.move) is done so that nothing goes dark: every route is added to the new tunnel first, its DNS
@@ -26,6 +26,7 @@ import urllib.request
 
 import yaml
 
+import ats_steady
 import ats_tunnels as tunnels
 from ats_tunnels import TunnelError
 
@@ -326,7 +327,7 @@ def discover(a):
         if not argv:
             continue
         unit = os.path.basename(unit_path)[:-len('.service')]
-        if unit in known_units:
+        if unit in known_units or ats_steady.MARK in unit:
             continue
         config = None
         for i, word in enumerate(argv):

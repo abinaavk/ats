@@ -83,10 +83,31 @@ route, so the site stays up; the answer's `warnings` say where to point the reco
 Deleting a tunnel ATS created stops it, removes its unit, config and credentials and the DNS records that point at it, and deletes
 it in Cloudflare. Deleting one ATS did not create only removes it from the list.
 
+## Restarts
+
+cloudflared reads its file only when it starts, so a new, changed or removed address takes a restart. ATS does it so that the sites on that
+tunnel miss no visit (`ats_steady.py`):
+
+1. A second cloudflared starts with the new file, as a unit named `<unit>-relief-…`, and connects to the same tunnel.
+2. The normal unit restarts and connects again. The second one serves the visitors meanwhile.
+3. The second one finishes the requests it has and ends.
+
+That takes about 7 seconds, and up to half a minute longer while someone downloads something: a request that is being answered is finished, for
+up to 30 seconds. A connection that stays open longer than that, like a live chat, a terminal or a very big download, is cut and has to
+connect again. During these seconds cloudflared needs its memory twice (about 40 MB more).
+
+A file cloudflared does not accept is found out by the second one, so the running tunnel is never touched. When the second one cannot start for
+another reason, or the host does not run systemd, the tunnel is restarted the plain way, and its sites can miss visits for that moment.
+
+Measured with the real cloudflared, eight visitors asking all the time and one slow download (`tests/rehearsal/steady`): the plain restart
+turned away every visitor for 15 seconds, because cloudflared first waits for the download. This way, none of 4,638 was turned away and the
+download was complete. Real Cloudflare was not part of that test.
+
 ## The server link
 
 A joined server reaches its Monitor over a connection it opens itself; that needs no tunnel on the server. Two routes do depend on
-a tunnel, and every deploy, port or domain change restarts the tunnel that holds them:
+a tunnel, and every new site, port or domain change restarts the tunnel that holds them. Another cloudflared serves them meanwhile, but
+a connection that is open all the time, as a server's to its Monitor is, has to connect again:
 
 - this server's own address (`ats_address.py`, port 9997), the Monitor's second way in;
 - on the server that runs the Monitor, the Monitor's own hostname (port 9998). Every server's connection goes there, so a restart of
