@@ -161,6 +161,8 @@ def plan(a, args):
         problems.append('Its database has no web address, and a container cannot reach a database on this server without one. Set the address on the Databases page first.')
     if jobs:
         notes.append(f"Its jobs ({', '.join(jobs[:5])}{' and more' if len(jobs) > 5 else ''}) do not run in a test copy.")
+    if s['runtime'] == 'compose':
+        notes.append('All of its containers run in the copy too, workers included.')
     if s['runtime'] == 'compose' and size:
         notes.append('The live app pauses for some seconds while its data is copied.')
     branches = []

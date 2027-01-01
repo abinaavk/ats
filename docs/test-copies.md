@@ -35,14 +35,14 @@ leaves the earlier one running, and the tab says why. **Update now** does it at 
 
 ## What it does not do
 
-It runs no workers or scheduled tasks, so nothing happens twice. It has no backups, raises no alerts, and does not count as a service in the
+It runs none of the workers and scheduled tasks of the **Jobs** tab, so they do nothing twice. It has no backups, raises no alerts, and does not count as a service in the
 overview. Pushes reach it only by following its branch: it has no webhook.
 
 - **Live copies and a shared address.** A test copy runs on the server it was made on and never takes over. The live site can have a live copy
   on another server all the same.
 - **Moving the site.** A test copy does not move along. It stays on the old server until its time is up, or until the old site there is deleted.
 - **Docker.** A container reaches a managed database through its web address, so set that address first (Databases page). A Docker Compose app is
-  paused for some seconds while its data is copied.
+  paused for some seconds while its data is copied, and all of its containers run in the copy, workers included.
 - **Room.** Copying needs about three times the size of the data while it is made. ATS says so when there is not enough.
 
 ## Deleting
