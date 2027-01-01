@@ -46,7 +46,7 @@ SYSTEM = {'kind': 'system', 'name': 'ATS', 'via': 'daemon'}
 
 # Operations that only look. The Monitor's pages ask for these all the time.
 READS = {'background.list', 'background.preview', 'preview.list', 'preview.plan', 'preview.logs', 'copy.check', 'copy.room.check', 'copy.reach.check', 'copy.status', 'move.check', 'move.room.check', 'move.status', 'move.read', 'services.list', 'services.get', 'services.status_text', 'services.logs', 'services.resources', 'settings.get', 'system.dependencies',
-         'docker.info', 'docker.space.get', 'domains.check', 'ports.suggest', 'webhook.get', 'push.heads', 'repo.inspect', 'backups.list', 'backups.read', 'backups.tests.list', 'operations.get',
+         'docker.info', 'docker.space.get', 'soon.get', 'domains.check', 'ports.suggest', 'webhook.get', 'push.heads', 'repo.inspect', 'backups.list', 'backups.read', 'backups.tests.list', 'operations.get',
          'cloudflare.status', 'cloudflare.config.get', 'cloudflare.config.backups', 'cloudflare.dns.get', 'cloudflare.dns.check', 'tunnels.list',
          'tunnels.get', 'cloudflare.accounts.list', 'cloudflare.accounts.check', 'databases.list', 'databases.backups', 'databases.backup.read',
          'databases.where', 'balance.status', 'balance.check', 'ats.local_state', 'log.list', 'log.settings', 'log.export', 'operations.collect'}

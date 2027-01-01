@@ -83,6 +83,11 @@ Databases page or option **B**. See [docs/databases.md](docs/databases.md). With
 minute of the last days, as a new database or in its own place: [docs/rewind.md](docs/rewind.md). Administrators, and people they
 allow, can look at the rows of a database without changing them: [docs/tables.md](docs/tables.md).
 
+## The "Back soon" page
+
+While a site restarts or is down, its visitors see a short page that opens the site as soon as it is back, in place of Cloudflare's error. Every check still sees that the site is down:
+[docs/back-soon.md](docs/back-soon.md).
+
 ## Docker's disk space
 
 Old images and build cache of ATS's own Docker and Compose services are cleared every night; what an update or a rollback needs, volumes, and everything ATS did not make stay:

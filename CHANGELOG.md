@@ -10,3 +10,8 @@ The first numbered version. From here on a server installs versions like this on
 - Update installs the newest finished version, and the Monitor shows which one each server runs.
 - Go back puts the version before back. A new version that does not stay up is taken back by itself.
 - Adding, changing or removing a site no longer interrupts the other sites on its tunnel.
+- A database can go back to any minute of the last days, in place or as a new database. Turn it on in Databases > Rewind.
+- Old Docker images and build cache of ATS's own services are cleared every night. What an update or a rollback needs stays, and so does everything ATS did not make.
+- The tables of a database can be looked at from the Monitor, without being able to change them.
+- Docker Compose apps can have a live copy on a second server. It is about a minute behind; changing places on purpose loses nothing.
+- While a site restarts or is down, its visitors see a "Back soon" page in place of Cloudflare's error. Each server has a switch for it in Settings > This server.

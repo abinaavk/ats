@@ -270,6 +270,7 @@ class Machine:
         world.case.addCleanup(self.destroy)
         for folder in ('bin', 'state', 'ats_home', 'storage', 'units', 'rotate', 'lib', 'init.d', 'cloudflared', 'gate', 'gate-state'):
             (self.root / folder).mkdir(exist_ok=True)
+        (self.root / 'ats_home/soon.json').write_text('{"on": false}')      # the rules would be this whole machine's: test_soon.py
         self.runtime_dirs()
         for tool, body in harness._FAKES.items():
             if tool not in ('git', 'systemctl', 'node', 'openssl'):

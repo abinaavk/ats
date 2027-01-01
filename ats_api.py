@@ -540,6 +540,9 @@ def run(a,op,args):
     if op in ('docker.space.get','docker.tidy','docker.tidy.set'):
         import ats_docker
         return ats_docker.run(a,op,args)
+    if op in ('soon.get','soon.set'):
+        import ats_soon
+        return ats_soon.run(a,op,args)
     if op in ('tables.list','tables.rows'):
         import ats_tables
         return ats_tables.run(a,op,args)

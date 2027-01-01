@@ -885,6 +885,8 @@ def check_port_listening(port: int, timeout: float = 1.0) -> bool:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
+        import ats_soon
+        sock.bind((ats_soon.SOURCE, 0))                                          # from where the "Back soon" page does not step in
         result = sock.connect_ex(('127.0.0.1', port))
         return result == 0
     except socket.error:
@@ -1771,7 +1773,8 @@ def check_http_health(port: int, path: str = "/", expected: Optional[int] = None
     """Does the app answer HTTP on its port? With `expected`, that exact status; otherwise any status below 500 (a 404 at /
     is a working app that simply has no home page; a 5xx is an app that is up but broken). Returns (ok, what was seen)."""
     import http.client
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    import ats_soon
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout, source_address=(ats_soon.SOURCE, 0))      # sees the app itself, never the "Back soon" page
     try:
         conn.request("GET", path, headers={"Connection": "close", "User-Agent": "ATS-deploy-check/1", "Host": "localhost"})
         status = conn.getresponse().status
@@ -7421,6 +7424,8 @@ async def run_daemon():
         import ats_databases
         import ats_docker
         import ats_restore_test
+        import ats_soon
+        _daemon_task(ats_soon.worker(sys.modules[__name__]))          # what visitors see while a site is down
         _daemon_task(ats_docker.worker(sys.modules[__name__]))        # old images and build cache of ATS's own services
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
         _daemon_task(ats_background.worker(sys.modules[__name__]))
@@ -7453,6 +7458,8 @@ async def run_daemon():
     import ats_operations
     import ats_docker
     import ats_restore_test
+    import ats_soon
+    _daemon_task(ats_soon.worker(sys.modules[__name__]))
     _daemon_task(ats_docker.worker(sys.modules[__name__]))
     _daemon_task(ats_operations.worker(sys.modules[__name__]))
     _daemon_task(ats_background.worker(sys.modules[__name__]))
