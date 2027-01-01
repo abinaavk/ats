@@ -734,4 +734,4 @@ class WorldCase(unittest.TestCase):
             if value:
                 return value
             time.sleep(.2)
-        self.fail(f'{what} did not happen in {seconds} seconds')
+        self.fail(f'{what} did not happen in {seconds} seconds{self.world.doing()}')

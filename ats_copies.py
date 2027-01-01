@@ -643,6 +643,7 @@ def _slot(a, rec):
     """The primary keeps the changes its secondary has not fetched yet."""
     name = _app(rec['peer']['id'])
     with ats_databases.on(rec['engine']), ats_databases.admin(a) as c:
+        c.query("SELECT 1 FROM pg_advisory_lock(hashtext('ats_slot'))")           # until this connection ends: a take-over and the daemon may both be here
         c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name <> $1::name AND NOT active', [name])
         lost = c.query("SELECT 1 FROM pg_replication_slots WHERE slot_name = $1::name AND wal_status = 'lost'", [name]).rows
         if lost:
