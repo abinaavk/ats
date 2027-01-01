@@ -316,6 +316,20 @@ class RewindTests(RewindCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_a_primary_that_just_came_back_does_not_end_its_history(self):
+        import ats_copies
+        rec = {'id': 's1', 'role': 'primary', 'state': 'on', 'engine': {'data': '/x/16-s1', 'unit': 'ats-postgres-s1'}}
+        answers = lambda allowed, **more: [mine for _, mine in ats_rewind.engines(None)] if [
+            setattr(held, 'return_value', value) for held, value in ((sets, {'s1': dict(rec, **more)}), (permit, allowed))] else None
+        with mock.patch.object(ats_databases, '_main', return_value={}), mock.patch.object(ats_copies, 'read') as sets, mock.patch.object(ats_copies, 'allowed') as permit:
+            self.assertEqual(answers(True), [True])
+            self.assertEqual(answers(False), [None])                         # it has not heard yet whether the other one took over
+            self.assertEqual(answers(True, settling=True), [False])
+            self.assertEqual(answers(False, role='secondary'), [False])
+        with mock.patch.object(ats_rewind, '_state', return_value={'runs': [{'ended': None}], 'paused': None}), mock.patch.object(ats_rewind, '_close') as close:
+            self.assertIsNone(ats_rewind._look_after(None, rec['engine'], True, None))
+            close.assert_not_called()
+
     def test_when_a_new_base_is_wanted(self):
         day, now, mb = 86400, 1e9, 1024 ** 2
         run = lambda age, size=mb: {'bases': [{'at': now - age, 'wal': '000000010000000000000005', 'size': size}]}

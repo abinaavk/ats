@@ -378,14 +378,16 @@ def _words(n):
 
 # ── every minute ────────────────────────────────────────────────────────────
 def engines(a):
-    """(instance, whether this server keeps its history now). The second half of a live copy follows; its primary keeps the history."""
+    """(instance, whether this server keeps its history now). The second half of a live copy follows; its primary keeps the history.
+    None: this server was the primary when it went off, and does not know yet whether it still is. Then nothing is ended and nothing begun."""
     import ats_copies
     main = databases._main(a)
     if main.get('port'):
         yield main, True
     for rec in ats_copies.read(a).values():
         if rec.get('engine'):
-            yield dict(main, **rec['engine']), rec['role'] == 'primary' and rec['state'] in ('on', 'making') and not rec.get('settling') and ats_copies.allowed(rec)
+            first = rec['role'] == 'primary' and rec['state'] in ('on', 'making')
+            yield dict(main, **rec['engine']), (None if first and not ats_copies.allowed(rec) else first and not rec.get('settling'))
 
 
 def tick(a, wait=0):
@@ -438,6 +440,8 @@ def _look_after(a, e, on, mine):
             os.unlink(a._unit_path(unit(e)))
             a.run_root(['systemctl', 'daemon-reload'])
         _write(a, e, None)
+        return None
+    if mine is None:
         return None
     if not mine:
         if _open_run(state) or os.path.exists(a._unit_path(unit(e))) and a.check_systemd_active(unit(e)):
