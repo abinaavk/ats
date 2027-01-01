@@ -66,7 +66,7 @@ UNIT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$')
 JOB_ID_RE = re.compile(r'^[0-9a-f]{16}$')
 REPO_RE = re.compile(r'^(?:https://|git@)[^\s\x00-\x1f\x7f]{1,2040}$')
 
-RUNTIMES = ('python', 'node', 'docker')
+RUNTIMES = ('python', 'node', 'static', 'docker')
 ACTIONS = ('start', 'stop', 'restart', 'update', 'reinstall_deps', 'rebuild')
 JOB_ACTIONS = ('update', 'reinstall_deps', 'rebuild')
 LOG_SOURCES = ('stdout', 'stderr', 'access', 'error', 'journal')
@@ -80,9 +80,11 @@ RANGES = {
     'cpu_quota': (5, 800),
 }
 ENTRYPOINT_RE = re.compile(r'[A-Za-z_./][A-Za-z0-9_./]{0,150}:[A-Za-z_][A-Za-z0-9_]{0,60}(?:\(\))?')
-INSTALLABLE = ('cloudflared', 'docker', 'git', 'node', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
+INSTALLABLE = ('cloudflared', 'docker', 'git', 'node', 'nodejs-lts', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
 DEPLOY_KEYS = {'name', 'domain', 'port', 'repo_url', 'branch', 'runtime', 'storage_root', 'workers', 'database_mode',
-               'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'new_tunnel', 'entrypoint'}
+               'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'new_tunnel', 'entrypoint',
+               'build_command', 'start_command', 'static_dir', 'app_server'}
+BUILD_KEYS = {'build_command', 'start_command', 'static_dir', 'app_server'}        # how a service is built and started (ATS docs/app-types.md)
 PATCH_KEYS = {'domain', 'port', 'branch', 'repo_url', 'workers', 'max_memory_mb', 'cpu_quota',
               'container_port', 'env', 'auto_update', 'tunnel', 'entrypoint'}
 TUNNEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')       # a tunnel's ID (UUID) or name on its ATS server
@@ -270,7 +272,7 @@ def _validate_deploy(src):
     if src.get('branch') not in (None, ''):
         out['branch'] = _branch(src['branch'])
     if src.get('runtime') not in (None, ''):
-        out['runtime'] = _runtime(src['runtime'])
+        out['runtime'] = 'auto' if src['runtime'] == 'auto' else _runtime(src['runtime'])      # auto: ATS reads it from the code
     if src.get('storage_root') not in (None, ''):
         out['storage_root'] = _abs_path(src['storage_root'], 'storage_root')
     _resource_fields(src, out, ('workers', 'max_memory_mb', 'cpu_quota', 'container_port'))
@@ -294,6 +296,25 @@ def _validate_deploy(src):
         out['new_tunnel'] = {'name': _tunnel(wanted.get('name'), 'new tunnel name'), 'account': _account(wanted.get('account'))}
     if src.get('entrypoint') not in (None, ''):
         out['entrypoint'] = _entrypoint(src['entrypoint'])
+    out.update(_build_fields(src))
+    return out
+
+
+def _build_fields(src):
+    """build_command and the like. An empty one is passed on as "none": left out, ATS looks for one in the code."""
+    out = {}
+    for key in BUILD_KEYS & set(src):
+        value = src[key]
+        if value in (None, ''):
+            out[key] = None
+        elif key == 'app_server':
+            if value not in ('wsgi', 'asgi'):
+                raise ApiError('app_server must be wsgi or asgi')
+            out[key] = value
+        else:
+            if not isinstance(value, str) or len(value) > (200 if key == 'static_dir' else 500) or re.search(r'[\x00-\x1f\x7f]', value):
+                raise ApiError(f'{key} must be one line of text')
+            out[key] = value.strip()
     return out
 
 
@@ -925,6 +946,15 @@ def service_redeploy(name):
     if src.get('branch') not in (None, ''):
         args['branch'] = _branch(src['branch'])
     return _job_accepted(start_job('services.redeploy', name, args), 'services.redeploy', name)
+
+
+@bp.route('/services/<name>/build', methods=['POST'])
+def service_build(name):
+    """Change how a service is built and started, and do it. ATS builds beside the running version, which stays when that fails."""
+    name = _name(name)
+    src = _body()
+    _reject_unknown(src, BUILD_KEYS, 'build')
+    return _job_accepted(start_job('services.build', name, dict(_build_fields(src), name=name)), 'services.build', name)
 
 
 @bp.route('/services/<name>/action', methods=['POST'])

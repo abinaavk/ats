@@ -36,6 +36,7 @@ import subprocess
 import threading
 import time
 
+import ats_apps
 import ats_balance
 import ats_databases
 import ats_datamap
@@ -641,6 +642,7 @@ def _slot(a, rec):
     """The primary keeps the changes its secondary has not fetched yet."""
     name = _app(rec['peer']['id'])
     with ats_databases.on(rec['engine']), ats_databases.admin(a) as c:
+        c.query("SELECT 1 FROM pg_advisory_lock(hashtext('ats_slot'))")           # until this connection ends: a take-over and the daemon may both be here
         c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name <> $1::name AND NOT active', [name])
         lost = c.query("SELECT 1 FROM pg_replication_slots WHERE slot_name = $1::name AND wal_status = 'lost'", [name]).rows
         if lost:
@@ -902,7 +904,7 @@ def create(a, args):
             _gate_later(a, rec)
             _line_for(a, rec)
             with ats_databases.on(rec['engine']):
-                about = ask('describe')
+                about = ask('describe', features=sorted(ats_apps.FEATURES))
                 _settings(a, ask, rec, about)
                 if rec['engine']:
                     runtime.step(a, 'move_databases', lambda: _seed(a, rec))
@@ -1626,7 +1628,7 @@ def _round(a, rec, ask=None):
     """What does not stream: settings, code, files, SQLite. On the secondary, with the set's turn."""
     ask = ask or _asker(a, rec, 20)
     with ats_move.awake(*rec['names']):
-        about = ask('describe')                               # the other one is the primary and answers: only now is anything here replaced
+        about = ask('describe', features=sorted(ats_apps.FEATURES))                               # the other one is the primary and answers: only now is anything here replaced
         if rec.get('aside'):
             rec = _set_aside(a, rec)
         with ats_databases.on(rec['engine']):

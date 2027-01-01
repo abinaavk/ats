@@ -528,6 +528,9 @@ class ServiceConfig:
     cpu_quota: int = 50
     runtime: str = "python"   # ✅ "python" or "node"
     entrypoint: str = "app:app"   # what gunicorn loads (Python services): module:object
+    app_server: str = ""          # Python: "asgi" runs the app with uvicorn's worker (FastAPI and the like)
+    command: str = ""             # ExecStart, ready to write, and PATH: a Node app with its own start command, a static site
+    path: str = ""                # (ats_apps.exec_start)
 
 
     def __post_init__(self):
@@ -760,6 +763,7 @@ class DatabaseManager:
             ("database_mode", "TEXT DEFAULT 'local'"),   # 'local': files in database/<name>, backed up; 'remote': elsewhere
             ("tunnel", "TEXT"),                          # the tunnel (ats_tunnels.py) that serves it; NULL: the default tunnel
             ("entrypoint", "TEXT"),                      # Python: the module:object gunicorn loads; NULL: app:app
+            ("app_server", "TEXT"), ("build_command", "TEXT"), ("start_command", "TEXT"), ("static_dir", "TEXT"), ("node", "TEXT"),   # ats_apps.py; all NULL: as before
         ):
             if col in existing_cols:
                 continue
@@ -1612,10 +1616,24 @@ cloudflare = CloudflareManager(CLOUDFLARE_CONFIG)
 #   SYSTEMD SERVICE GENERATION
 # ==============================================================================
 
+ASGI_WORKER = "uvicorn_worker.UvicornWorker"
+
+
 def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, db_dir: str, own_config: bool = True) -> str:
     """Generate systemd service file — supports Python (gunicorn) and Node.js (npm start)"""
 
-    if config.runtime == "node":
+    if config.command:
+        exec_start = config.command
+        env_block = f'Environment="PATH={config.path}"'
+        if config.runtime == "node":
+            # Only the tunnel on this server talks to the app, so servers that read HOST or HOSTNAME listen here only.
+            env_block += (
+                f'\nEnvironment="NODE_ENV=production"\n'
+                f'Environment="PORT={config.port}"\n'
+                f'Environment="HOST=127.0.0.1"\n'
+                f'Environment="HOSTNAME=127.0.0.1"'
+            )
+    elif config.runtime == "node":
         exec_start = f"/usr/bin/npm start"
         env_block  = (
             f'Environment="PATH=/usr/local/bin:/usr/bin:/bin"\n'
@@ -1629,6 +1647,7 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
         exec_start = (
             f"{api_dir}/venv/bin/gunicorn \\\n"
             f"    --config {api_dir}/gunicorn.conf.py \\\n"
+            + (f"    --worker-class {ASGI_WORKER} \\\n" if config.app_server == "asgi" else "") +
             f"    --bind 127.0.0.1:{config.port} \\\n"
             f"    --access-logfile {log_dir}/access.log \\\n"
             f"    --error-logfile {log_dir}/error.log \\\n"
@@ -1644,11 +1663,14 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
             f"{api_dir}/venv/bin/gunicorn \\\n"
             f"    --bind 127.0.0.1:{config.port} \\\n"
             f"    --workers {config.workers} \\\n"
-            f"    --worker-class sync \\\n"
-            f"    --timeout 120 \\\n"
-            f"    --max-requests 1000 \\\n"
-            f"    --max-requests-jitter 100 \\\n"
-            f"    --worker-connections 1000 \\\n"
+            # An ASGI worker holds WebSockets and streams that a restart after 1000 requests would cut.
+            + (f"    --worker-class {ASGI_WORKER} \\\n"
+               f"    --timeout 120 \\\n" if config.app_server == "asgi" else
+               f"    --worker-class sync \\\n"
+               f"    --timeout 120 \\\n"
+               f"    --max-requests 1000 \\\n"
+               f"    --max-requests-jitter 100 \\\n"
+               f"    --worker-connections 1000 \\\n") +
             f"    --access-logfile {log_dir}/access.log \\\n"
             f"    --error-logfile {log_dir}/error.log \\\n"
             f"    --log-level info \\\n"
@@ -3141,6 +3163,15 @@ def service_reinstall_deps(name: str, svc, log: Callable = _print_log, rebuild_v
     service_path = get_service_path(svc['storage_path'], name)
     runtime = _svc_field(svc, 'runtime', 'python')
 
+    import ats_apps
+    if ats_apps.new_style(dict(svc)):
+        # A build, a static site or an ASGI app: installed, built and checked like an update, which also restarts it.
+        import ats_manage_runtime
+        started = time.time()
+        ats_manage_runtime.update(sys.modules[__name__], name, dict(svc), log=log, reinstall=True)
+        return {"ok": True, "runtime": runtime, "rebuilt_venv": False, "packages_installed": None,
+                "duration": round(time.time() - started, 1), "message": "dependencies reinstalled and the service restarted"}
+
     with service_lock(name):
         # ── Node.js ──────────────────────────────────────────────────────
         if runtime == "node":
@@ -3499,7 +3530,9 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
         swapped = stopped = False
         kept = []
         was_active = check_systemd_active(name)
+        import ats_apps
         import ats_manage_runtime
+        unit_before = None
         try:
             # Clone first, beside the running code: a wrong URL, a missing branch or no access changes nothing.
             log("[1/6] Cloning new repository...")
@@ -3514,6 +3547,12 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
             if not os.path.isdir(staging) or os.path.islink(staging):
                 raise RuntimeError("Git clone completed but the new checkout was not found")
             log("Repository cloned", "success")
+            built = ats_apps.staged(dict(svc))
+            if built:                               # while the old version still runs: a build that fails changes nothing
+                log("Building the new version...")
+                current = dict(_svc_dict(svc), name=name, runtime=runtime)
+                ats_apps.settings_files(sys.modules[__name__], service_path, staging)
+                ats_apps.prepare(sys.modules[__name__], current, staging)
 
             log("[2/6] Stopping service...")
             stopped = True
@@ -3555,7 +3594,10 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
             # Exactly what a first deploy and the Monitor's redeploy install. New code whose packages do not install is not kept:
             # this used to be only a warning, and a repository without requirements.txt lost the Flask its first deploy had.
             log("[4/6] Building the Docker image..." if runtime == "docker" else "[4/6] Installing dependencies...")
-            ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime=runtime))
+            if not built:
+                current = dict(_svc_dict(svc), name=name, runtime=runtime)
+                ats_manage_runtime.dependencies(sys.modules[__name__], current)
+            unit_before = ats_apps.adopt(sys.modules[__name__], dict(svc), current)
             log("Dependencies installed", "success")
 
             # Start service
@@ -3601,6 +3643,7 @@ def service_redeploy(name: str, svc, repo_url: str, branch: str = "main", log: C
                     elif os.path.lexists(service_path):
                         os.unlink(service_path)
                     os.rename(saved, service_path)
+                    ats_apps.unadopt(sys.modules[__name__], dict(svc), unit_before)
                     if runtime == "docker":
                         ats_manage_runtime.dependencies(sys.modules[__name__], dict(_svc_dict(svc), name=name, runtime="docker"))
                     _systemctl("start", name)

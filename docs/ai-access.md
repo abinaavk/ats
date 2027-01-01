@@ -10,7 +10,7 @@ that server's own rules and shows its waiting requests.
 | read | services.list, services.get, services.logs, operations.get, ports.suggest, domains.check, webhook.get, … | Allow |
 | create | services.deploy | Allow |
 | edit | services.config.set, services.env.set, services.resources, webhook.set, cloudflare.dns.set | Allow |
-| deploy | services.redeploy (a fresh clone; needs `repo_url`), deployments.rollback | Allow |
+| deploy | services.redeploy (a fresh clone; needs `repo_url`), services.build (build again, with other settings if given), deployments.rollback | Allow |
 | control | services.action (start, stop, restart, update = pull and restart), backups.create | Allow |
 | delete | services.delete, services.logs.clear | Ask |
 | secrets | environment values and webhook secrets in what the AI reads | Off |

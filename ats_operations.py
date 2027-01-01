@@ -11,6 +11,7 @@ import sqlite3
 import time
 import zipfile
 
+import ats_apps
 import ats_manage_runtime as runtime
 
 DEFAULTS = dict(health_enabled=False, health_path='/', expected_status=200,
@@ -122,11 +123,21 @@ def checkout(a, s, sha, action, detail=None):
         if before == sha:
             raise ValueError('This commit is already checked out')
         record = begin(a, s, action, before)
-        changed = False
+        changed = moved = False
+        fresh = unit_before = None
+        was = dict(s)
         try:
+            if ats_apps.staged(s):                       # built beside the running version, which serves until this one is complete
+                fresh = ats_apps.Staged(a, s, directory, sha)
+                runtime.step(a, 'deps', fresh.build)
             runtime.step(a, 'checkout', lambda: runtime.user(a, ['git', 'checkout', '--detach', sha], directory, stream=True))
             changed = True
-            runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, s))
+            if fresh:
+                moved = True
+                runtime.step(a, 'swap', fresh.swap)
+            else:
+                runtime.step(a, 'build' if s['runtime'] == 'docker' else 'deps', lambda: runtime.dependencies(a, s))
+            unit_before = ats_apps.adopt(a, was, s)
             def health():
                 if not a.health_check_deployment(s['name'], s['port']):
                     raise a.ServiceOpError(what + ' failed deployment health checks')
@@ -137,11 +148,15 @@ def checkout(a, s, sha, action, detail=None):
             a.audit_log(audit, s['name'], dict(detail or {}, commit=sha))
         except Exception as error:
             recovery = ''
+            if was.get('node') != s.get('node'):
+                ats_apps.unadopt(a, was, unit_before)
+                s['node'] = was.get('node')
             if changed and before:
                 runtime.log(a, what + ' failed: restoring the code that was running before', 'warn')
                 try:
                     runtime.step(a, 'recover', lambda: runtime.user(a, ['git', 'checkout', '--detach', before], directory))
-                    runtime.dependencies(a, s)
+                    if fresh: moved and fresh.undo()
+                    else: runtime.dependencies(a, s)
                     a._systemctl_and_verify('restart', s['name'])
                     recovery = '; previous code restored'
                 except Exception:
@@ -149,6 +164,8 @@ def checkout(a, s, sha, action, detail=None):
             finish(a, record, 'failed', commit(a, s), str(error) + recovery)
             a.audit_log(audit + '_FAILED', s['name'], dict(detail or {}, commit=sha))
             raise a.ServiceOpError(a.redact_repo_url(str(error)) + recovery)
+        finally:
+            if fresh: fresh.clean()
 
 
 def config(a, name):

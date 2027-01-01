@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 
+import ats_apps
 import ats_github
 import ats_old_receiver
 import ats_turn
@@ -82,8 +83,9 @@ def unit(a, s, own_config=True):
     logs = os.path.join(directory, 'logs')
     cfg = a.ServiceConfig(name=s['name'], port=s['port'], domain=s['domain'], storage_path=s['storage_path'],
                           repo_url=s['repo_url'], workers=s['workers'], max_memory_mb=s['max_memory_mb'],
-                          cpu_quota=s['cpu_quota'], runtime=s['runtime'], entrypoint=s.get('entrypoint') or 'app:app')
+                          cpu_quota=s['cpu_quota'], runtime=s['runtime'], entrypoint=s.get('entrypoint') or 'app:app', app_server=s.get('app_server') or '')
     if s['runtime'] != 'docker':
+        cfg.command, cfg.path = ats_apps.exec_start(s, directory, logs) or ('', '')
         content = a.generate_systemd_service(cfg, directory, logs, database, own_config=own_config)
         return content.replace('# Environment\n', f'# Environment\nEnvironmentFile=-{directory}/.ats.env\n')
     docker = shutil.which('docker')
@@ -133,7 +135,7 @@ def logrotate(a, s):
 
 
 STEP_TITLES = {
-    'tunnel': 'Making its own tunnel', 'clone': 'Getting the code', 'deps': 'Installing dependencies', 'build': 'Building the Docker image', 'unit': 'Writing the systemd unit',
+    'tunnel': 'Making its own tunnel', 'clone': 'Getting the code', 'deps': 'Installing dependencies', 'compile': 'Building the app', 'swap': 'Putting the new version in place', 'build': 'Building the Docker image', 'unit': 'Writing the systemd unit',
     'cloudflare': 'Adding the Cloudflare route', 'start': 'Starting the service', 'health': 'Checking that the service is healthy',
     'backup': 'Backing up', 'stop': 'Stopping the service', 'disable': 'Disabling at boot', 'container': 'Removing the container and image',
     'files': 'Deleting service files', 'backups': 'Deleting backups', 'record': 'Removing the service from ATS', 'reload': 'Reloading systemd',
@@ -217,6 +219,8 @@ def dependencies(a, s, recreate=False):
             raise ValueError('Docker runtime requires a Dockerfile in the repository root; Compose is unsupported')
         argv = ['docker', 'build'] + (['--no-cache'] if recreate else []) + ['-t', 'ats-' + s['name'] + ':latest', '.']
         user(a, argv, directory, timeout=1800, stream=True)
+    elif s['runtime'] in ats_apps.BUILT and ats_apps.new_style(s):
+        ats_apps.prepare(a, s, directory)
     elif s['runtime'] == 'node':
         if not os.path.isfile(os.path.join(directory, 'package.json')):
             raise ValueError('Node runtime requires package.json')
@@ -230,6 +234,8 @@ def dependencies(a, s, recreate=False):
         if os.path.isfile(req):
             user(a, [python, '-m', 'pip', 'install', '-r', req], directory, stream=True)
         user(a, [python, '-m', 'pip', 'install', 'gunicorn', 'flask'], directory, stream=True)
+        if ats_apps.new_style(s):
+            ats_apps.prepare(a, s, directory)
 
 
 def sql(a, statement, values=()):
@@ -265,8 +271,9 @@ def validate(a, args, current=None):
     s['repo_url'] = a.validate_git_url(s.get('repo_url', ''))
     s['branch'] = a.validate_branch(s['branch'])
     s['domain'] = a.validate_domain(s.get('domain', ''), exclude_name=s['name'] if current else None)
-    if s['runtime'] not in ('python', 'node', 'docker'):
-        raise ValueError('runtime must be python, node or docker')
+    auto = s['runtime'] == 'auto' and not current              # what it is, is read from the code once that is here (ats_apps.settle)
+    if s['runtime'] not in ats_apps.RUNTIMES and not auto:
+        raise ValueError('runtime must be python, node, static or docker')
     s['workers'] = a.validate_workers(s['workers'])
     s['max_memory_mb'] = a.validate_memory(s['max_memory_mb'])
     s['cpu_quota'] = a.validate_cpu(s['cpu_quota'])
@@ -280,7 +287,7 @@ def validate(a, args, current=None):
         s['storage_path'] = a.validate_storage(s.get('storage_root') or settings['storage_root'])
     safe_path(s['storage_path'])
     if s.get('entrypoint'):
-        if s['runtime'] != 'python':
+        if s['runtime'] != 'python' and not auto:
             raise ValueError('An app entry point only applies to Python services')
         s['entrypoint'] = a.validate_entrypoint(s['entrypoint'])
         if s['entrypoint'] == 'app:app': s['entrypoint'] = None        # the default
@@ -291,11 +298,9 @@ def validate(a, args, current=None):
         # Variables from the service's environment file override the unit's own Environment= lines in systemd, whatever
         # their order. A Node service gets PORT from ATS (the port its route and health check use): a PORT variable would
         # silently move the app to another port and take the site down.
-        reserved = {'node': {'PORT'}}.get(s['runtime'], set())
-        clash = sorted(set(s['env']) & reserved)
-        if clash:
-            raise ValueError(f"{', '.join(clash)} is set by ATS for Node services (it is always the service's port, {s['port']}). "
-                             "Remove it from the environment variables; change the port in the configuration instead.")
+        no_port_variable(s)
+    if not auto:
+        ats_apps.validate(s)
     if not current or 'tunnel' in args:
         s['tunnel'] = tunnel_choice(a, s.get('tunnel'))
         import ats_balance
@@ -308,6 +313,12 @@ def validate(a, args, current=None):
         raise ValueError('auto_update must be boolean')
     s['auto_update'] = bool(s.get('auto_update', True))
     return s
+
+
+def no_port_variable(s):
+    if s['runtime'] == 'node' and 'PORT' in (s.get('env') or {}):
+        raise ValueError(f"PORT is set by ATS for Node services (it is always the service's port, {s['port']}). "
+                         "Remove it from the environment variables; change the port in the configuration instead.")
 
 
 def tunnel_choice(a, wanted):
@@ -390,6 +401,7 @@ def deploy(a, args, staged=None):
             made_tunnel = step(a, 'tunnel', lambda: own_tunnel(a, wanted_tunnel))
             s['tunnel'] = made_tunnel['id']
             cf = cf_for(a, s)
+        import ats_balance
         import ats_operations as ops
         record = ops.begin(a, s, 'deploy')
         a.audit_log('DEPLOY_START', name, {'runtime': s['runtime']})
@@ -403,6 +415,9 @@ def deploy(a, args, staged=None):
             step(a, 'clone', lambda: git_remote(a, ['git', 'clone', '--progress', '--branch', s['branch'], '--single-branch', '--', s['repo_url'], directory], os.path.dirname(directory), s['repo_url']))
             if staged:
                 at_commit(a, directory, staged)
+            elif not ats_balance.shared(a).get(name):          # a copy for load balancing is what its main server is
+                ats_apps.settle(a, s, directory, set(args))
+                no_port_variable(s)
             logs = os.path.join(directory, 'logs')
             if os.path.lexists(logs):
                 if os.path.islink(logs) or not os.path.isdir(logs):
@@ -432,8 +447,8 @@ def deploy(a, args, staged=None):
                 step(a, 'start', start)
                 step(a, 'health', health)
             secret = a.generate_webhook_secret()
-            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']))
+            sql(a, '''INSERT INTO services(name,port,domain,storage_path,repo_url,workers,max_memory_mb,cpu_quota,branch,runtime,container_port,auto_update,webhook_secret,database_mode,tunnel,entrypoint,app_server,build_command,start_command,static_dir,node)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', tuple(s[k] for k in ('name','port','domain','storage_path','repo_url','workers','max_memory_mb','cpu_quota','branch','runtime','container_port')) + (int(s.get('auto_update', True)), secret, s['database_mode'], s.get('tunnel'), s['entrypoint']) + tuple(s.get(k) for k in ats_apps.FIELDS))
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time()-started))
             ops.finish(a, record, 'success', ops.commit(a,s))
             a.audit_log('DEPLOY_SUCCESS', name)
@@ -614,6 +629,9 @@ def _unit_edits(old, new):
         'workers': [(r'--workers \d+', f'--workers {new["workers"]}')],
         'entrypoint': [(r'(?m)^(\s+)[A-Za-z_][\w.]*:\w+(?:\(\))?[ \t]*$', lambda m: m.group(1) + (new.get('entrypoint') or 'app:app'))],
     }
+    if new['runtime'] == 'static':
+        edits['port'] = [(r'--port \d+', f'--port {port}')]
+        return edits
     edits['port'] = ([(r'(?m)^Environment="PORT=\d+"$', f'Environment="PORT={port}"')] if new['runtime'] == 'node'
                      else [(r'--bind 127\.0\.0\.1:\d+', f'--bind 127.0.0.1:{port}')])
     return edits
@@ -627,6 +645,15 @@ def edit_unit(a, old, new, text, fields):
     for field in fields:
         if unit(a, dict(old, **{field: new[field]})) == template:
             continue                                     # ATS does not keep this setting in the unit (e.g. workers with gunicorn.conf.py)
+        if field in ats_apps.FIELDS and new['runtime'] in ats_apps.BUILT:
+            wanted = unit(a, new)                        # how a Node app or a static site is started is these two lines
+            for line in (r'(?m)^ExecStart=.*$', r'(?m)^Environment="PATH=.*$'):
+                found = re.search(line, wanted)
+                if not found or not re.search(line, text):
+                    missing.append(field)
+                    break
+                text = re.sub(line, lambda m: found.group(0), text)
+            continue
         for pattern, replacement in edits.get(field, [(None, None)]):
             if pattern is None or not re.search(pattern, text):
                 missing.append(field)
@@ -667,20 +694,26 @@ def refresh_unit(a, name, s, say=None):
     return current
 
 
-def _bring(a, s, directory, commit):
-    """The code of exactly this commit, which has to be on the branch and newer than what is here. What is newer already stays."""
-    branch = s.get('branch') or 'main'
-    git_remote(a, ['git', 'fetch', 'origin', branch], directory, s.get('repo_url'))
+def _inside(a, directory, old, new):
+    return user(a, ['git', 'merge-base', old, new], directory) == user(a, ['git', 'rev-parse', old], directory)
 
-    def inside(old, new):
-        return user(a, ['git', 'merge-base', old, new], directory) == user(a, ['git', 'rev-parse', old], directory)
+
+def _still_there(a, s, directory, commit):
+    """After a fetch: this commit has to be on the branch."""
+    branch = s.get('branch') or 'main'
     try:
-        on_branch = inside(commit, 'FETCH_HEAD')
+        on_branch = _inside(a, directory, commit, 'FETCH_HEAD')
     except a.ServiceOpError:
         on_branch = False                                     # unknown here: it was taken off the branch before it was fetched
     if not on_branch:
         raise a.ServiceOpError(f'{commit[:7]} is not on {branch} any more, so there is nothing to deploy', 'conflict')
-    if inside(commit, 'HEAD'):
+
+
+def _bring(a, s, directory, commit):
+    """The code of exactly this commit, which has to be on the branch and newer than what is here. What is newer already stays."""
+    git_remote(a, ['git', 'fetch', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url'))
+    _still_there(a, s, directory, commit)
+    if _inside(a, directory, commit, 'HEAD'):
         return 'Already up to date'
     return user(a, ['git', 'merge', '--ff-only', commit], directory)
 
@@ -710,20 +743,37 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
         record = ops.begin(a,s,'rebuild' if rebuild else 'dependencies' if reinstall else 'update',before)
         current_branch = user(a, ['git','branch','--show-current'],directory)
         a.audit_log('UPDATE_STARTED', name)
-        previous_unit = None
-        rebuilt = False
+        previous_unit = node_unit = fresh = None
+        rebuilt = moved = False
+        was = dict(s)
         try:
             # Fetch/reset is the same branch policy used by the webhook and manual updates.
             branch = s.get('branch') or 'main'
             adopt_gh(a, name, s, directory, say)
+            if ats_apps.staged(s):
+                # Built beside the running version: until it is complete nothing here changes, and a build that fails stays a message.
+                say(f'Getting {commit[:7]} from origin/{branch}...' if commit else f'Getting the latest code of origin/{branch}...')
+                step(a, 'clone', lambda: git_remote(a, ['git', 'fetch', 'origin', branch], directory, s.get('repo_url')))
+                wanted = user(a, ['git', 'rev-parse', 'FETCH_HEAD'], directory)
+                if commit:                                        # the one whose checks passed; what is newer already stays
+                    _still_there(a, s, directory, commit)
+                    wanted = before if current_branch == branch and _inside(a, directory, commit, 'HEAD') else commit
+                if current_branch == branch and user(a, ['git', 'rev-list', '--count', wanted + '..' + before], directory) != '0':
+                    raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
+                                           'Look at it with: git log origin/' + branch + '..HEAD, then redeploy or reset it by hand.', 'conflict')
+                if wanted != before or rebuild or reinstall:
+                    say(f'Building the new version ({wanted[:7]}) while the site runs...')
+                    fresh = ats_apps.Staged(a, s, directory, wanted)
+                    step(a, 'deps', fresh.build)
             if current_branch != branch:
                 say(f'Switching to branch {branch}...')
-                git_remote(a,['git','fetch','origin',branch],directory,s.get('repo_url'))
-                user(a,['git','checkout','-B',branch,commit or 'FETCH_HEAD'],directory)
+                if not ats_apps.staged(s): git_remote(a,['git','fetch','origin',branch],directory,s.get('repo_url'))
+                user(a,['git','checkout','-B',branch,wanted if ats_apps.staged(s) else commit or 'FETCH_HEAD'],directory)
             say(f'Getting {commit[:7]} from origin/{branch}...' if commit else f'Pulling the latest code from origin/{branch}...')
             try:
-                output = step(a, 'clone', lambda: _bring(a, s, directory, commit) if commit else
-                              git_remote(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url')))
+                output = (user(a, ['git', 'merge', '--ff-only', wanted], directory) if ats_apps.staged(s) else        # exactly what was built
+                          step(a, 'clone', lambda: _bring(a, s, directory, commit) if commit else
+                               git_remote(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url'))))
             except a.ServiceOpError as error:
                 if 'fast-forward' in str(error):
                     raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
@@ -738,17 +788,21 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
             previous_unit = refresh_unit(a, name, s, say) if s.get('runtime') != 'docker' else None
             if previous_unit is not None:
                 say('The way this service is started was brought up to date with this ATS version.')
-            if unchanged and not rebuild and not reinstall and s.get('runtime') != 'docker' and previous_unit is None:
+            if unchanged and not rebuild and not reinstall and s.get('runtime') != 'docker' and previous_unit is None and fresh is None:
                 ops.finish(a,record,'success',ops.commit(a,s))
                 say('Already up to date: nothing to deploy', 'success')
                 return {'ok': True, 'status': 'active' if a.check_systemd_active(name) else 'inactive', 'message': 'Already up to date', 'updated': False}
             if before and after and before != after:
                 say(f'New code pulled ({before[:7]} -> {after[:7]})')
             changed = user(a, ['git','diff','--name-only',before,'HEAD','--','requirements.txt','package.json','package-lock.json'], directory) if before else ''
-            if s.get('runtime') == 'docker' or changed or reinstall or rebuild:
+            if fresh:
+                moved = True
+                step(a, 'swap', fresh.swap)
+            elif s.get('runtime') == 'docker' or changed or reinstall or rebuild or (s.get('build_command') and not unchanged):
                 say('Rebuilding the Docker image...' if s.get('runtime') == 'docker' else 'Dependencies changed: reinstalling them...')
                 rebuilt = True
                 step(a, 'build' if s.get('runtime') == 'docker' else 'deps', lambda: dependencies(a, s, recreate=reinstall))
+            node_unit = ats_apps.adopt(a, was, s)
             say('Restarting the service...')
             def health():
                 if not a.health_check_deployment(name, s['port']):
@@ -765,6 +819,11 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
             say('Service restarted with new code', 'success')
             return {'ok': True, 'status': 'active', 'message': 'Service restarted with new code', 'updated': True}
         except Exception as error:
+            if fresh and moved:
+                fresh.undo()
+            if was.get('node') != s.get('node'):
+                ats_apps.unadopt(a, was, node_unit)
+                s['node'] = was.get('node')
             if previous_unit is not None:          # the new start command did not come up healthy: go back to the previous one
                 try:
                     atomic(a._unit_path(name), previous_unit, 0o644)
@@ -803,6 +862,12 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
                     a._systemctl('restart', name)
                 except Exception:
                     pass
+            elif moved:                            # the same code, built again: the old build is back
+                try:
+                    a._systemctl_and_verify('restart', name)
+                    recovery = '; the previous build was put back and restarted'
+                except Exception:
+                    recovery = '; the previous build was put back, but the service did not start: check its logs'
             message = a.redact_repo_url(str(error)) + recovery
             ops.finish(a,record,'failed',ops.commit(a,s),message)
             sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds,error_message) VALUES (?,?,?,?)', (name,'failed',time.time()-started,message))
@@ -810,9 +875,81 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
             if recovery:
                 raise a.ServiceOpError(message) from error
             raise
+        finally:
+            if fresh:
+                fresh.clean()
 
 
-REBUILT = {'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env', '.ats.database.json'}
+def build_settings(a, args):
+    """Change how a service is built and started (ats_apps.py), and do it: the running version is only replaced once the new one is
+    built and answers. Always builds, also when nothing changed."""
+    name = args.get('name', '')
+    if set(args) - {'name', 'build_command', 'start_command', 'static_dir', 'app_server'}:
+        raise ValueError('Unknown build setting')
+    started = time.time()
+    with a.service_lock(a.validate_service_name(name)):
+        import ats_balance
+        import ats_operations as ops
+        s = row(a, name)
+        if s['runtime'] == 'docker':
+            raise a.ServiceOpError('A Docker service is built by its Dockerfile. Change the Dockerfile in the repository instead.', 'unsupported')
+        if inside_unit(name):
+            raise a.ServiceOpError('This would restart the service that is doing the work. Run it from the ATS menu on the server.', 'conflict')
+        directory, _ = paths(a, s)
+        if not os.path.isdir(directory):
+            raise a.ServiceOpError(f'The code folder for {name} is missing ({directory}). Redeploy the service to recreate it.', 'conflict')
+        new = ats_apps.validate(dict(s, **{k: v for k, v in args.items() if k != 'name'}))
+        head = user(a, ['git', 'rev-parse', 'HEAD'], directory)
+        active = a.check_systemd_active(name)
+        record = ops.begin(a, new, 'build', head)
+        fresh, unit_before, moved, changed = None, None, False, False
+        fields = sorted(k for k in ats_apps.FIELDS if (new.get(k) or None) != (s.get(k) or None))
+        a.audit_log('BUILD_STARTED', name, {'fields': fields})
+        try:
+            if ats_apps.staged(new):
+                fresh = ats_apps.Staged(a, new, directory, head)
+                step(a, 'deps', fresh.build)
+            else:
+                step(a, 'deps', lambda: dependencies(a, new))
+            with ats_balance.turn(a, name):
+                if fresh:
+                    moved = True
+                    step(a, 'swap', fresh.swap)
+                unit_before = step(a, 'unit', lambda: ats_apps.adopt(a, s, new))
+                changed = True
+                if active:
+                    def health():
+                        if not a.health_check_deployment(name, new['port']):
+                            raise a.ServiceOpError('The service does not answer correctly with these settings')
+                    step(a, 'start', lambda: a._systemctl_and_verify('restart', name))
+                    step(a, 'health', health)
+            ops.finish(a, record, 'success', head)
+            sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds) VALUES (?,?,?)', (name, 'success', time.time() - started))
+            a.audit_log('BUILD', name, {'fields': fields})
+            return {'name': name, 'changed': fields, 'restarted': active, 'domain': s['domain']}
+        except Exception as error:
+            if moved:
+                fresh.undo()
+            if changed:
+                ats_apps.unadopt(a, s, unit_before)
+            recovery = '; nothing was changed'
+            if active and (moved or changed):
+                try:
+                    a._systemctl_and_verify('restart', name)
+                    recovery = '; the previous version was put back and restarted'
+                except Exception:
+                    recovery = '; the previous version was put back, but the service did not start: check its logs'
+            message = a.redact_repo_url(str(error)).rstrip().rstrip('.') + recovery
+            ops.finish(a, record, 'failed', head, message)
+            sql(a, 'INSERT INTO deployments(service_name,status,duration_seconds,error_message) VALUES (?,?,?,?)', (name, 'failed', time.time() - started, message))
+            a.audit_log('BUILD_FAILED', name, {'error': message})
+            raise a.ServiceOpError(message, getattr(error, 'code', 'failed')) from error
+        finally:
+            if fresh:
+                fresh.clean()
+
+
+REBUILT = {'.ats.build.json', 'venv', '.venv', 'node_modules', '__pycache__', '.pytest_cache', '.git', 'logs', '.ats.env', '.ats.docker.env', '.ats.database.json'}
 DATA_FILE = re.compile(r'\.(db|sqlite|sqlite3|db3)(-wal|-shm|-journal)?$', re.I)
 
 
@@ -822,11 +959,11 @@ def carry_over(a, old, new, say):
 
     Files git does not track (ignored ones too) move over unless the new checkout has its own; database files always move,
     because the live data is worth more than the copy in a repository. Returns [(from, to)] for put_back()."""
-    moves, kept_new = [], []
+    moves, kept_new, made = [], [], ats_apps.made_before(old)
 
     def move(relative):
         source, target = os.path.join(old, relative), os.path.join(new, relative)
-        if REBUILT & set(relative.split(os.sep)) or not os.path.lexists(source):
+        if REBUILT & set(relative.split(os.sep)) or ats_apps.is_built(relative, made) or not os.path.lexists(source):
             return
         if os.path.isdir(source) and not os.path.islink(source) and os.path.isdir(target) and not os.path.islink(target):
             for child in sorted(os.listdir(source)):
@@ -1498,6 +1635,7 @@ INSTALLABLE = {
     # Not in the distributions: from Cloudflare's own package repository, added first (see cloudflare_repository).
     'cloudflared': {'binary': 'cloudflared', 'apt': ['cloudflared'], 'dnf': ['cloudflared'], 'label': 'cloudflared'},
     # Its server programs are not on the PATH on Debian and Ubuntu (see installed_program).
+    'nodejs-lts': {'binary': None, 'label': 'Node.js for apps that need a newer one'},      # from nodejs.org, beside the server's own (ats_apps.install_node)
     'postgresql': {'binary': 'postgres', 'apt': ['postgresql'], 'dnf': ['postgresql-server', 'postgresql-contrib'], 'label': 'PostgreSQL'},
 }
 CLOUDFLARE_PACKAGES = 'https://pkg.cloudflare.com'
@@ -1566,6 +1704,14 @@ def install_dependency(a, args):
     if not isinstance(name, str) or name not in INSTALLABLE: raise ValueError('Only ' + ', '.join(sorted(INSTALLABLE)) + ' can be installed from here')
     spec = INSTALLABLE[name]
     log = getattr(a, 'api_log', lambda message, level='info': None)
+    if name == 'nodejs-lts':
+        with global_lock(a):
+            made = step(a, 'install', lambda: ats_apps.install_node(a, log))
+        if made['already']:
+            return {'installed': False, 'already': True, 'name': 'Node.js', 'version': made['version'], 'warnings': []}
+        a.audit_log('DEPENDENCY_INSTALL', 'SYSTEM', {'name': name, 'version': made['version']})
+        return {'installed': True, 'name': 'Node.js', 'version': made['version'], 'warnings': [],
+                'next': "Apps that need a newer Node.js than the server's own use it from their next deploy or build. The others keep the one they have."}
     warnings = []
     with global_lock(a):
         if installed_program(name):
@@ -1667,7 +1813,7 @@ def run(a, op, args):
     if op in ats_tunnels.OPS: return ats_tunnels.run(a, op, args)
     if op in ats_balance.OPS: return ats_balance.run(a, op, args)
     if op in DNS_OPS: return dns_ops(a, op, args)
-    if op not in {'cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore','system.install','cloudflare.status','cloudflare.sync','cloudflare.restart','services.deploy','services.delete','services.config.set','services.resources','services.action','webhook.test','webhook.deliver','services.redeploy'}:
+    if op not in {'cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore','system.install','cloudflare.status','cloudflare.sync','cloudflare.restart','services.deploy','services.delete','services.config.set','services.resources','services.action','services.build','webhook.test','webhook.deliver','services.redeploy'}:
         raise a.ServiceOpError('Unsupported operation','unsupported')
     if op in ('cloudflare.config.get','cloudflare.config.set','cloudflare.config.backups','cloudflare.config.restore'): return cloudflare_file(a,op,args)
     if op=='system.install': return install_dependency(a,args)
@@ -1675,6 +1821,7 @@ def run(a, op, args):
     if op=='services.deploy': return deploy(a,args)
     if op=='services.delete': return delete(a,args)
     if op=='services.config.set': return configure(a,args)
+    if op=='services.build': return build_settings(a,args)
     s=row(a,args.get('name','')); name=s['name']
     if op=='services.resources':
         usage=a.service_resource_usage(name,s)
@@ -1742,7 +1889,7 @@ def run(a, op, args):
             directory,_=paths(a,s)
             staging=tempfile.mkdtemp(prefix='.ats-redeploy-',dir=os.path.dirname(directory))
             saved=staging+'-previous'
-            moved=stopped=False; kept=[]
+            moved=stopped=False; kept=[]; unit_before=None
             was_active=a.check_systemd_active(name)
             import ats_operations as ops
             replacement=dict(s,repo_url=repo,branch=branch)
@@ -1750,6 +1897,10 @@ def run(a, op, args):
             try:
                 shutil.chown(staging,user=a.SERVICE_USER,group=a.SERVICE_GROUP)
                 step(a,'clone',lambda:git_remote(a,['git','clone','--progress','--branch',branch,'--single-branch','--',repo,staging],os.path.dirname(directory),repo))
+                built=ats_apps.staged(s)
+                if built:                        # while the old version still runs
+                    ats_apps.settings_files(a,directory,staging)
+                    step(a,'deps',lambda:ats_apps.prepare(a,replacement,staging))
                 stopped=True
                 step(a,'stop',lambda:a._systemctl('stop',name))
                 if os.path.isdir(directory): os.rename(directory,saved); moved=True      # a missing folder is what a redeploy repairs
@@ -1770,7 +1921,8 @@ def run(a, op, args):
                 previous_logs=os.path.join(saved,'logs')
                 if os.path.isdir(previous_logs) and not os.path.islink(previous_logs): shutil.copytree(previous_logs,logs,dirs_exist_ok=True,symlinks=True)
                 if moved: kept=carry_over(a,saved,directory,lambda message,level='info':log(a,message,level))
-                step(a,'build' if s['runtime']=='docker' else 'deps',lambda:dependencies(a,s))
+                if not built: step(a,'build' if s['runtime']=='docker' else 'deps',lambda:dependencies(a,replacement))
+                unit_before=ats_apps.adopt(a,s,replacement)
                 step(a,'start',lambda:a._systemctl_and_verify('start',name))
                 def health():
                     if not a.health_check_deployment(name,s['port']): raise a.ServiceOpError('Replacement failed health check')
@@ -1791,6 +1943,7 @@ def run(a, op, args):
                     put_back(kept)
                     if os.path.isdir(directory): shutil.rmtree(directory)
                     os.rename(saved,directory)
+                    ats_apps.unadopt(a,s,unit_before)
                     if s['runtime']=='docker': dependencies(a,s)
                     a._systemctl_and_verify('start',name)
                 elif stopped and was_active and os.path.isdir(directory):

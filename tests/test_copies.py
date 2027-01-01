@@ -1,6 +1,7 @@
 """Live copies of a site on a second server (ats_copies.py) between disposable servers that really run (tests/machine.py): two real
 PostgreSQL that stream over the real link, with a visitor who saves something all the time."""
 import subprocess
+import sys
 import time
 import unittest
 
@@ -119,6 +120,24 @@ class CutTests(CopyCase):
         """What the Monitor does when a person says that the primary is gone: its record first, then the server."""
         self.world.record[SET] = {'primary': m.id, 'epoch': self.set(m)['epoch'] + 1}
         return m.api('copy.takeover', {'id': SET, 'confirm': 'demo'}, ok=ok)
+
+    def test_a_take_over_and_the_daemon_may_make_the_slot_at_the_same_moment(self):
+        self.copy()
+        self.cloud.power_off()
+        code = f'''import sys, importlib.util
+sys.path.insert(0, {str(machine.ROOT)!r})
+spec = importlib.util.spec_from_file_location('ats_t', {str(self.home.root / 'fixture.py')!r})
+app = importlib.util.module_from_spec(spec); sys.modules['ats_t'] = app; spec.loader.exec_module(app)
+import ats_copies, ats_databases
+rec = ats_copies.read(app)[{SET!r}]
+for _ in range(40):
+    with ats_databases.on(rec['engine']), ats_databases.admin(app) as c:
+        try: c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE NOT active')
+        except Exception as error: pass                                          # another one just did
+    ats_copies._slot(app, rec)
+'''
+        both = [subprocess.Popen([sys.executable, '-c', code], env=self.home.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(4)]
+        self.assertEqual([(p.wait(90), p.stdout.read()[-600:] if p.returncode else '') for p in both], [(0, '')] * 4)
 
     def test_the_primary_loses_its_power_and_nothing_that_was_confirmed_is_missing_from_the_database(self):
         self.copy()

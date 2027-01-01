@@ -34,6 +34,7 @@ import os
 import re
 import secrets
 import time
+import zlib
 
 import yaml
 
@@ -201,13 +202,38 @@ def _connector(a, unit, run, wait=False):
         a.run_root(['systemctl', 'stop', unit] + later)
 
 
+@contextlib.contextmanager
+def _switching(a, t, patience):
+    """One at a time starts or stops this connector. Yields False when another one still does after `patience` seconds."""
+    few = zlib.crc32(t['id'].encode()) % 16                    # a few files for all tunnels, so that a tunnel which is deleted leaves none behind
+    with open(os.path.join(os.path.dirname(_passing(a)), f'balance.switch{few}.lock'), 'a') as lock:
+        end = time.monotonic() + patience
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    yield False
+                    return
+                time.sleep(0.05)
+        yield True
+
+
 def apply(a, t, rec, wait=False):
-    """Make the connector match the state. Returns whether anything was done."""
-    running = bool(a.check_systemd_active(t['service']))
-    if running == (not rec['held']):
-        return False
-    _connector(a, t['service'], not rec['held'], wait)
-    return True
+    """Make the connector match the state. Returns whether anything was done.
+
+    `rec` is what the caller decided, and may be old by now: the daemon's check and an operation (a pause, a move that ends) run in
+    different processes. So what the state says at this moment counts, or a check from before could switch off what was just opened."""
+    with _switching(a, t, 60 if wait else 3) as mine:
+        if not mine:
+            return False                                       # the next check looks again
+        rec = next((r for r in read(a).values() if r.get('tunnel') == t['id']), rec)
+        running = bool(a.check_systemd_active(t['service']))
+        if running == (not rec['held']):
+            return False
+        _connector(a, t['service'], not rec['held'], wait)
+        return True
 
 
 def tick(a, only=None):
@@ -651,7 +677,10 @@ def connections(a, name):
 def env_mark(a, s, tunnel_id):
     """A fingerprint of the service's environment, to see whether two copies have the same one without sending it."""
     import ats_api
+    import ats_apps
     env = ats_api.read_env(a, s)
+    # How it is built and started counts too; under names no variable can have, and only when set, so older copies agree with newer ones.
+    env.update({'(%s)' % k: s[k] for k in ats_apps.CARRIED if s.get(k)})
     return hashlib.sha256((tunnel_id + json.dumps(env, sort_keys=True)).encode()).hexdigest()[:16]
 
 

@@ -41,6 +41,11 @@ DATABASE = dict(NAME, description='The database')
 LIMITS = {'port': number('Port the app listens on', 1, 65535), 'workers': number('Worker processes', 1, 32), 'max_memory_mb': number('Memory limit in MB', 64, 65536),
           'cpu_quota': number('CPU limit in percent of one core', 5, 800)}
 
+BUILD = {'build_command': text('What builds the app, such as npm run build. Left out in a deploy, ATS reads it from the code', maxLength=500),
+         'start_command': text('Node only: what starts it, when that is not npm start', maxLength=500),
+         'static_dir': text('Static sites only: the folder with the finished files, such as dist', maxLength=200),
+         'app_server': choice('Python only: asgi for FastAPI, Starlette and Quart', 'wsgi', 'asgi')}
+
 
 class Op:
     """name: like ATS's own ("services.list"). needs: the group of access.GROUPS, for the description and the MCP hints; the real
@@ -100,6 +105,8 @@ OPS = [
     Op('services.rebuild', 'deploy', 'Pull, reinstall every dependency (or rebuild the Docker image from scratch) and restart. Returns a job_id.', 'POST', S + '/action', {'name': SERVICE}, ['name'], body={'action': 'reinstall_deps'}),
     Op('services.redeploy', 'deploy', 'Deploy a service again from another repository or branch. Returns a job_id.', 'POST', S + '/redeploy',
        {'name': SERVICE, 'repo_url': text('Clone address, https:// or git@'), 'branch': text('Default: the repository\'s', maxLength=100)}, ['name', 'repo_url']),
+    Op('services.build', 'deploy', 'Change how a service is built and started, build it and restart it. The running version stays up while the new one is built, and stays if that fails. Returns a job_id.', 'POST', S + '/build',
+       dict(BUILD, name=SERVICE), ['name']),
     Op('services.rollback', 'deploy', 'Go back to an earlier successful deploy (deployment_id from services.history). Returns a job_id.', 'POST', S + '/rollback',
        {'name': SERVICE, 'deployment_id': number('The deploy to go back to', 1, 2147483647)}, ['name', 'deployment_id'], body=lambda a: {'confirm': a['name']}),
     # settings
@@ -119,8 +126,8 @@ OPS = [
     Op('ports.suggest', 'create', 'A free port for a new service.', 'GET', M + '/ports/suggest'),
     Op('services.deploy', 'create', 'Put a new service on a server from a Git repository, on a domain. Returns a job_id.', 'POST', M + '/services',
        dict(LIMITS, name=dict(NAME, description='Name of the new service'), repo_url=text('Clone address, https:// or git@'), domain=text('Hostname it answers on', maxLength=253), branch=text('Default main', maxLength=100),
-            runtime=choice('Default: the server\'s', 'python', 'node', 'docker'), entrypoint=text('Python only, such as app:app', maxLength=200), env=dict(ENV, description='Environment variables'),
-            container_port=number('Docker only: the port inside the container', 1, 65535), auto_update=flag('Update on a push'), tunnel=text('Tunnel for its domain', maxLength=64)), ['name', 'repo_url', 'domain']),
+            runtime=choice('Default: the server\'s. auto: ATS reads it from the code', 'auto', 'python', 'node', 'static', 'docker'), entrypoint=text('Python only, such as app:app', maxLength=200), env=dict(ENV, description='Environment variables'),
+            container_port=number('Docker only: the port inside the container', 1, 65535), auto_update=flag('Update on a push'), tunnel=text('Tunnel for its domain', maxLength=64), **BUILD), ['name', 'repo_url', 'domain']),
     Op('databases.create', 'create', 'Make a new database. Its password is in the answer once, only if you may see secrets.', 'POST', M + '/databases/db', {'name': dict(NAME, description='Name of the new database')}, ['name']),
     # gone for good
     Op('services.delete', 'delete', 'Delete a service with its files, route and DNS record. This cannot be undone; backups are kept unless you say otherwise. Returns a job_id.', 'DELETE', S,

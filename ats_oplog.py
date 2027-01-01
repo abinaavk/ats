@@ -56,7 +56,8 @@ TARGETS = {'domains.check': 'domain', 'databases.host': 'domain', 'databases.whe
 SAFE_ARGS = {'name', 'new_name', 'service', 'domain', 'port', 'branch', 'runtime', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'action',
              'source', 'filename', 'id', 'backup_id', 'deployment_id', 'commit', 'ref', 'delivery', 'gdrive', 'scheduled', 'auto_update', 'rotate_secret', 'tunnel',
              'delete_files', 'delete_backups', 'backup_first', 'restart', 'default', 'kind', 'engine', 'database', 'access', 'variable', 'on',
-             'seconds', 'rows', 'targets', 'tool', 'label', 'entrypoint', 'database_mode', 'remove_orphans', 'repo_url', 'before'}
+             'seconds', 'rows', 'targets', 'tool', 'label', 'entrypoint', 'database_mode', 'remove_orphans', 'repo_url', 'before',
+             'app_server', 'build_command', 'start_command', 'static_dir'}
 _SECRET_NAME = re.compile(r'secret|token|passw|credential|api_?key|private|env|url$|dsn|content', re.I)
 _URL_CREDENTIALS = re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@')
 _LONG_TOKEN = re.compile(r'\b(?:gh[pousr]_|github_pat_|atsk_|sk-|xox[abp]-)[A-Za-z0-9_-]{8,}')

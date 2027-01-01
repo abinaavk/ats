@@ -87,6 +87,7 @@ OPS = [(m, re.compile(p), kind, op) for m, p, kind, op in (
     ('DELETE', r'/api/manage/services/([^/]+)', 'service', 'services.delete'),
     ('PATCH', r'/api/manage/services/([^/]+)', 'service', 'services.config.set'),
     ('POST', r'/api/manage/services/([^/]+)/redeploy', 'service', 'services.redeploy'),
+    ('POST', r'/api/manage/services/([^/]+)/build', 'service', 'services.build'),
     ('POST', r'/api/manage/services/([^/]+)/action', 'service', 'services.action'),
     ('POST', r'/api/manage/services/([^/]+)/rollback', 'service', 'deployments.rollback'),
     ('POST', r'/api/manage/services/([^/]+)/webhook/test', 'service', 'webhook.test'),
