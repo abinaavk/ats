@@ -18,6 +18,7 @@ import time
 import ats_apps
 import ats_github
 import ats_old_receiver
+import ats_steady
 import ats_turn
 
 
@@ -1670,7 +1671,7 @@ def cloudflare_file(a, op, args):
                     try:
                         if raw is None: os.unlink(path)
                         else: replace(raw)
-                        restart_tunnel(max_attempts=1, poll_timeout=15)
+                        if not isinstance(exc, ats_steady.Refused): restart_tunnel(max_attempts=1, poll_timeout=15)
                     except Exception:
                         pass
                     first = (str(exc).splitlines() or [type(exc).__name__])[0][:200]

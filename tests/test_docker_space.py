@@ -282,6 +282,9 @@ class Real(Case):
 
     def setUp(self):
         super().setUp()
+        real = mock.patch.dict(os.environ, ATS_DOCKER_SOCKET='/var/run/docker.sock')     # other tests of the same run may have pointed it at nothing
+        real.start()
+        self.addCleanup(real.stop)
         self.addCleanup(subprocess.run, ['docker', 'rmi', '-f', self.TAG, self.OTHER], capture_output=True)
         self.services = ['space-test']
 

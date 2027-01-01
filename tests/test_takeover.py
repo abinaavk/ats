@@ -65,7 +65,10 @@ class TakeoverCase(CopyCase):
         self.until(lambda: machine.judge_query(table, 'SELECT in_step FROM sets', ())[0]['in_step'], 20, 'the judge knowing')
 
     def taken(self, m, began, seconds=60):
-        self.until(lambda: self.world.visit()[0] == 200 and str(m.root) in self.world.visit()[1]['home'], seconds, 'the takeover')
+        def there():                                                             # one visit: a second one may meet a server that is just stopping
+            status, value = self.world.visit()
+            return status == 200 and str(m.root) in value['home']
+        self.until(there, seconds, 'the takeover')
         return time.monotonic() - began
 
 
