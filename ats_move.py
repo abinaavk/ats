@@ -153,7 +153,8 @@ def awake(*names):
 
 
 READS = {'background.list', 'services.get', 'services.list', 'services.logs', 'services.logs.clear', 'services.resources', 'services.status_text', 'operations.get', 'backups.list', 'backups.read',
-         'backups.verify', 'backups.tests.list', 'balance.status', 'databases.list', 'databases.backups', 'databases.backup.read', 'databases.backup.test', 'databases.where', 'repo.inspect', 'webhook.get', 'log.read'}
+         'backups.verify', 'backups.tests.list', 'balance.status', 'databases.list', 'databases.backups', 'databases.backup.read', 'databases.backup.test', 'databases.where', 'repo.inspect', 'webhook.get', 'log.read',
+         'preview.list', 'preview.plan', 'preview.logs', 'preview.update', 'preview.extend', 'preview.delete'}      # the test copies here are switched on, whatever became of their site
 
 
 def guard(a, op, args):
@@ -300,6 +301,10 @@ def check(a, args, alone=False):
             notes.append(f"{other['service']} on {other['server']} uses the database {d['name']} too. Give it the new address after the move.")
         if d['public']:
             notes.append(f"The database {d['name']} is open to the outside. Its web address changes, because each server has an address of its own; its secrets stay the same.")
+    import ats_previews
+    tries = [c for x in names for c in ats_previews.copies(a, x)]
+    if tries:
+        notes.append(f"{'Its test copy stays' if len(tries) == 1 else 'Its test copies stay'} on this server, and will be deleted with the old site here.")
     if len(names) > 1:
         notes.append(f"{', '.join(x for x in names if x != name)} moves too, because it uses the same database.")
     return {'name': name, 'names': names, 'domain': s['domain'], 'domains': [runtime.row(a, x)['domain'] for x in names], 'size': size, 'problems': problems, 'notes': notes,

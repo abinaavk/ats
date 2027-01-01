@@ -444,21 +444,24 @@ def test_database(a, row):
 
 def _newest_dump(a, d, location):
     import ats_databases as databases
-    rows = databases._rows(a, 'SELECT * FROM managed_backups WHERE database_id=? AND location=? ORDER BY created DESC, id DESC LIMIT 1', (d['id'], location))
+    rows = databases._rows(a, 'SELECT * FROM managed_backups WHERE database_id=? AND location=? AND reason<>? ORDER BY created DESC, id DESC LIMIT 1', (d['id'], location, 'test copy'))
     return rows[0] if rows else None
 
 
 def _things(a):
-    """(kind, name, record) of everything here that has backups of its own."""
+    """(kind, name, record) of everything here that has backups of its own. Test copies have none."""
     import ats_databases as databases
     import ats_move
+    import ats_previews
+    copies = ats_previews.copies(a)
+    throwaway = {x for r in copies.values() for x in json.loads(r['databases'])}
     for s in a.db.query('SELECT * FROM services ORDER BY name', fetch_all=True) or []:
         s = dict(s)
-        if not ats_move.asleep(a, s['name']) and (s.get('database_mode') or 'local') != 'remote':
+        if s['name'] not in copies and not ats_move.asleep(a, s['name']) and (s.get('database_mode') or 'local') != 'remote':
             yield 'service', s['name'], s
     if databases.engine(a).get('port'):
         for d in databases._rows(a, 'SELECT * FROM managed_databases ORDER BY name'):
-            if not ats_move.asleep(a, d['name'], 'databases'):
+            if d['id'] not in throwaway and not ats_move.asleep(a, d['name'], 'databases'):
                 yield 'database', d['name'], d
 
 

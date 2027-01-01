@@ -313,7 +313,10 @@ def _single(a, name):
 
 
 def _services(a):
-    return [dict(s) for s in a.db.query('SELECT * FROM services ORDER BY name', fetch_all=True)]
+    """What is watched and backed up: every service but the test copies."""
+    import ats_previews
+    copies = ats_previews.copies(a)
+    return [dict(s) for s in a.db.query('SELECT * FROM services ORDER BY name', fetch_all=True) if s['name'] not in copies]
 
 
 def close_interrupted(a):

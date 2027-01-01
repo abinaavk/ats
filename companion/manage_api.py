@@ -484,7 +484,7 @@ def _sync(op, args=None, timeout=SYNC_TIMEOUT):
         return _ok(ats_call(op, args, timeout))
     args = args or {}
     name = next((str(args[k]) for k in ('name', 'service', 'domain', 'id', 'filename') if isinstance(args.get(k), (str, int))), 'server')
-    lock = next((lock for start, lock in LOCKS if op.startswith(start)), name if op.startswith(('services.', 'operations.', 'webhook.', 'background.')) else 'system:' + op.split('.')[0])
+    lock = next((lock for start, lock in LOCKS if op.startswith(start)), name if op.startswith(('services.', 'operations.', 'webhook.', 'background.', 'preview.')) else 'system:' + op.split('.')[0])
     return _ok(run_job(op, name, args, lock))
 
 
@@ -981,6 +981,74 @@ def _log_source(source):
     if source not in LOG_SOURCES and not (isinstance(source, str) and source.startswith('job:') and JOB_NAME_RE.fullmatch(source[4:])):
         raise ApiError('source must be one of: ' + ', '.join(LOG_SOURCES) + ', or job: and the name of a job')
     return source
+
+
+# ── test copies (ATS docs/test-copies.md) ───────────────────────────────────
+# A copy is always reached through its service, so who may manage the service may manage its copies, and nobody else. ATS checks that they
+# belong together.
+PREVIEW_KEYS = {'branch', 'pull', 'data', 'days', 'env', 'without'}
+
+
+@bp.route('/services/<name>/tests')
+def previews_list(name):
+    return _sync('preview.list', {'name': _name(name)})
+
+
+@bp.route('/services/<name>/tests-plan')
+def previews_plan(name):
+    """What a test copy would be like: branches, variables, size. Changes nothing."""
+    return _sync('preview.plan', {'name': _name(name)})
+
+
+@bp.route('/services/<name>/tests', methods=['POST'])
+def preview_new(name):
+    name, src = _name(name), _body()
+    _reject_unknown(src, PREVIEW_KEYS, 'test copy')
+    args = {'name': name}
+    if (src.get('branch') in (None, '')) == (src.get('pull') in (None, '')):
+        raise ApiError('Give a branch or the number of a pull request')
+    if src.get('pull') not in (None, ''):
+        args['pull'] = _int(src['pull'], 'pull', 1, 9999999)
+    else:
+        args['branch'] = _branch(src['branch'])
+    if 'data' in src:
+        if src['data'] not in ('copy', 'empty'):
+            raise ApiError('data must be copy or empty')
+        args['data'] = src['data']
+    if 'days' in src:
+        args['days'] = _int(src['days'], 'days', 1, 30)
+    if src.get('env'):
+        args['env'] = _env(src['env'])
+    if 'without' in src:
+        if not isinstance(src['without'], list) or len(src['without']) > 200 or not all(isinstance(x, str) and ENV_KEY_RE.fullmatch(x) for x in src['without']):
+            raise ApiError('without must list names of variables')
+        args['without'] = src['without']
+    return _job_accepted(start_job('preview.create', name, args), 'preview.create', name)
+
+
+@bp.route('/services/<name>/tests/<copy>', methods=['PATCH'])
+def preview_extend(name, copy):
+    src = _body()
+    _reject_unknown(src, {'days'}, 'test copy')
+    return _sync('preview.extend', {'name': _name(name), 'copy': _name(copy), 'days': _int(src.get('days'), 'days', 1, 30)})
+
+
+@bp.route('/services/<name>/tests/<copy>', methods=['DELETE'])
+def preview_delete(name, copy):
+    name = _name(name)
+    return _job_accepted(start_job('preview.delete', name, {'name': name, 'copy': _name(copy)}), 'preview.delete', name)
+
+
+@bp.route('/services/<name>/tests/<copy>/update', methods=['POST'])
+def preview_update(name, copy):
+    name = _name(name)
+    return _job_accepted(start_job('preview.update', name, {'name': name, 'copy': _name(copy)}), 'preview.update', name)
+
+
+@bp.route('/services/<name>/tests/<copy>/logs')
+def preview_logs(name, copy):
+    source = _log_source(request.args.get('source', 'stderr'))
+    return _sync('preview.logs', {'name': _name(name), 'copy': _name(copy), 'source': source, 'lines': _int(request.args.get('lines', '200'), 'lines', 1, 2000)})
 
 
 # ── workers and scheduled tasks (ATS docs/background.md) ────────────────────

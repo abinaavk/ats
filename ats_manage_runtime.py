@@ -370,8 +370,9 @@ def at_commit(a, directory, wanted):
     user(a, ['git', 'checkout', '--force', '--detach', wanted['commit']] if wanted.get('detached') else ['git', 'reset', '--hard', wanted['commit']], directory)
 
 
-def deploy(a, args, staged=None):
-    """`staged` ({'commit', 'detached'}): a copy for a move, at that commit and switched off; ats_move.py fills it and starts it."""
+def deploy(a, args, staged=None, preview=None):
+    """`staged` ({'commit', 'detached'}): a copy for a move, at that commit and switched off; ats_move.py fills it and starts it.
+    `preview` (ats_previews.Hook): a test copy of another service, which has its own ref and data."""
     started = time.time()
     name = a.validate_service_name(args.get('name', ''))
     with global_lock(a), a.service_lock(name):
@@ -420,9 +421,14 @@ def deploy(a, args, staged=None):
             os.makedirs(database, mode=0o750)
             for path in (directory, database):
                 shutil.chown(path, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
-            step(a, 'clone', lambda: git_remote(a, ['git', 'clone', '--progress', '--branch', s['branch'], '--single-branch', '--', s['repo_url'], directory], os.path.dirname(directory), s['repo_url']))
+            what = [] if preview else ['--branch', s['branch'], '--single-branch']
+            step(a, 'clone', lambda: git_remote(a, ['git', 'clone', '--progress', *what, '--', s['repo_url'], directory], os.path.dirname(directory), s['repo_url']))
             if staged:
                 at_commit(a, directory, staged)
+            elif preview:                                      # the live service's settings, whatever the code suggests now
+                preview.checkout(s, directory)
+                ats_apps.settle(a, s, directory, set(args) | set(ats_apps.FIELDS) | {'entrypoint', 'workers', 'container_port'})
+                no_port_variable(s)
             elif not ats_balance.shared(a).get(name):          # a copy for load balancing is what its main server is
                 ats_apps.settle(a, s, directory, set(args))
                 no_port_variable(s)
@@ -434,6 +440,8 @@ def deploy(a, args, staged=None):
                 os.mkdir(logs, 0o750)
             shutil.chown(logs, user=a.SERVICE_USER, group=a.SERVICE_GROUP)
             write_env(a, s, s.get('env', {}))
+            if preview:
+                preview.fill(s, directory)
             step(a, 'build' if s['runtime'] in ats_apps.CONTAINERS else 'deps', lambda: dependencies(a, s))
             step(a, 'unit', lambda: atomic(a._unit_path(name), unit(a, s), 0o644))
             logrotate(a, s)
@@ -743,7 +751,9 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
         import ats_operations as ops
         if not os.path.isdir(directory):
             raise a.ServiceOpError(f'The code folder for {name} is missing ({directory}). Redeploy the service to recreate it.', 'conflict')
-        dirty = user(a, ['git','status','--porcelain','--untracked-files=no'], directory)
+        import ats_previews
+        throwaway = ats_previews.find(a, name)                 # a test copy goes wherever its branch goes, also when that was rewritten
+        dirty = '' if throwaway else user(a, ['git','status','--porcelain','--untracked-files=no'], directory)
         if dirty:
             names = [line.strip().split(' ', 1)[-1].strip() for line in dirty.splitlines()]
             raise a.ServiceOpError('Preserve tracked local changes before updating: ' + ', '.join(names[:5]) + (' and more' if len(names) > 5 else '') +
@@ -772,7 +782,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
                 if commit:                                        # the one whose checks passed; what is newer already stays
                     _still_there(a, s, directory, commit)
                     wanted = before if current_branch == branch and _inside(a, directory, commit, 'HEAD') else commit
-                if current_branch == branch and user(a, ['git', 'rev-list', '--count', wanted + '..' + before], directory) != '0':
+                if not throwaway and current_branch == branch and user(a, ['git', 'rev-list', '--count', wanted + '..' + before], directory) != '0':
                     raise a.ServiceOpError(f'The copy on this server has commits that origin/{branch} does not, so it cannot be fast-forwarded. '
                                            'Look at it with: git log origin/' + branch + '..HEAD, then redeploy or reset it by hand.', 'conflict')
                 if wanted != before or rebuild or reinstall:
@@ -785,7 +795,12 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
                 user(a,['git','checkout','-B',branch,wanted if ats_apps.staged(s) else commit or 'FETCH_HEAD'],directory)
             say(f'Getting {commit[:7]} from origin/{branch}...' if commit else f'Pulling the latest code from origin/{branch}...')
             try:
-                output = (user(a, ['git', 'merge', '--ff-only', wanted], directory) if ats_apps.staged(s) else        # exactly what was built
+                def rewritten():
+                    if not ats_apps.staged(s):
+                        git_remote(a, ['git', 'fetch', 'origin', branch], directory, s.get('repo_url'))
+                    return user(a, ['git', 'reset', '--hard', wanted if ats_apps.staged(s) else 'FETCH_HEAD'], directory)
+                output = (step(a, 'clone', rewritten) if throwaway else
+                          user(a, ['git', 'merge', '--ff-only', wanted], directory) if ats_apps.staged(s) else        # exactly what was built
                           step(a, 'clone', lambda: _bring(a, s, directory, commit) if commit else
                                git_remote(a, ['git', 'pull', '--ff-only', 'origin', s.get('branch') or 'main'], directory, s.get('repo_url'))))
             except a.ServiceOpError as error:
@@ -1375,6 +1390,10 @@ def delete(a, args):
         warnings.append(message)
         log(message, 'warn')
 
+    import ats_previews
+    for copy in ats_previews.copies(a, name):                  # test copies go with their service
+        log(f'Deleting its test copy {copy}...')
+        warnings += ats_previews.remove(a, copy)['warnings']
     with global_lock(a), a.service_lock(name):
         s = row(a, name)
         import ats_balance
@@ -1494,7 +1513,8 @@ def delete(a, args):
             if problem and problem is not MISSING: warn(problem)
         step(a, 'reload', reload)
         a.audit_log('SERVICE_DELETE', name, {'warnings': len(warnings)})
-        return {'deleted': True, 'warnings': warnings}
+    ats_previews.cleared(a, name)
+    return {'deleted': True, 'warnings': warnings}
 
 
 

@@ -433,6 +433,9 @@ def check(a, args, moving=False):
         elif _account_for(a, cfg, s['domain'], (current or {}).get('account')) is None:
             problems.append('No Cloudflare account added on this server can manage %s. Add the one that holds the domain in Settings > This server > Tunnels, '
                             'with a token that has Cloudflare Tunnel > Edit, Zone > Read and DNS > Edit.' % s['domain'])
+    import ats_previews
+    if ats_previews.find(a, name):
+        problems.append('%s is a test copy, which stays on this server by itself until it is deleted.' % name)
     if s['runtime'] == 'compose' and not moving:
         problems.append("%s is a Docker Compose app with its own volumes. Every copy would have different data, so it cannot be load balanced." % name)
     directory, database = runtime.paths(a, s)

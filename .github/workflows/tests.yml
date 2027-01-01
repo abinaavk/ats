@@ -48,6 +48,8 @@ jobs:
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_compose_servers 3
       - name: Workers and scheduled tasks follow their site
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_background_servers 2
+      - name: Test copies of a branch never touch the live site
+        run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_previews_servers 3
       - name: Live copies on a second server
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_copies 4
       - name: The second server takes over by itself

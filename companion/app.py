@@ -460,9 +460,15 @@ def api_host():
     return jsonify(dict(host_snapshot(), timestamp=datetime.datetime.now().strftime('%H:%M:%S')))
 
 
+def live_services():
+    """Every service, without the test copies: one that does not start is no reason to report trouble."""
+    copies = {r['name'] for r in dbq('SELECT name FROM previews', fetch_all=True) or []} if table_exists('previews') else ()
+    return [s for s in dbq('SELECT * FROM services ORDER BY name', fetch_all=True) or [] if s['name'] not in copies]
+
+
 @app.route('/api/overview')
 def api_overview():
-    svcs = dbq('SELECT * FROM services ORDER BY name', fetch_all=True) or []
+    svcs = live_services()
     svc_list = []
     for s in svcs:
         state = systemd_state(s['name'])
@@ -544,7 +550,7 @@ def api_database():
 @app.route('/api/stats')
 
 def api_stats():
-    svcs = dbq('SELECT * FROM services ORDER BY name', fetch_all=True) or []
+    svcs = live_services()
     out = []
     total_deploys = total_success = total_backups = 0
     has_dep, has_bk, has_metrics = table_exists('deployments'), table_exists('backups'), table_exists('metrics_history')
