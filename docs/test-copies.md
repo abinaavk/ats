@@ -46,6 +46,12 @@ overview. Pushes reach it only by following its branch: it has no webhook.
   paused for some seconds while its data is copied, and all of its containers run in the copy, workers included.
 - **Room.** Copying needs about three times the size of the data while it is made. ATS says so when there is not enough.
 
+## The tunnel
+
+A new address takes a restart of the tunnel that carries it, as with every new site ([tunnels](tunnels.md)). So when a copy is made and when it is
+deleted, every site on that tunnel can miss a visit at that moment, the live one included. The live site itself is not restarted, and a new commit
+in the copy does not restart the tunnel.
+
 ## Deleting
 
 A copy is deleted with its code, data, databases, address and logs when its time is up, when you delete it, and when its service is deleted.

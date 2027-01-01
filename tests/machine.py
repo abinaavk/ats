@@ -646,6 +646,7 @@ class Writer(threading.Thread):
         super().__init__(daemon=True)
         self.world, self.n, self.pause = world, first, pause
         self.saved, self.gaps, self.two, self.bad, self.longest = [], [], 0, None, 0
+        self.refused = set()                                                     # what came back instead: 530 is no tunnel, 502 a site that is down
         self.halt = threading.Event()
         self.start()
 
@@ -664,6 +665,7 @@ class Writer(threading.Thread):
                     self.bad = None
             else:
                 self.bad = self.bad or now
+                self.refused.add(status)
             self.n += 1
             time.sleep(self.pause)
 
