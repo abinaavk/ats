@@ -543,6 +543,9 @@ def run(a,op,args):
     if op in ('soon.get','soon.set'):
         import ats_soon
         return ats_soon.run(a,op,args)
+    if op.startswith('linux.updates.'):
+        import ats_patches
+        if op in ats_patches.OPS:return ats_patches.run(a,op,args)
     if op in ('tables.list','tables.rows'):
         import ats_tables
         return ats_tables.run(a,op,args)

@@ -93,6 +93,11 @@ While a site restarts or is down, its visitors see a short page that opens the s
 Old images and build cache of ATS's own Docker and Compose services are cleared every night; what an update or a rollback needs, volumes, and everything ATS did not make stay:
 [docs/docker-space.md](docs/docker-space.md).
 
+## Linux updates
+
+Each server's Linux updates, security updates apart from the others, with what restarts while they install: seen and installed from the Monitor.
+[docs/linux-updates.md](docs/linux-updates.md).
+
 ## Fleet operations
 
 Numbered versions ([docs/releases.md](docs/releases.md)), one-click update and a way back, one-time pairing codes, key rotation, a fleet overview (CPU, memory, disk), alerts

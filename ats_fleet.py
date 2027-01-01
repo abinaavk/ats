@@ -18,6 +18,7 @@ import ats_status
 
 INTERVAL = 60
 REPEAT_DOWN = 6 * 3600
+PATIENCE = 3 * 86400               # Linux security updates that wait for longer than this are worth a message
 MAX_EVENTS = 200
 log = logging.getLogger('ats.fleet')
 
@@ -72,7 +73,7 @@ def compact(data, now):
                             for p in d.get('problems') or [] if isinstance(p, dict)][:10], 'uptime': (data or {}).get('host', {}).get('uptime'),
             'ats': ((data or {}).get('ats') or {}).get('short'), 'companion': ((data or {}).get('companion') or {}).get('short'),
             'legacy': bool((data or {}).get('legacy')), 'update_blocked': update_blocks(data), 'update_waiting': update_waiting(data),
-            'versions': versions(data)}
+            'versions': versions(data), 'linux': (data or {}).get('linux') if isinstance((data or {}).get('linux'), dict) else None}
 
 
 class Finding(tuple):
@@ -180,6 +181,21 @@ def health(entry, name, data, watch):
     return found
 
 
+def linux(entry, name, data, watch, now):
+    """Linux security updates that have waited for days: announced once, and once when they are in. A server whose ATS does not look says nothing."""
+    found = (data or {}).get('linux')
+    if not watch.get('linux', True) or not isinstance(found, dict):
+        return []
+    flags, n, since = entry.setdefault('flags', {}), found.get('security') or 0, found.get('since')
+    if n and since and now - since > PATIENCE and not flags.get('linux'):
+        flags['linux'] = True
+        return [Finding('warn', f"{name}: {n} Linux security update{'s' * (n != 1)} {'have' if n != 1 else 'has'} waited for {int((now - since) // 86400)} days. Install them in Settings > This server", 'linux:security', 'warn')]
+    if not n and flags.get('linux'):
+        flags['linux'] = False
+        return [Finding('recovered', f'{name}: its Linux security updates are installed', 'linux:security', 'warn')]
+    return []
+
+
 def safely(probe, server):
     """One server's check, whatever happens: an unexpected error is that server's failure, never the whole cycle's."""
     try:
@@ -253,6 +269,7 @@ def present_keys(data):
     keys.update(f"alert:{a.get('kind')}:{a.get('name')}" for a in (data or {}).get('alerts') or [] if isinstance(a, dict))
     keys.update('mount:' + m['path'] for m in metrics.get('mounts') or [] if isinstance(m, dict) and m.get('path') and not m.get('mounted'))
     keys.update('smart:' + str(d.get('device')) for d in metrics.get('smart') or [] if isinstance(d, dict) and (d.get('problems') or not d.get('available', True)))
+    keys.update('linux:' + k for k in ('security', 'restart') if ((data or {}).get('linux') or {}).get(k))
     return keys
 
 
@@ -307,7 +324,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
         reply) costs that server its details for one cycle; it must never stop the whole cycle from being saved."""
         try:
             entry['metrics'] = compact(data, now)
-            return resources(entry, name, data, thresholds) + cpu_heat(entry, name, data, thresholds) + mounts(entry, name, data, watch) + health(entry, name, data, watch) \
+            return resources(entry, name, data, thresholds) + cpu_heat(entry, name, data, thresholds) + mounts(entry, name, data, watch) + health(entry, name, data, watch) + linux(entry, name, data, watch, now) \
                 + watches(entry, name, data, watch, quiet=lambda key: ats_mutes.muted(mutes, sid, key, 'warn'))
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             log.warning('Fleet status from %s could not be read: %s', name, type(exc).__name__)

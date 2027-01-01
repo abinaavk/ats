@@ -20,7 +20,7 @@ DURATIONS = {'1h': 3600, '1d': 86400, '1w': 7 * 86400}
 KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9:_./@+ -]{0,199}')
 SERVER = re.compile(r'[0-9a-f]{32}')
 # Issues the fleet watcher itself can see on every server, so it may end their "until fixed" mutes on its own.
-WATCHED = ('unit:', 'alert:', 'mount:', 'smart:', 'reachable')
+WATCHED = ('unit:', 'alert:', 'mount:', 'smart:', 'linux:', 'reachable')
 
 
 def _read(db):
