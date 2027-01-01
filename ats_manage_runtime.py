@@ -225,8 +225,10 @@ def dependencies(a, s, recreate=False):
     elif s['runtime'] == 'docker':
         if not os.path.isfile(os.path.join(directory, 'Dockerfile')):
             raise ValueError('Docker runtime requires a Dockerfile in the repository root')
+        import ats_docker
         argv = ['docker', 'build'] + (['--no-cache'] if recreate else []) + ['-t', 'ats-' + s['name'] + ':latest', '.']
-        user(a, argv, directory, timeout=1800, stream=True)
+        with ats_docker.watch(a, s['name'], ['ats-' + s['name'] + ':latest']):
+            user(a, argv, directory, timeout=1800, stream=True)
     elif s['runtime'] in ats_apps.BUILT and ats_apps.new_style(s):
         ats_apps.prepare(a, s, directory)
     elif s['runtime'] == 'node':

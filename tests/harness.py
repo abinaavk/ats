@@ -229,7 +229,7 @@ def load_app(extra_env=None) -> AppEnv:
         "ATS_CLUSTER_DB": os.path.join(root, "cluster.sqlite3"),
         "ATS_CONFIG_FILE": cfg_path,
         "ATS_HOME": home,
-        "FAKE_STATE": state,
+        "FAKE_STATE": state, "ATS_DOCKER_SOCKET": "/nonexistent",
         "ATS_RUN_DIR": os.path.join(state, "run"),
         "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
     }

@@ -70,6 +70,8 @@ RULES = [
     ('POST', rf'/api/manage/databases/db/{NAME}/restore', 'database_restored', 'path'),
     ('POST', r'/api/manage/databases/revive', 'database_brought_back', 'body:name'),
     ('PUT', r'/api/manage/databases/rewind', 'databases_rewind_set', None),
+    ('PUT', r'/api/manage/docker/space', 'docker_space_set', None),
+    ('POST', r'/api/manage/docker/space/clear', 'docker_space_cleared', None),
     ('POST', rf'/api/manage/databases/db/{NAME}/rewind', 'database_rewound', 'path'),
     ('DELETE', r'/api/manage/databases/backups', 'database_backup_deleted', 'body:id'),
     ('PUT', rf'/api/manage/databases/where/{NAME}', 'service_data_location_set', 'path'),

@@ -7419,7 +7419,9 @@ async def run_daemon():
         import ats_operations
         import ats_remote
         import ats_databases
+        import ats_docker
         import ats_restore_test
+        _daemon_task(ats_docker.worker(sys.modules[__name__]))        # old images and build cache of ATS's own services
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
         _daemon_task(ats_background.worker(sys.modules[__name__]))
         import ats_previews
@@ -7449,7 +7451,9 @@ async def run_daemon():
     import ats_databases
     import ats_background
     import ats_operations
+    import ats_docker
     import ats_restore_test
+    _daemon_task(ats_docker.worker(sys.modules[__name__]))
     _daemon_task(ats_operations.worker(sys.modules[__name__]))
     _daemon_task(ats_background.worker(sys.modules[__name__]))
     import ats_previews

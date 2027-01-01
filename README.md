@@ -82,6 +82,11 @@ it on, nightly backups that can be restored or brought back. It also records whe
 Databases page or option **B**. See [docs/databases.md](docs/databases.md). With **Rewind** on, a database goes back to any
 minute of the last days, as a new database or in its own place: [docs/rewind.md](docs/rewind.md).
 
+## Docker's disk space
+
+Old images and build cache of ATS's own Docker and Compose services are cleared every night; what an update or a rollback needs, volumes, and everything ATS did not make stay:
+[docs/docker-space.md](docs/docker-space.md).
+
 ## Fleet operations
 
 Numbered versions ([docs/releases.md](docs/releases.md)), one-click update and a way back, one-time pairing codes, key rotation, a fleet overview (CPU, memory, disk), alerts

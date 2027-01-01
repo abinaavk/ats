@@ -537,6 +537,9 @@ def run(a,op,args):
     if op in ('backups.tests.list','backups.tests.set'):
         import ats_restore_test
         return ats_restore_test.overview(a,args) if op=='backups.tests.list' else ats_restore_test.set_settings(a,args)
+    if op in ('docker.space.get','docker.tidy','docker.tidy.set'):
+        import ats_docker
+        return ats_docker.run(a,op,args)
     if op.startswith('databases.'):
         import ats_databases
         if op in ats_databases.OPS:return ats_databases.run(a,op,args)
