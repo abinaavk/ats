@@ -611,7 +611,7 @@ def _own_tunnels(a, rec, args):
     for name in rec['names']:
         if name not in ats_balance.shared(a):
             runtime.log(a, f'Giving {name} a tunnel of its own')
-            ats_balance.start(a, {'name': name})
+            ats_balance.start(a, {'name': name}, moving=not rec.get('copy'))
             with edit(a) as state:
                 state[rec['id']]['made_tunnel'].append(name)
 

@@ -44,6 +44,8 @@ jobs:
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_move 5
       - name: A site with a build changes servers
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_apps_servers 2
+      - name: A Docker Compose app is updated, backed up and moved
+        run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_compose_servers 3
       - name: Workers and scheduled tasks follow their site
         run: sudo -E env "PATH=$PATH" python tests/in_parallel.py test_background_servers 2
       - name: Live copies on a second server

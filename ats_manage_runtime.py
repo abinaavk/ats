@@ -837,11 +837,15 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False):
                         # every later update fail ("cannot be fast-forwarded"). A detached checkout of the old commit is what a
                         # rollback leaves too; the next update fetches the branch and checks it out cleanly.
                         user(a, ['git', 'checkout', '--quiet', '--force', '--detach', before], directory)
-                    if rebuilt:
-                        dependencies(a, s)
-                    if s['runtime'] in ats_apps.CONTAINERS and not touched:          # the containers never stopped: they run from the previous image
+                    if s['runtime'] in ats_apps.CONTAINERS and not touched:          # the containers never stopped: they run from the previous images
                         recovery = f'; the previous code ({before[:7]}) was put back and kept running'
+                        try:
+                            dependencies(a, s)             # a part that was built already goes back to the previous image as well
+                        except Exception as again:
+                            recovery += f', but its images could not be built again ({a.redact_repo_url(str(again))[-200:]}). Update it before you restart it'
                     else:
+                        if rebuilt:
+                            dependencies(a, s)
                         a._systemctl_and_verify('restart', name)
                         recovery = f'; the previous code ({before[:7]}) was put back and restarted'
                 except Exception as restore_error:

@@ -432,7 +432,7 @@ def _mark(a, tunnel_id, name, role):
         return t
 
 
-def start(a, args):
+def start(a, args, moving=False):
     """Give a site a tunnel of its own on the server it runs on. The site stays up: its DNS record moves only once the new
     tunnel is connected, and everything is put back if a step fails."""
     import ats_manage_runtime as runtime
@@ -443,7 +443,7 @@ def start(a, args):
         if mine.get('role') != 'owner':
             raise _error(a, 'This server only has a copy of %s' % name)
         return dict(_public(a, name, mine), created=False)
-    problems = check(a, {'name': name})['problems']
+    problems = check(a, {'name': name}, moving)['problems']
     if problems:
         raise _error(a, ' '.join(problems))
     outcome, seen = probe(a, s)

@@ -311,7 +311,7 @@ def inspect_tree(root):
         app = None
     return {
         'runtime': runtime,
-        'framework': app['framework'] if app else 'Docker Compose app' if runtime == 'compose' else None,
+        'framework': app['framework'] if app else 'Docker Compose' if runtime == 'compose' else None,
         'compose': compose,
         'app': app,
         'entrypoint': entries[0][1] if entries else None,

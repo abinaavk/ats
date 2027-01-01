@@ -234,6 +234,9 @@ def dependencies(a):
     try:
         # A question, asked each time the page opens: "no" is an answer and not a failed command, so it does not go into ATS's log as one.
         rc,_,_=a.run_as_gaia(['docker','info','--format','{{.ServerVersion}}'],capture=True,timeout=10,quiet=True)
+        compose=runtime.installed_program('docker-compose')
+        result['docker-compose']={'ok':bool(compose),'version':subprocess.run([compose,'compose','version','--short'],capture_output=True,text=True,timeout=10).stdout.strip() if compose else '',
+                                  'optional':True,'installable':not compose and result['docker']['ok'],'label':'Docker Compose','hint':'' if compose else 'Only needed for apps with a Compose file: several containers that run as one service.'}
         result['docker_access']={'ok':rc==0,'hint':'' if rc==0 else 'The service user needs access to the Docker daemon'}
     except Exception:result['docker_access']={'ok':False,'hint':'Docker is unavailable to the configured service user'}
     return result

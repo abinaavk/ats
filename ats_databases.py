@@ -839,7 +839,7 @@ def link(a, args):
     mine = links_of(a, s['name'])
     if any(x['database_id'] == d['id'] for x in mine):
         raise DatabaseError(f"{s['name']} is already linked to {d['name']}", 'conflict')
-    e, web = engine(a), s['runtime'] == 'docker'
+    e, web = engine(a), s['runtime'] in ('docker', 'compose')
     if web and not d['public']:
         raise DatabaseError(f"{s['name']} runs in Docker, and a container cannot reach a database that listens on this server only. Turn on outside access "
                             f"for {d['name']} first; the link then gives it the web address and a secret of its own.", 'conflict')

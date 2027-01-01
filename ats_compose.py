@@ -11,6 +11,7 @@ values in the unit, so a change of them needs no new file.
 import contextlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -38,6 +39,7 @@ CAPS = {'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'NET_BIND_SERVICE',
 # Ports of programs that answer no browser: never the web part by themselves.
 NOT_WEB = {22, 25, 465, 587, 1433, 1883, 2181, 3306, 5432, 5672, 6379, 9042, 9092, 11211, 27017, 33060}
 WEB_NAMES = ('web', 'app', 'frontend', 'site', 'www', 'nginx', 'caddy', 'proxy', 'server', 'ui', 'client')
+MADE = {'node_modules', '.next', 'venv', '.venv', 'vendor', '__pycache__'}            # comes out of the image again: no data
 EMPTY = {'.gitkeep', '.keep', '.gitignore'}
 
 
@@ -154,9 +156,9 @@ def _tracked(directory, relative):
     return any(os.path.basename(x) not in EMPTY for x in done.stdout.splitlines())
 
 
-def convert(model, name, directory, data, wanted=None, port=None, tracked=None):
+def convert(model, name, directory, data, wanted=None, port=None, tracked=None, images=None):
     """Compose's own reading of the file (`docker compose config`) -> (our file, notes). Raises Refused.
-    Every text in it already has its dollar signs doubled, so only the variables put in here are filled in."""
+    `images` says which folders each image keeps data in. Every text in it already has its dollar signs doubled, so only the variables put in here are filled in."""
     tracked = tracked or (lambda relative: _tracked(directory, relative))
     parts, notes, out = model.get('services') or {}, [], {}
     if not parts:
@@ -184,6 +186,15 @@ def convert(model, name, directory, data, wanted=None, port=None, tracked=None):
             if value.get('file'):
                 within(f'The {kind[:-1]} {key}', value['file'], 'a file')
     volumes, folders = {}, []
+    taken = {str(m.get('source')) for p in parts.values() for m in p.get('volumes') or () if isinstance(m, dict)}
+
+    def nameless(part, path):
+        """A volume without a name is lost to backups, and at times altogether: give it one."""
+        key = re.sub(r'[^A-Za-z0-9_.-]+', '-', f"{part}-{path.strip('/')}")[:80]
+        while key in taken:
+            key += '-2'
+        volumes[key] = True
+        return key
     for part, given in parts.items():
         given = {k: v for k, v in given.items() if v not in (None, [], {}, '')}
         unknown = sorted(set(given) - ALLOWED)
@@ -212,6 +223,8 @@ def convert(model, name, directory, data, wanted=None, port=None, tracked=None):
             if mount['type'] == 'volume':
                 if mount.get('source'):
                     volumes[mount['source']] = True
+                elif posixpath.basename(mount['target'].rstrip('/')) not in MADE:
+                    mount['source'] = nameless(part, mount['target'])
             elif mount['type'] == 'bind':
                 real = within(part, mount['source'], 'a folder')
                 relative = os.path.relpath(real, directory)
@@ -229,6 +242,12 @@ def convert(model, name, directory, data, wanted=None, port=None, tracked=None):
             elif mount['type'] != 'tmpfs':
                 no(part, f"uses a {mount['type']} mount")
             mounts.append(mount)
+        covered = {m['target'].rstrip('/') for m in mounts} | {str(t).split(':')[0].rstrip('/') for t in ([given['tmpfs']] if isinstance(given.get('tmpfs'), str) else given.get('tmpfs') or [])}
+        for path in sorted((images or {}).get(new.get('image')) or ()):        # its image says that it keeps data there
+            if path.rstrip('/') not in covered:
+                key = nameless(part, path)
+                mounts.append({'type': 'volume', 'source': key, 'target': path})
+                notes.append(f'{part} keeps files in {path}, and the Compose file has no volume for them. ATS keeps them as the volume {key}.')
         if mounts:
             new['volumes'] = mounts
         networks = {k: {x: y for x, y in (v or {}).items() if x in ('aliases', 'priority')} or None for k, v in (given.get('networks') or {}).items()}
@@ -244,7 +263,7 @@ def convert(model, name, directory, data, wanted=None, port=None, tracked=None):
         if part == web:
             new['ports'] = [{'mode': 'ingress', 'host_ip': '127.0.0.1', 'target': inside, 'published': '${ATS_PORT}', 'protocol': 'tcp'}]
         out[part] = new
-    ours = {'name': project(name), 'x-ats': {'web': web, 'port': inside, 'notes': notes, 'folders': sorted(set(folders))}, 'services': out}
+    ours = {'name': project(name), 'x-ats': {'web': web, 'port': inside, 'notes': notes, 'folders': sorted(set(folders)), 'images': images or {}}, 'services': out}
     ours['networks'] = {k: {x: y for x, y in (v or {}).items() if x in ('driver', 'internal', 'labels')} or None for k, v in (model.get('networks') or {}).items()}
     if volumes:
         ours['volumes'] = {k: {'name': f'{project(name)}_{k}', 'driver': 'local', 'driver_opts': {'type': 'none', 'o': 'bind', 'device': os.path.join(home, 'volumes', k)}} for k in sorted(volumes)}
@@ -263,6 +282,22 @@ def plugin(a):
     if subprocess.run([docker, 'compose', 'version'], capture_output=True, timeout=30).returncode:
         raise a.ServiceOpError('Docker Compose is not installed on this server. Install it in Settings > This server.', 'unsupported')
     return docker
+
+
+def _keeps(a, docker, model, name, before):
+    """{image: folders} that the images of an app declare for data. What was known of an image that is not here now still holds."""
+    found = {}
+    for part, p in (model.get('services') or {}).items():
+        image = f'{project(name)}-{part.lower()}:latest' if p.get('build') else p.get('image')
+        if not image or image in found:
+            continue
+        code, text, problem = a.run_as_gaia([docker, 'image', 'inspect', image, '--format', '{{json .Config.Volumes}}'], capture=True, timeout=30)
+        if code and 'no such image' not in (problem or '').lower():
+            raise a.ServiceOpError('Docker did not answer: ' + (problem or '').strip()[-200:])
+        paths = before.get(image) if code else sorted(json.loads(text.strip() or 'null') or ())
+        if paths:
+            found[image] = paths
+    return found
 
 
 def _dotenv(env):
@@ -305,7 +340,9 @@ def render(a, s, env=None):
         lines = [x for x in (problem or '').strip().splitlines() if 'level=warning' not in x] or ['it gave no reason']
         raise a.ServiceOpError(f'Docker Compose cannot use {name}: {lines[-1][:400]}' + ('. Set it in the environment variables of this service.' if 'required variable' in lines[-1] else ''), 'validation')
     try:
-        made, notes = convert(json.loads(text), s['name'], directory, data, s.get('compose_service'), s.get('container_port') or None)
+        model = json.loads(text)
+        images = _keeps(a, docker, model, s['name'], ((read(a, s) or {}).get('x-ats') or {}).get('images') or {})
+        made, notes = convert(model, s['name'], directory, data, s.get('compose_service'), s.get('container_port') or None, images=images)
     except Refused as error:
         raise a.ServiceOpError(f'{error}.', 'validation') from None
     part = made['services'][made['x-ats']['web']]           # the part that answers visitors has the service's own variables, as with every other runtime
@@ -352,6 +389,7 @@ def build(a, s, recreate=False):
     notes = render(a, s)
     for note in notes or ():
         runtime.log(a, note)
+    said = set(notes or ())
     base = command(a, s)
     made = read(a, s)['services']
     fixed = variables(s)
@@ -360,6 +398,9 @@ def build(a, s, recreate=False):
     fetched = [n for n, p in made.items() if 'build' not in p]
     if fetched:
         runtime.user(a, ['env', *fixed] + base + ['pull', '--quiet'] + ([] if recreate else ['--policy', 'missing']) + fetched, directory, timeout=3600, stream=True)
+    for note in render(a, s) or ():                          # once more: the images are here now and say where they keep data
+        if note not in said:
+            runtime.log(a, note)
 
 
 def variables(s):

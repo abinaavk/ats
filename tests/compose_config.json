@@ -1,0 +1,156 @@
+{
+ "name": "ats-shop",
+ "networks": {
+  "default": {
+   "name": "ats-shop_default",
+   "ipam": {}
+  }
+ },
+ "services": {
+  "db": {
+   "command": null,
+   "entrypoint": null,
+   "environment": {
+    "POSTGRES_DB": "app",
+    "POSTGRES_PASSWORD": "pw1",
+    "POSTGRES_USER": "app"
+   },
+   "healthcheck": {
+    "test": [
+     "CMD-SHELL",
+     "pg_isready -U app -h 127.0.0.1"
+    ],
+    "interval": "2s",
+    "retries": 30
+   },
+   "image": "postgres:16-alpine",
+   "networks": {
+    "default": null
+   },
+   "ports": [
+    {
+     "mode": "ingress",
+     "target": 5432,
+     "published": "5432",
+     "protocol": "tcp"
+    }
+   ],
+   "volumes": [
+    {
+     "type": "volume",
+     "source": "pgdata",
+     "target": "/var/lib/postgresql/data",
+     "volume": {}
+    }
+   ]
+  },
+  "ex": {
+   "command": null,
+   "entrypoint": null,
+   "image": "redis:7-alpine",
+   "networks": {
+    "default": null
+   }
+  },
+  "redis": {
+   "command": null,
+   "entrypoint": null,
+   "image": "redis:7-alpine",
+   "networks": {
+    "default": null
+   }
+  },
+  "web": {
+   "build": {
+    "context": "@DIR@/web",
+    "dockerfile": "Dockerfile"
+   },
+   "command": null,
+   "container_name": "my-web",
+   "depends_on": {
+    "db": {
+     "condition": "service_healthy",
+     "required": true
+    },
+    "redis": {
+     "condition": "service_started",
+     "required": true
+    }
+   },
+   "entrypoint": null,
+   "environment": {
+    "DB_PASSWORD": "pw1",
+    "DB_URL": "postgresql://app:pw1@db/app",
+    "MONEY": "$${RAW} 5$$"
+   },
+   "networks": {
+    "default": null
+   },
+   "ports": [
+    {
+     "mode": "ingress",
+     "target": 5000,
+     "published": "8080",
+     "protocol": "tcp"
+    }
+   ],
+   "volumes": [
+    {
+     "type": "bind",
+     "source": "@DIR@/uploads",
+     "target": "/app/uploads",
+     "bind": {
+      "create_host_path": true
+     }
+    },
+    {
+     "type": "bind",
+     "source": "@DIR@/web/settings.ini",
+     "target": "/app/settings.ini",
+     "read_only": true,
+     "bind": {
+      "create_host_path": true
+     }
+    },
+    {
+     "type": "volume",
+     "source": "cache",
+     "target": "/home/app/cache",
+     "volume": {}
+    }
+   ]
+  },
+  "worker": {
+   "build": {
+    "context": "@DIR@/web",
+    "dockerfile": "Dockerfile"
+   },
+   "command": [
+    "python",
+    "worker.py"
+   ],
+   "depends_on": {
+    "db": {
+     "condition": "service_healthy",
+     "required": true
+    }
+   },
+   "entrypoint": null,
+   "environment": {
+    "DB_URL": "postgresql://app:pw1@db/app"
+   },
+   "networks": {
+    "default": null
+   },
+   "restart": "always"
+  }
+ },
+ "volumes": {
+  "cache": {
+   "name": "ats-shop_cache"
+  },
+  "pgdata": {
+   "name": "ats-shop_pgdata"
+  }
+ }
+}

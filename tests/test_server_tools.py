@@ -434,7 +434,7 @@ class InstallTests(Base):
 
     def test_only_listed_tools_with_fixed_packages_can_be_installed(self):
         for bad in ('curl', 'docker.io', 'docker; rm -rf /', '', None, ['docker']):
-            with self.assertRaisesRegex(ValueError, 'Only cloudflared, docker, git'):
+            with self.assertRaisesRegex(ValueError, 'Only cloudflared, docker, docker-compose, git'):
                 runtime.install_dependency(self.a, {'name': bad})
         self.assertNotIn('apt-get', self.env.calls())
 
