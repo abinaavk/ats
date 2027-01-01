@@ -235,7 +235,7 @@ def authorize():
     if not account['api']:
         return _page('Your account may not connect apps. Ask an administrator to turn on API access for you.')
     # Only what the account itself may do somewhere is offered.
-    offered = {k: v for k, v in access.GROUPS.items() if account['admin'] or any(k in x['perms'] for x in own)}
+    offered = {k: v for k, v in access.KEY_GROUPS.items() if account['admin'] or any(k in x['perms'] for x in own)}
     if request.method == 'POST':
         if not security.same_origin() or not security.same_secret(form.get('csrf_token', ''), security.digest('csrf:' + g.auth_token)):
             error = 'The form was refreshed. Try again.'
@@ -275,7 +275,7 @@ def _page(error, app=None, target=None, offered=None):
     import security
     html = render_template('connect.html', error=error, app=app, where=urlsplit(target).hostname if target else None, local=bool(target) and _loopback(target), offered=offered,
                            defaults=api_keys.DEFAULT_MODES, days=DAYS, account=g.account, csrf=security.digest('csrf:' + g.auth_token), server_name=ats_config.server_name(),
-                           chosen=request.form, groups=access.GROUPS, minutes=api_keys.APPROVAL_SECONDS // 60)
+                           chosen=request.form, groups=access.KEY_GROUPS, minutes=api_keys.APPROVAL_SECONDS // 60)
     if app:
         return html
     return html, 400

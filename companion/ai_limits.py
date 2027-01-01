@@ -129,7 +129,7 @@ def whoami(who):
     """Whom this key or app acts for and what it may do now. The names in it were typed by people."""
     import ats_config
     held = lambda group: who.account['admin'] or any(group in x['perms'] for x in who.grants if x['kind'] != 'terminal')
-    by = {mode: [access.GROUPS[group] for group in access.GROUPS
+    by = {mode: [access.KEY_GROUPS[group] for group in access.KEY_GROUPS
                  if (who.key['modes'].get(group, 'off') if held(group) and not (group == 'secrets' and 'secrets' in who.never) else 'off') == mode] for mode in ('allow', 'ask', 'off')}
     scope = who.key['scope']
     return {'through': 'ATS Monitor', 'monitor': label(ats_config.server_name()), 'acts_for': {'name': label(who.account['name']), 'username': who.account['username'],
