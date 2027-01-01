@@ -602,6 +602,16 @@ class World:
                     found += [(m, int(r['service'].rsplit(':', 1)[1])) for r in ingress if r.get('hostname') == domain]
         return found
 
+    def doing(self):
+        """For a test that failed: what each server was doing at that moment."""
+        out = []
+        for m in self.machines.values():
+            units = sorted(p.stem for p in m.root.glob('units/*.service'))
+            log = (m.state / 'daemon.log').read_text(errors='replace').splitlines()[-15:] if (m.state / 'daemon.log').exists() else []
+            held = [p.read_text()[:1500] for p in m.root.glob('ats_home/balance*.json')]
+            out.append(f"{m.name}: {'on' if m.on else 'off'}, running {[u for u in units if m.on and m.running(u)]} of {units}\n  " + '\n  '.join(held + log))
+        return '\n' + '\n'.join(out)
+
     def visit(self, method='GET', path='/state', domain='demo.example.com', timeout=5):
         served = self.serving(domain)
         if not served:

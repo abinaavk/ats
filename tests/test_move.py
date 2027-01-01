@@ -53,7 +53,8 @@ class MoveCase(machine.WorldCase):
         return value
 
     def one(self, server):
-        self.assertEqual([m.name for m, _ in self.world.serving()], [server.name])
+        found = [m.name for m, _ in self.world.serving()]
+        self.assertEqual(found, [server.name], '' if found == [server.name] else self.world.doing())
 
 
 class MoveTests(MoveCase):
