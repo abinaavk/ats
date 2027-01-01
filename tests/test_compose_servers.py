@@ -57,6 +57,20 @@ class MovedCompose(test_move.MoveCase):
     def calls(self, m):
         return (m.state / 'docker/calls.log').read_text()
 
+    def test_a_push_whose_checks_passed_brings_that_commit_and_an_older_one_changes_nothing(self):
+        home = self.home
+        home.api('services.deploy', dict(name='demo', domain='demo.example.com', repo_url=test_move.machine.REPO, runtime='compose', env={'SECRET': 'x'}))
+        checked, newest = self.world.push(2), self.world.push(3)
+        head = lambda: test_move.machine.git(home.root / 'storage/api/demo', 'rev-parse', 'HEAD')
+        send = lambda commit: home.api('webhook.deliver', {'name': 'demo', 'ref': 'refs/heads/main', 'commit': commit, 'delivery': commit[:9], 'exact': True})
+        self.assertTrue(send(checked)['updated'])
+        self.assertEqual(head(), checked)
+        self.assertTrue(send(newest)['updated'])
+        before = self.calls(home)
+        self.assertFalse(send(checked)['updated'])                                 # its checks ended late: what runs is newer already
+        self.assertEqual(head(), newest)
+        self.assertNotRegex(self.calls(home)[len(before):], r' (build|up|down|stop|restart)\b')
+
     def test_a_failed_build_stops_nothing_and_a_backup_brings_everything_back(self):
         home = self.home
         home.api('services.deploy', dict(name='demo', domain='demo.example.com', repo_url=test_move.machine.REPO, runtime='compose', env={'SECRET': 'x'}))

@@ -802,7 +802,7 @@ def update(a, name, s, log=None, rebuild=False, reinstall=False, commit=None):
             previous_unit = refresh_unit(a, name, s, say) if s.get('runtime') != 'docker' else None
             if previous_unit is not None:
                 say('The way this service is started was brought up to date with this ATS version.')
-            if unchanged and not rebuild and not reinstall and s.get('runtime') not in ats_apps.CONTAINERS and previous_unit is None and fresh is None:
+            if unchanged and not rebuild and not reinstall and (commit or s.get('runtime') not in ats_apps.CONTAINERS) and previous_unit is None and fresh is None:
                 ops.finish(a,record,'success',ops.commit(a,s))
                 say('Already up to date: nothing to deploy', 'success')
                 return {'ok': True, 'status': 'active' if a.check_systemd_active(name) else 'inactive', 'message': 'Already up to date', 'updated': False}
