@@ -65,7 +65,7 @@ class RulesTests(Base):
         self.assertEqual(ai.group_of('services.delete'), 'delete')
 
     def test_every_group_operation_is_a_real_ats_operation(self):
-        source = (ROOT / 'ats_api.py').read_text() + (ROOT / 'ats_manage_runtime.py').read_text() + (ROOT / 'ats_operations.py').read_text() + (ROOT / 'ats_background.py').read_text()
+        source = (ROOT / 'ats_api.py').read_text() + (ROOT / 'ats_manage_runtime.py').read_text() + (ROOT / 'ats_operations.py').read_text() + (ROOT / 'ats_background.py').read_text() + (ROOT / 'ats_previews.py').read_text()
         for group, (_, ops) in ai.GROUPS.items():
             for op in ops:
                 if op != 'services.env.set':          # handled by the socket itself (see merged_env)

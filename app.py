@@ -4704,8 +4704,9 @@ def backup_gdrive_now(only=None):
     """
     backup_gdrive_now.failed = []
     services = db.query("SELECT * FROM services", fetch_all=True)
-    if only is not None:
-        services = [svc for svc in (services or []) if svc['name'] in set(only)]
+    import ats_previews
+    copies = ats_previews.copies(sys.modules[__name__])                # test copies hold the live site's data, which has its own backups
+    services = [svc for svc in (services or []) if (svc['name'] in set(only) if only is not None else svc['name'] not in copies)]
     if not services:
         reason = "No services found to backup"
         _write_backup_log(reason)
@@ -7057,7 +7058,9 @@ async def _midnight_backup_run(done):
     failure continues where it stopped instead of backing everything up twice."""
     rotate_logs()
     audit_log("SCHEDULED_BACKUP_START", "SYSTEM")
-    services = db.query("SELECT * FROM services", fetch_all=True)
+    import ats_previews
+    copies = ats_previews.copies(sys.modules[__name__])                # test copies: the live site's data has its own backups
+    services = [s for s in db.query("SELECT * FROM services", fetch_all=True) or [] if s['name'] not in copies]
 
     if services:
         loop = asyncio.get_running_loop()
@@ -7202,6 +7205,8 @@ async def mainmenu():
     import ats_operations
     asyncio.create_task(ats_operations.worker(sys.modules[__name__]))
     asyncio.create_task(ats_background.worker(sys.modules[__name__]))
+    import ats_previews
+    asyncio.create_task(ats_previews.worker(sys.modules[__name__]))      # test copies follow their branch, and go when their time is up
     asyncio.create_task(auto_backup_scheduler())
     
     while True:
@@ -7398,6 +7403,8 @@ async def run_daemon():
         import ats_databases
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
         _daemon_task(ats_background.worker(sys.modules[__name__]))
+        import ats_previews
+        _daemon_task(ats_previews.worker(sys.modules[__name__]))      # test copies follow their branch, and go when their time is up
         _daemon_task(ats_databases.worker(sys.modules[__name__]))
         _daemon_task(auto_backup_scheduler())
         ats_remote.OPS_DB = DB_FILE
@@ -7424,6 +7431,8 @@ async def run_daemon():
     import ats_operations
     _daemon_task(ats_operations.worker(sys.modules[__name__]))
     _daemon_task(ats_background.worker(sys.modules[__name__]))
+    import ats_previews
+    _daemon_task(ats_previews.worker(sys.modules[__name__]))      # test copies follow their branch, and go when their time is up
     _daemon_task(ats_databases.worker(sys.modules[__name__]))
     _daemon_task(auto_backup_scheduler())
     import ats_ai_access

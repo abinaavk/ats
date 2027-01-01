@@ -125,6 +125,9 @@ def detail(a,s):
     result['webhook']={**pushes(a,s),'url':'','secret':'',**ats_old_receiver.info(a,s['name'])}
     result['env']=read_env(a,s)
     result['docker']={'image':'ats-'+s['name']+':latest','container':'ats-'+s['name'],'container_port':s.get('container_port') or 8000} if s['runtime']=='docker' else None
+    import ats_previews
+    copy=ats_previews.find(a,s['name']) or {}
+    result.update(test_copy_of=copy.get('parent'),expires=copy.get('expires'))
     if s['runtime']=='compose':
         import ats_compose
         result['compose']=ats_compose.containers(a,s)
@@ -524,12 +527,18 @@ def run(a,op,args):
         import ats_operations
         return ats_operations.run(a,op,args)
     if op in ats_background.OPS:return ats_background.run(a,op,args)
+    if op.startswith('preview.'):
+        import ats_previews
+        if op in ats_previews.OPS:return ats_previews.run(a,op,args)
     if op.startswith('databases.'):
         import ats_databases
         if op in ats_databases.OPS:return ats_databases.run(a,op,args)
     if op=='settings.get':return settings(a)
     if op=='settings.set':return set_settings(a,args)
-    if op=='services.list':return {'services':[summary(a,dict(s)) for s in a.db.query('SELECT * FROM services ORDER BY name',fetch_all=True)]}
+    if op=='services.list':
+        import ats_previews
+        copies=ats_previews.copies(a)
+        return {'services':[dict(summary(a,dict(s)),test_copy_of=(copies.get(s['name']) or {}).get('parent'),expires=(copies.get(s['name']) or {}).get('expires')) for s in a.db.query('SELECT * FROM services ORDER BY name',fetch_all=True)]}
     if op=='services.get':return detail(a,service(a,args))
     if op=='services.status_text':return {'text':a.service_systemd_status(service(a,args)['name'])}
     if op in ('services.logs','services.logs.clear'):return logs(a,args,op.endswith('.clear'))

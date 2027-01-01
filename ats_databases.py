@@ -826,6 +826,20 @@ def _env_names(link):
     return [link['variable']] + ([link['variable'] + '_SECRET'] if link['web'] else [])
 
 
+def grant(a, d, service, access, variable, web):
+    """A user of its own for a service: (the user, the variables that lead it in). The service need not exist yet."""
+    role, secret = f"{d['pg']}_l{secrets.token_hex(3)}", _new_secret(access)
+    with admin(a) as c:
+        _login_role(c, d, role, access, secret)
+        if access == 'read':
+            with admin(a, d['pg']) as inside:
+                _let_read(a, inside, d, role)
+    with records(a) as store:
+        _remember(store, d, role, access, secret, service=service, variable=variable, web=int(web))
+    shown, names = _shown_once(a, d, role, secret), _env_names({'variable': variable, 'web': web})
+    return role, {names[0]: shown['web'], names[1]: secret} if web else {variable: shown['url']}
+
+
 def link(a, args):
     """Give a service its own way into the database, in its environment, and restart it."""
     import ats_api
@@ -848,18 +862,10 @@ def link(a, args):
     if taken and args.get('replace') is not True:
         raise DatabaseError(f"{s['name']} already has {', '.join(taken)}. Linking would replace it, so the app would stop using the database it uses now. "
                             'Say so with replace, or choose another variable name.', 'conflict')
-    role, secret = f"{d['pg']}_l{secrets.token_hex(3)}", _new_secret(access)
-    with admin(a) as c:
-        _login_role(c, d, role, access, secret)
-        if access == 'read':
-            with admin(a, d['pg']) as inside:
-                _let_read(a, inside, d, role)
-    with records(a) as store:
-        _remember(store, d, role, access, secret, service=s['name'], variable=variable, web=int(web))
-    shown = _shown_once(a, d, role, secret)
+    role, values = grant(a, d, s['name'], access, variable, web)
     try:
         write_state(a)
-        _set_env(a, s['name'], {names[0]: shown['web'], names[1]: secret} if web else {variable: shown['url']})
+        _set_env(a, s['name'], values)
     except BaseException:
         _forget_link(a, d, role)
         raise
@@ -1062,7 +1068,11 @@ def nightly(a):
     import ats_move
     drive, made, failed = not a.drive_problem(), 0, []
     ats_operations.init(a)
+    import ats_previews
+    throwaway = {x for r in ats_previews.copies(a).values() for x in json.loads(r['databases'])}
     for d in _rows(a, 'SELECT * FROM managed_databases ORDER BY name'):
+        if d['id'] in throwaway:                                # a test copy's: its data is the live site's
+            continue
         if ats_move.asleep(a, d['name'], 'databases'):          # moved to another server, which makes the backups now
             continue
         try:

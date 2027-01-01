@@ -58,11 +58,11 @@ GROUPS = {
     'read': ('See services, settings, logs and deploy history', (
         'services.list', 'services.get', 'services.status_text', 'services.logs', 'operations.get', 'ports.suggest',
         'domains.check', 'webhook.get', 'system.dependencies', 'docker.info', 'cloudflare.status', 'cloudflare.dns.get',
-        'cloudflare.dns.check', 'backups.list', 'background.list', 'background.preview')),
+        'cloudflare.dns.check', 'backups.list', 'background.list', 'background.preview', 'preview.list', 'preview.plan', 'preview.logs')),
     'create': ('Deploy a new service from a repository', ('services.deploy',)),
     'edit': ('Change settings and environment variables', (
         'services.config.set', 'services.env.set', 'services.resources', 'webhook.set', 'cloudflare.dns.set')),
-    'deploy': ('Pull and redeploy, or roll back', ('services.redeploy', 'services.build', 'deployments.rollback', 'background.save', 'background.delete')),
+    'deploy': ('Pull and redeploy, or roll back', ('services.redeploy', 'services.build', 'deployments.rollback', 'background.save', 'background.delete', 'preview.create', 'preview.update', 'preview.extend', 'preview.delete')),
     'control': ('Start, stop, restart, back up', ('services.action', 'backups.create', 'background.action')),
     'delete': ('Remove a service', ('services.delete', 'services.logs.clear')),
 }

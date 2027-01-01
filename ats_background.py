@@ -632,6 +632,8 @@ def save(a, args):
         reason = elsewhere(a, s['name'])
         if reason:
             raise a.ServiceOpError(reason, 'conflict')
+        import ats_previews
+        ats_previews.refuse(a, s['name'], 'It runs no jobs, so that nothing happens twice.')
         mine = {j['name']: j for j in jobs(a, s['name'])}
         old = mine.get(args.get('job'))
         if args.get('new') and old:

@@ -45,7 +45,7 @@ WEBHOOK = {'kind': 'webhook', 'name': 'Git push', 'via': 'webhook'}
 SYSTEM = {'kind': 'system', 'name': 'ATS', 'via': 'daemon'}
 
 # Operations that only look. The Monitor's pages ask for these all the time.
-READS = {'background.list', 'background.preview', 'copy.check', 'copy.room.check', 'copy.reach.check', 'copy.status', 'move.check', 'move.room.check', 'move.status', 'move.read', 'services.list', 'services.get', 'services.status_text', 'services.logs', 'services.resources', 'settings.get', 'system.dependencies',
+READS = {'background.list', 'background.preview', 'preview.list', 'preview.plan', 'preview.logs', 'copy.check', 'copy.room.check', 'copy.reach.check', 'copy.status', 'move.check', 'move.room.check', 'move.status', 'move.read', 'services.list', 'services.get', 'services.status_text', 'services.logs', 'services.resources', 'settings.get', 'system.dependencies',
          'docker.info', 'domains.check', 'ports.suggest', 'webhook.get', 'push.heads', 'repo.inspect', 'backups.list', 'backups.read', 'operations.get',
          'cloudflare.status', 'cloudflare.config.get', 'cloudflare.config.backups', 'cloudflare.dns.get', 'cloudflare.dns.check', 'tunnels.list',
          'tunnels.get', 'cloudflare.accounts.list', 'cloudflare.accounts.check', 'databases.list', 'databases.backups', 'databases.backup.read',
@@ -57,7 +57,7 @@ SAFE_ARGS = {'name', 'new_name', 'service', 'domain', 'port', 'branch', 'runtime
              'source', 'filename', 'id', 'backup_id', 'deployment_id', 'commit', 'ref', 'delivery', 'gdrive', 'scheduled', 'auto_update', 'rotate_secret', 'tunnel',
              'delete_files', 'delete_backups', 'backup_first', 'restart', 'default', 'kind', 'engine', 'database', 'access', 'variable', 'on',
              'seconds', 'rows', 'targets', 'tool', 'label', 'entrypoint', 'database_mode', 'remove_orphans', 'repo_url', 'before',
-             'app_server', 'build_command', 'start_command', 'static_dir', 'job', 'command', 'schedule', 'timezone', 'timeout_minutes', 'catch_up', 'enabled'}
+             'app_server', 'build_command', 'start_command', 'static_dir', 'job', 'command', 'schedule', 'timezone', 'timeout_minutes', 'catch_up', 'enabled', 'copy', 'pull', 'data', 'days', 'without'}
 _SECRET_NAME = re.compile(r'secret|token|passw|credential|api_?key|private|env|url$|dsn|content', re.I)
 _URL_CREDENTIALS = re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@')
 _LONG_TOKEN = re.compile(r'\b(?:gh[pousr]_|github_pat_|atsk_|sk-|xox[abp]-)[A-Za-z0-9_-]{8,}')
