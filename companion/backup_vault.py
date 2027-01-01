@@ -71,11 +71,11 @@ def show_keys(store):
         if not server['paired']:
             continue
         try:
-            data = _cb()._call(server, 'POST', '/api/manage/backups/key', {}, timeout=30)
+            data = _cb()._call(store.server(server['id']), 'POST', '/api/manage/backups/key', {}, timeout=30)
             if not KEY_RE.fullmatch(str(data.get('key'))):
                 raise _cb().BackupError('update ATS on it first')
             out.append({'who': server['name'], 'of': server['id'], 'id': key_id(data['key']), 'key': data['key']})
-        except (_cb().BackupError, ValueError, KeyError) as exc:          # TransportError is a ValueError
+        except (_cb().BackupError, ValueError) as exc:          # TransportError is a ValueError
             out.append({'who': server['name'], 'of': server['id'], 'error': str(exc)[:200]})
     return out
 

@@ -130,16 +130,16 @@ def find_sites(store):
     """Up to three addresses of every server that answer now. A server that is away keeps the ones it had."""
     had = {s['id']: s['sites'] for s in store.kv_get(SITES) or []}
     found, left = [], MOST
-    for server in store.servers():
+    for server in store.servers():                            # names only: store.server() has the key a request is signed with
         if not server['paired']:
             continue
         try:
-            names = sorted({str(s['domain']).lower() for s in central_backups._services(server) if cloudflare.NAME_RE.fullmatch(str(s.get('domain') or '').lower()) and '*' not in s['domain']})
+            names = sorted({str(s['domain']).lower() for s in central_backups._services(store.server(server['id'])) if cloudflare.NAME_RE.fullmatch(str(s.get('domain') or '').lower()) and '*' not in s['domain']})
             sites = []
             for name in names[:20]:
                 if len(sites) < min(PER_SERVER, left) and _tells(name):
                     sites.append(f'https://{name}/')
-        except (central_backups.BackupError, cluster_support.TransportError, OSError, KeyError, TypeError, ValueError):
+        except (central_backups.BackupError, cluster_support.TransportError, OSError, TypeError, ValueError):
             sites = had.get(server['id'], [])[:left]
         left -= len(sites)
         found.append({'id': server['id'], 'name': server['name'], 'sites': sites})
