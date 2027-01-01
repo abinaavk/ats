@@ -1,6 +1,6 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "2d3e86e1bdf959bb947a5df54d208bbae3fd50fe",
+ "commit": "f2482720be1610eaa33cd28fa7e80f388147b470",
  "files": {
   "access.py": "b4c2f133ca93f2c946def32217d36a5bc70d77aa796e86b809b4eb1d7bb5a9e7",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
@@ -11,12 +11,12 @@
   "ai_sessions.py": "24b7a48db2e657c21aecb69c7a54f3f7816939de94897864a533519689dfc1b5",
   "api_keys.py": "e522f6a5f7be633d0930b670b0ddb6d6682b44c7c2e819cd12d231934ddbde56",
   "api_v1.py": "5df78534625dc898b334dc17cea5543cdc6d55e1c8ef0a7ec6e06a865b7e2485",
-  "app.py": "67e63037793bbf213765a774d00b6364f74384f8fc990a29f925b132d1a541f3",
+  "app.py": "14489da8f0d805d5b5510f9db7e0b61cbbf1fcba833709126d2885eeda3d2cc7",
   "ats_config.py": "31bf2b8a4ae91eac79a0479137603891f58803317e20a36d47935dee7bfab07f",
   "backup_vault.py": "aee5d5dee983bf677aafdfad91264c18a969d359bb919f4e75267aefee54f400",
   "balance.py": "92506eb653267b727527d65af278c77038e62adaaab1a54ccc2f9790a646dfb4",
   "central_backups.py": "e8107ae6728ca6ae297fe6986523ffb31a28ee85d3095d1dc39870bacbbc85c9",
-  "cloudflare_central.py": "e518f11cd7e156ccdf0ea702bda0c005492202e4cb93a5d769dba128e8380e2d",
+  "cloudflare_central.py": "1223f5b7fa798af3401b5d40d2ec483cf3e84b4e10658498b281a51dde34106a",
   "cluster_support.py": "37c9b18aecea05beddf20770ce876315e501708af24801981b0dbd5809b9bb50",
   "copies.py": "4189a5a10ab5cd05b3206916d33b0b4780a988f305073b5e4183f179d43f7c8b",
   "copies_judge.py": "3155cb5ef50d7aa7cb9f3f56bc9fbf54fff8858bf1dc758682839df0199a1adf",
@@ -45,6 +45,7 @@
   "remote_terminal.py": "4c143d5daef0552051dfe0f9920e4f30b1bca33dbe08d3856b2d3ff9e515f5ec",
   "security.py": "20c17efabf74442c91264b6fef8b31ea4a813079233ee88f0ff727d7fe376eae",
   "servers_api.py": "bbfd087d5b75dde086d686b4719bc5eb5d52a902e2682f792319338ddc9ac49a",
-  "versions.py": "99fb2b131b9b62c67e3fd70052f4f12099005782bde01ef37b841bb2e607bf88"
+  "versions.py": "99fb2b131b9b62c67e3fd70052f4f12099005782bde01ef37b841bb2e607bf88",
+  "visits.py": "267a92e6d88d4e7b63860e7b79595c3a1ea06c808519bcc6d547a37f0619a8a3"
  }
 }
