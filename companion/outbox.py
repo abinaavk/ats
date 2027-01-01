@@ -40,7 +40,7 @@ LOOKS = re.compile(r'/api/manage/(repo/inspect|backups/key|cloudflare/dns/check|
                    r'balance/(check|credentials|status)|move/(check|room|status|read)|copy/(check|room|reach|status|auto))')
 OVERWRITES = [(m, re.compile(p)) for m, p in (
     ('DELETE', r'.*'), ('POST', r'/api/manage/services/[^/]+/(redeploy|rollback|logs/clear)'), ('POST', r'/api/manage/backups/restore'),
-    ('PUT', r'/api/manage/cloudflare/config'), ('POST', r'/api/manage/cloudflare/restore'), ('POST', r'/api/manage/databases/(db/[^/]+/(restore|secret)|revive)'),
+    ('PUT', r'/api/manage/cloudflare/config'), ('POST', r'/api/manage/cloudflare/restore'), ('POST', r'/api/manage/databases/(db/[^/]+/(restore|secret|rewind)|revive)'),
     ('POST', r'/api/manage/cloudflare/sync'))]
 SECRET_OPS = {'databases.create', 'databases.secret'}
 _kick = threading.Event()
@@ -117,7 +117,8 @@ OPS = [(m, re.compile(p), kind, op) for m, p, kind, op in (
     ('DELETE', r'/api/manage/databases/db/([^/]+)/links/[^/]+', 'database', 'databases.unlink'),
     ('POST', r'/api/manage/databases/db/([^/]+)/links', 'database', 'databases.link'),
     ('PUT', r'/api/manage/databases/db/([^/]+)/used-by', 'database', 'databases.used_by'),
-    ('POST', r'/api/manage/databases/db/([^/]+)/(secret|backup|restore)', 'database', 'databases.{}'),
+    ('POST', r'/api/manage/databases/db/([^/]+)/(secret|backup|restore|rewind)', 'database', 'databases.{}'),
+    ('PUT', r'/api/manage/databases/rewind', None, 'databases.rewind.set'),
     ('PUT', r'/api/manage/databases/db/([^/]+)/(limits|public)', 'database', 'databases.{}'),
     ('POST', r'/api/manage/databases/backups/(test|fetch)', None, 'databases.backup.{}'),
     ('DELETE', r'/api/manage/databases/backups', None, 'databases.backup.delete'),
