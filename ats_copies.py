@@ -631,7 +631,8 @@ def _engine_down(a, rec):
     if e:
         ats_rewind.quiet(a, e)
         _permit_file(e['permit'], False)
-        a.run_root(['systemctl', 'stop', e['unit']], timeout=130)
+        if os.path.exists(a._unit_path(e['unit'])):           # before the first copy there is none, and systemd refuses to stop what it does not know
+            a.run_root(['systemctl', 'stop', e['unit']], timeout=130)
         if a.check_systemd_active(e['unit']):
             raise Failed("The set's PostgreSQL did not stop", 'failed')
 

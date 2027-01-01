@@ -134,8 +134,14 @@ if verb == 'is-active': print('active' if pid(names[0]) else 'inactive'); sys.ex
 if verb == 'show' and '--property=Id' in ' '.join(sys.argv):
     print('\\n\\n'.join('Id=%%s\\nActiveState=%%s\\nExecMainStatus=0\\nNRestarts=0\\nMemoryCurrent=1048576' %% (n, 'active' if pid(n.removesuffix('.service')) else 'inactive') for n in names)); sys.exit()
 if verb == 'show': print('ActiveState=' + ('active' if pid(names[0]) else 'inactive')); sys.exit()
+failed = 0
 for n in names:
     n = n.removesuffix('.service')
+    known = n in ('cloudflared', 'ssh', 'docker') or os.path.exists(units + '/' + n + '.service')
+    if verb in ('enable', 'disable') and not known:               # as the real one: a unit that is not there is an error, not nothing to do
+        print('Failed to %%s unit: Unit file %%s.service does not exist.' %% (verb, n), file=sys.stderr); failed = 1; continue
+    if verb in ('start', 'stop', 'restart') and not known and not pid(n):
+        print('Failed to %%s %%s.service: Unit %%s.service not %%s.' %% (verb, n, n, 'loaded' if verb == 'stop' else 'found'), file=sys.stderr); failed = 5; continue
     if verb in ('enable', 'disable') and '.' in n:
         link = units + '/' + n.split('.')[0] + '.service.wants/' + n + '.service'
         if verb == 'enable': os.makedirs(os.path.dirname(link), exist_ok=True); os.path.islink(link) or os.symlink(units + '/' + n + '.service', link)
@@ -145,6 +151,7 @@ for n in names:
     if verb in ('start', 'restart') or (verb == 'enable' and now):
         start(n)
         for w in wants(n) if pid(n) else (): start(w)
+sys.exit(failed)
 '''
 
 DAEMON = '''
