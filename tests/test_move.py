@@ -165,7 +165,10 @@ class MoveTests(MoveCase):
         self.deploy(False)
 
         def ask(method='GET', path='/state', body=None, **headers):
-            (server, port), = self.world.serving()
+            served = self.world.serving()
+            if not served:                                                       # before the move its DNS record is not ATS's: by the tunnel it has
+                served = [(self.home, int(r['service'].rsplit(':', 1)[1])) for _, rules in self.home.connectors() for r in rules if r.get('hostname') == 'demo.example.com']
+            (server, port), = served
             c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
             try:
                 c.request(method, path, body, {'Host': 'demo.example.com', **headers})
@@ -173,7 +176,7 @@ class MoveTests(MoveCase):
                 return server.name, r.status, r.headers.get('Set-Cookie')
             finally:
                 c.close()
-        self.assertEqual(ask()[1], 200)
+        self.until(lambda: ask()[1] == 200, what='the site answering')
         self.home.api('private.set', {'name': 'demo', 'on': True, 'people': [{'name': 'Asha', 'password': 'correct horse'}]})
         self.assertEqual(ask(), ('home', 401, None))
         form = urllib.parse.urlencode({'name': 'Asha', 'password': 'correct horse'})
