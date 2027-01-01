@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 import ats_cluster as cluster
+import ats_fleet
 import ats_remote
 import ats_status
 import ats_update
@@ -340,6 +341,10 @@ class AccessTests(Repos):
     """Update access is found out ahead of time with a read-only ls-remote, tried the way an update fetches."""
 
     def test_reachable_origin_is_ok_and_names_branch_and_account(self):
+        with mock.patch.object(ats_update, 'undone', return_value='v2'), mock.patch.object(ats_update, 'followed', side_effect=ats_update.UpdateError('GitHub is away')):
+            away = ats_update.check_access(self.clone)
+        self.assertEqual((away['ok'], away['undone']), (False, 'v2'))                         # taken back by itself: said whether or not GitHub answers
+        self.assertEqual(ats_fleet.versions({'updates': {'ats': away}})['ats'], {'previous': None, 'undone': 'v2', 'follows': None})
         result = ats_update.check_access(self.clone)
         self.assertEqual((result['ok'], result['branch'], result['user']), (True, 'main', ats_update._me()))
 

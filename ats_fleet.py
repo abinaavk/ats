@@ -55,7 +55,7 @@ def versions(data):
     start, and whether it follows published versions or a branch. None when its ATS does not say."""
     updates = (data or {}).get('updates')
     known = {part: r for part, r in updates.items() if part in ('ats', 'companion') and isinstance(r, dict) and 'previous' in r} if isinstance(updates, dict) else {}
-    return {part: {key: str(r[key])[:40] if r.get(key) else None for key in ('previous', 'undone')} | {'follows': 'versions' if r.get('branch') == 'releases' else str(r.get('branch'))[:100]}
+    return {part: {key: str(r[key])[:40] if r.get(key) else None for key in ('previous', 'undone')} | {'follows': 'versions' if r.get('branch') == 'releases' else str(r['branch'])[:100] if r.get('branch') else None}
             for part, r in known.items()} or None
 
 

@@ -155,21 +155,23 @@ def check_access(directory, name='ats'):
     Read-only: `git ls-remote` asks the remote for the branch's commit and changes nothing on disk. `newer` names the version
     an update would bring, or None: only the server itself can tell, since the Monitor may run without any ATS checkout."""
     directory = Path(directory)
+    try:                                                     # known without asking anyone, so also when GitHub does not answer
+        here = {'previous': (previous(directory) or {}).get('name'), 'undone': undone(directory)}
+    except UpdateError:
+        here = {}
     if release_base(directory) is not None and not (directory / '.git').exists():
         repo = RELEASE_REPOS.get(name, 'ats')
         try:
             latest = latest_tag(repo)
         except UpdateError as exc:
-            return {'ok': False, 'user': _me(), 'error': str(exc), 'fix': ''}
-        return {'ok': True, 'user': _me(), 'branch': 'releases', 'newer': latest if number(latest) > number(directory.name) else None,
-                'previous': (previous(directory) or {}).get('name'), 'undone': undone(directory)}
+            return {'ok': False, 'user': _me(), 'error': str(exc), 'fix': '', **here}
+        return {'ok': True, 'user': _me(), 'branch': 'releases', 'newer': latest if number(latest) > number(directory.name) else None, **here}
     owner = checkout_owner(directory)
     user = owner.pw_name if owner else _me()
     try:
         kind, target = followed(directory, name, owner)
-        here = {'previous': (previous(directory) or {}).get('name'), 'undone': undone(directory)}
     except UpdateError as exc:
-        return {'ok': False, 'user': user, 'error': str(exc), 'fix': ''}
+        return {'ok': False, 'user': user, 'error': str(exc), 'fix': '', **here}
     first = None
     for who in ([owner, None] if owner else [None]):
         try:
@@ -185,7 +187,7 @@ def check_access(directory, name='ats'):
             return {'ok': True, 'user': who.pw_name if who else _me(), 'branch': target, 'newer': newer, **here}
         except UpdateError as exc:
             first = first or exc            # the owner's error is the one worth showing
-    return {'ok': False, 'user': user, 'branch': target, 'error': str(first), 'fix': access_fix(str(first), directory, user)}
+    return {'ok': False, 'user': user, 'branch': target, 'error': str(first), 'fix': access_fix(str(first), directory, user), **here}
 
 
 def access(dirs=None):
