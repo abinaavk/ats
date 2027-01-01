@@ -176,6 +176,24 @@ def move_request(store, ident, what, args, timeout=150, wait=None):
     return result.get('data')
 
 
+def ask(store, path, question, timeout=60):
+    """One signed question to the Monitor itself: its answer. AgentError: no answer, ask again. Refused: the Monitor said no."""
+    node, target = store.node(), monitor(store)
+    if not node or not target:
+        raise Refused('This server has not joined a Monitor', 'unsupported')
+    body = json.dumps(question, separators=(',', ':')).encode()
+    headers = cluster.signed_headers(node['secret'], node['id'], body, path=path)
+    headers['X-ATS-Monitor'] = target['id']
+    status, reply = _post(target['url'], path, body, headers, timeout)
+    if reply.get('monitor_id') != target['id']:
+        if status == 404:
+            raise Refused('The Monitor cannot do this yet. Update it first.', 'unsupported')
+        raise AgentError(f'The Monitor answered HTTP {status} instead of a signed reply.')
+    if status != 200 or reply.get('ok') is not True:
+        raise Refused(str(reply.get('error') or f'The Monitor refused (HTTP {status})')[:300], 'conflict')
+    return reply
+
+
 def join(store, origin, code=None, *, name=None, timeout=15):
     """Pair this server with a Monitor using a one-time code made in that Monitor.
 

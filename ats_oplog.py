@@ -46,13 +46,13 @@ SYSTEM = {'kind': 'system', 'name': 'ATS', 'via': 'daemon'}
 
 # Operations that only look. The Monitor's pages ask for these all the time.
 READS = {'copy.check', 'copy.room.check', 'copy.reach.check', 'copy.status', 'move.check', 'move.room.check', 'move.status', 'move.read', 'services.list', 'services.get', 'services.status_text', 'services.logs', 'services.resources', 'settings.get', 'system.dependencies',
-         'docker.info', 'domains.check', 'ports.suggest', 'webhook.get', 'push.heads', 'repo.inspect', 'backups.list', 'backups.read', 'operations.get',
+         'docker.info', 'domains.check', 'ports.suggest', 'webhook.get', 'push.heads', 'repo.inspect', 'backups.list', 'backups.read', 'backups.tests', 'operations.get',
          'cloudflare.status', 'cloudflare.config.get', 'cloudflare.config.backups', 'cloudflare.dns.get', 'cloudflare.dns.check', 'tunnels.list',
          'tunnels.get', 'cloudflare.accounts.list', 'cloudflare.accounts.check', 'databases.list', 'databases.backups', 'databases.backup.read',
          'databases.where', 'balance.status', 'balance.check', 'ats.local_state', 'log.list', 'log.settings', 'log.export', 'operations.collect'}
 TARGETS = {'domains.check': 'domain', 'databases.host': 'domain', 'databases.where': 'service', 'databases.where.set': 'service', 'tunnels.get': 'id',
            'tunnels.delete': 'id', 'tunnels.rename': 'id', 'tunnels.default': 'id', 'tunnels.action': 'id', 'tunnels.account': 'id',
-           'backups.delete': 'filename', 'databases.backup.delete': 'id', 'alerts.ack': 'id'}
+           'backups.delete': 'filename', 'databases.backup.delete': 'id', 'databases.backup.test': 'id', 'databases.backup.fetch': 'pg', 'alerts.ack': 'id'}
 SAFE_ARGS = {'name', 'new_name', 'service', 'domain', 'port', 'branch', 'runtime', 'workers', 'max_memory_mb', 'cpu_quota', 'container_port', 'action',
              'source', 'filename', 'id', 'backup_id', 'deployment_id', 'commit', 'ref', 'delivery', 'gdrive', 'scheduled', 'auto_update', 'rotate_secret', 'tunnel',
              'delete_files', 'delete_backups', 'backup_first', 'restart', 'default', 'kind', 'engine', 'database', 'access', 'variable', 'on',

@@ -4535,19 +4535,27 @@ def _encrypt_file(input_path, output_path):
 
 
 def _decrypt_file(input_path, output_path):
-    """Decrypt a file using AES-256-CBC via OpenSSL. Returns True on success."""
+    """Decrypt a file using AES-256-CBC via OpenSSL, with this server's key or one that was added to open older copies
+    (ats_offsite.py). Returns True on success."""
     # Decryption must never mint a fresh key: that could only ever fail (or,
-    # worse, mask a lost key), so require the existing one.
-    if not _read_key_file():
+    # worse, mask a lost key), so require an existing one.
+    import ats_offsite
+    older = ats_offsite.older_keys(sys.modules[__name__])
+    keys = ([ENCRYPTION_KEY_FILE] if _read_key_file() else []) + older
+    if not keys:
         logger.error("Decryption failed: backup encryption key is missing")
         return False
     try:
-        result = subprocess.run(
-            ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2",
-             "-in", input_path, "-out", output_path, "-pass", f"file:{ENCRYPTION_KEY_FILE}"],
-            capture_output=True, text=True, timeout=3600
-        )
-        return result.returncode == 0
+        for key_file in keys:
+            result = subprocess.run(
+                ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+                 "-in", input_path, "-out", output_path, "-pass", f"file:{key_file}"],
+                capture_output=True, text=True, timeout=3600
+            )
+            # With several keys to try, a wrong one that OpenSSL let through (1 in 256) must not end the search.
+            if result.returncode == 0 and (not older or ats_offsite.opens(output_path)):
+                return True
+        return False
     except Exception as e:
         logger.error(f"Decryption failed: {e}")
         return False
@@ -7328,8 +7336,10 @@ async def run_daemon():
         import ats_operations
         import ats_remote
         import ats_databases
+        import ats_restore_test
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
         _daemon_task(ats_databases.worker(sys.modules[__name__]))
+        _daemon_task(ats_restore_test.worker(sys.modules[__name__]))
         _daemon_task(auto_backup_scheduler())
         ats_remote.OPS_DB = DB_FILE
         ats_remote.LOG_APP = sys.modules[__name__]                           # requests from the Monitor go into the log too
@@ -7352,8 +7362,10 @@ async def run_daemon():
     # Start tasks
     import ats_databases
     import ats_operations
+    import ats_restore_test
     _daemon_task(ats_operations.worker(sys.modules[__name__]))
     _daemon_task(ats_databases.worker(sys.modules[__name__]))
+    _daemon_task(ats_restore_test.worker(sys.modules[__name__]))
     _daemon_task(auto_backup_scheduler())
     import ats_ai_access
     _daemon_task(ats_ai_access.serve(sys.modules[__name__], registry))       # AI sessions manage services (if allowed)
