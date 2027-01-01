@@ -249,7 +249,7 @@ class Jobs(base.AppTestCase):
     def test_a_run_that_the_power_took_and_one_that_never_began(self):
         self.task()
         self.api('background.action', job='clean', action='run')
-        with mock.patch.object(bg, '_booted', return_value=time.time() + 5):
+        with mock.patch.object(bg, '_boot', return_value='the next one'):
             self.assertEqual(self.runs()[0], ('interrupted', None, 'The server restarted'))
         self.api('background.action', job='clean', action='run')
         self.app.db.query("UPDATE background_runs SET started=started-60 WHERE status='running'")

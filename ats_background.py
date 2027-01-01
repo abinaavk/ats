@@ -158,7 +158,7 @@ def _db(a):
         c.executescript('''
         CREATE TABLE IF NOT EXISTS background_jobs (service TEXT, name TEXT, kind TEXT, command TEXT, enabled INTEGER DEFAULT 1, schedule TEXT, timezone TEXT,
           timeout_minutes INTEGER, catch_up INTEGER DEFAULT 0, next_run REAL, created REAL, PRIMARY KEY(service, name));
-        CREATE TABLE IF NOT EXISTS background_runs (id INTEGER PRIMARY KEY, service TEXT, name TEXT, started REAL, finished REAL, status TEXT, code INTEGER, how TEXT, note TEXT);
+        CREATE TABLE IF NOT EXISTS background_runs (id INTEGER PRIMARY KEY, service TEXT, name TEXT, started REAL, finished REAL, status TEXT, code INTEGER, how TEXT, note TEXT, boot TEXT);
         CREATE INDEX IF NOT EXISTS background_runs_job ON background_runs(service, name, id);''')
         yield c
 
@@ -179,8 +179,8 @@ def _run(a, job, status, how, note=None):
     """Write a run down. Returns its id."""
     now = time.time()
     with _db(a) as c:
-        ident = c.execute('INSERT INTO background_runs(service,name,started,finished,status,how,note) VALUES (?,?,?,?,?,?,?)',
-                          (job['service'], job['name'], now, None if status == 'running' else now, status, how, note)).lastrowid
+        ident = c.execute('INSERT INTO background_runs(service,name,started,finished,status,how,note,boot) VALUES (?,?,?,?,?,?,?,?)',
+                          (job['service'], job['name'], now, None if status == 'running' else now, status, how, note, _boot())).lastrowid
         c.execute('DELETE FROM background_runs WHERE service=? AND name=? AND id NOT IN (SELECT id FROM background_runs WHERE service=? AND name=? ORDER BY id DESC LIMIT ?)',
                   (job['service'], job['name']) * 2 + (KEEP,))
     return ident
@@ -386,12 +386,13 @@ def start(a, s, job, how):
     return ident
 
 
-def _booted():
+def _boot():
+    """Which start of the server this is. Not its time: that moves when a clock that was wrong at the start is set right."""
     try:
-        with open('/proc/stat') as stream:
-            return float(re.search(r'^btime (\d+)', stream.read(), re.M).group(1))
-    except (OSError, AttributeError):
-        return 0
+        with open('/proc/sys/kernel/random/boot_id') as stream:
+            return stream.read().strip()
+    except OSError:
+        return ''
 
 
 def settle(a):
@@ -407,7 +408,7 @@ def settle(a):
         except OSError:
             result = None
         if result is None:
-            if r['started'] < _booted():
+            if r['boot'] != _boot():
                 ended = _finish(a, r['id'], 'interrupted', note='The server restarted')
             elif seen.get(unit, {}).get('ActiveState') in ('activating', 'reloading', 'deactivating', 'active') or time.time() - r['started'] < 30:
                 continue                                                      # it runs, or systemd has not come to it yet
