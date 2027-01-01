@@ -35,7 +35,10 @@ GROUPS = {
     'create': 'Make new ones',
     'delete': 'Delete, restore a backup over it, clear logs',
     'secrets': 'See passwords, tokens and the values of environment variables',
+    'data': 'Look at the rows in its database, without changing them',
 }
+PEOPLE_ONLY = {'data'}         # never for an API key, a connected app or an AI, whatever account it belongs to
+KEY_GROUPS = {k: v for k, v in GROUPS.items() if k not in PEOPLE_ONLY}
 HIDDEN = '********'
 THIS = 'this'                  # the server's id where no registry is set up: this Monitor manages only its own server
 PUBLIC = {'login', 'static', 'pwa_worker', 'app_login', 'app_session', 'phone_alerts.new',
@@ -101,7 +104,7 @@ class Who:
         if not self.account['admin'] and not self._covers(self.grants, group, kind, name, server):
             return False
         if self.key:
-            if self.key['modes'].get(group, 'off') == 'off' or group == 'secrets' and 'secrets' in self.never:
+            if group in PEOPLE_ONLY or self.key['modes'].get(group, 'off') == 'off' or group == 'secrets' and 'secrets' in self.never:
                 return False
             scope = self.key['scope']
             if scope is not None and not any(x['server'] in ('*', server) and x['kind'] == kind and (name is ANY or x['name'] in ('*', name)) for x in scope):
@@ -636,6 +639,13 @@ def _rewind(ask):
     return [('delete', 'database', name, ask.server)]
 
 
+def _tables(ask):
+    if g.who.key:
+        raise Denied('The rows of a database are for people, signed in to the Monitor.')
+    kind = 'service' if ask.body.get('service') else 'database'
+    return [('data', kind, _text(ask.body.get(kind)), ask.server)]
+
+
 def _hook_change(ask):
     name, sid = ask.args.get('service'), ask.args.get('sid')
     return [('edit', 'service', name, sid), ('secrets', 'service', name, sid)]
@@ -719,6 +729,8 @@ def _policy():
     declare(d + 'backup_test', _database_backup_test)
     declare(d + 'revive', _revive)
     declare(d + 'rewind', _rewind)
+    declare('tables.listing', _tables)
+    declare('tables.rows', _tables)
     declare(d + 'where', service('read', 'service'))
     declare(d + 'where_set', service('edit', 'service'))
     # load balancing: set up by administrators, since it deploys to other servers; whoever runs the site can take a copy out

@@ -80,7 +80,8 @@ Everything ATS does is written down with who asked, on what, how it ended and ho
 ATS makes and looks after PostgreSQL databases: one user and secret each, links to services, HTTPS access from outside when you turn
 it on, nightly backups that can be restored or brought back. It also records where each service keeps its data. Use the Monitor's
 Databases page or option **B**. See [docs/databases.md](docs/databases.md). With **Rewind** on, a database goes back to any
-minute of the last days, as a new database or in its own place: [docs/rewind.md](docs/rewind.md).
+minute of the last days, as a new database or in its own place: [docs/rewind.md](docs/rewind.md). Administrators, and people they
+allow, can look at the rows of a database without changing them: [docs/tables.md](docs/tables.md).
 
 ## Docker's disk space
 

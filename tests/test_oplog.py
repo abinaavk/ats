@@ -90,6 +90,16 @@ class WritingTests(Base):
                 pass
             self.assertEqual(len(self.entries()), kept, kind)
 
+    def test_looking_at_the_rows_of_a_database_is_kept_once_for_each_table(self):
+        who = {'kind': 'person', 'name': 'asha', 'via': 'web'}
+        for args in ({'table': 'people'}, {'table': 'people', 'offset': 50}, {'table': 'people', 'column': 'name', 'find': 'has', 'value': 'O Hara'}, {'table': 'orders'}):
+            with log.operation(self.app, 'tables.rows', args=dict(args, database='club'), actor=who):
+                pass
+        kept = {e['detail']['table']: e for e in self.entries()}
+        self.assertEqual({k: (e['target'], e['actor'], e['state'], e['repeats']) for k, e in kept.items()}, {'people': ('club', 'asha', 'ok', 2), 'orders': ('club', 'asha', 'ok', 0)})
+        self.assertNotIn('Hara', self.raw())
+        self.assertFalse([op for _, ops in ai.GROUPS.values() for op in ops if op in log.VIEWS])             # an AI session has no way there
+
     def test_a_failing_read_is_one_row_with_a_count(self):
         for _ in range(5):
             with self.assertRaises(Fail), log.operation(self.app, 'services.list', actor={'kind': 'person', 'name': 'x'}):

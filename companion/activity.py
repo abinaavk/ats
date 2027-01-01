@@ -73,6 +73,7 @@ RULES = [
     ('PUT', r'/api/manage/docker/space', 'docker_space_set', None),
     ('POST', r'/api/manage/docker/space/clear', 'docker_space_cleared', None),
     ('POST', rf'/api/manage/databases/db/{NAME}/rewind', 'database_rewound', 'path'),
+    ('POST', r'/api/manage/tables/(?:list|rows)', 'database_viewed', 'body:database,service'),
     ('DELETE', r'/api/manage/databases/backups', 'database_backup_deleted', 'body:id'),
     ('PUT', rf'/api/manage/databases/where/{NAME}', 'service_data_location_set', 'path'),
     ('POST', r'/api/manage/cloudflare/accounts', 'cloudflare_account_added', 'body:label'),
@@ -168,6 +169,7 @@ def record_request(app, response):
     if who is None or request.endpoint in SILENT or (reading and not who.key and not getattr(g, 'refused', None)):
         return
     action, thing = _action()
+    reading = reading or action == 'database_viewed' and not who.key            # each page of a table is a request; once in a while is enough
     outcome = _outcome(response)
     body = response.get_json(silent=True) if response.is_json else None
     body = body if isinstance(body, dict) else {}

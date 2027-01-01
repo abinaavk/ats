@@ -5,7 +5,7 @@ moment and then against the key's own limits (access.Who.allows). Turning the ac
 key takes effect on the next request. A key can never use what is for administrators in the browser (the terminal, Docker,
 tunnels, accounts, settings), whoever it belongs to.
 
-For each group of actions (access.GROUPS) a key has a mode: allow, ask or off. "Ask" holds the request until a person approves
+For each group of actions (access.KEY_GROUPS) a key has a mode: allow, ask or off. "Ask" holds the request until a person approves
 it in the Monitor: the caller gets an approval id, and sends the same request again once it is approved. An approval is for that
 one request, once, for APPROVAL_SECONDS.
 
@@ -97,7 +97,7 @@ def hashed(raw):
 
 
 def _row(row):
-    return dict(row, modes={k: v for k, v in json.loads(row['modes']).items() if k in access.GROUPS and v in MODES},
+    return dict(row, modes={k: v for k, v in json.loads(row['modes']).items() if k in access.KEY_GROUPS and v in MODES},
                 scope=json.loads(row['scope']) if row['scope'] else None)
 
 
@@ -211,9 +211,9 @@ def approval_state(db, key_id, ident):
 
 # ── making and ending keys ──────────────────────────────────────────────────
 def valid_modes(value):
-    if not isinstance(value, dict) or any(k not in access.GROUPS or v not in MODES for k, v in value.items()):
+    if not isinstance(value, dict) or any(k not in access.KEY_GROUPS or v not in MODES for k, v in value.items()):
         raise ValueError('Choose allow, ask or off for each kind of action')
-    return dict({k: 'off' for k in access.GROUPS}, **value)
+    return dict({k: 'off' for k in access.KEY_GROUPS}, **value)
 
 
 def valid_scope(value):
@@ -296,7 +296,7 @@ def index():
         names = {a['id']: a['name'] for a in accounts.listing(db)}
         rows = [_row(r) for r in db.execute('SELECT * FROM api_keys WHERE (? OR account_id=?) AND (revoked_at IS NULL OR revoked_at>?) ORDER BY revoked_at IS NOT NULL, created_at DESC',
                                             (g.account['admin'], g.account['id'], time.time() - 30 * 86400))]
-        return jsonify(ok=True, enabled=enabled(db), allowed=g.account['api'], keys=[_shown(db, r, names) for r in rows], waiting=_waiting(db), groups=access.GROUPS,
+        return jsonify(ok=True, enabled=enabled(db), allowed=g.account['api'], keys=[_shown(db, r, names) for r in rows], waiting=_waiting(db), groups=access.KEY_GROUPS,
                        defaults=DEFAULT_MODES, me=g.account['id'], admin=g.account['admin'], url=public_url.base(), limits={'per_minute': PER_MINUTE, 'changes': CHANGES_PER_MINUTE},
                        never=[{'id': n, 'text': ai_limits.NEVER[n]} for n in ai_limits.load(db)])
 

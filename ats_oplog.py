@@ -50,6 +50,9 @@ READS = {'background.list', 'background.preview', 'preview.list', 'preview.plan'
          'cloudflare.status', 'cloudflare.config.get', 'cloudflare.config.backups', 'cloudflare.dns.get', 'cloudflare.dns.check', 'tunnels.list',
          'tunnels.get', 'cloudflare.accounts.list', 'cloudflare.accounts.check', 'databases.list', 'databases.backups', 'databases.backup.read',
          'databases.where', 'balance.status', 'balance.check', 'ats.local_state', 'log.list', 'log.settings', 'log.export', 'operations.collect'}
+# Somebody looked at the rows of a database: worth knowing, once for each table and ten minutes, whatever they sorted or searched for.
+VIEWS = {'tables.list', 'tables.rows'}
+VIEWED = ('database', 'service', 'file', 'schema', 'table')
 TARGETS = {'domains.check': 'domain', 'databases.host': 'domain', 'databases.where': 'service', 'databases.where.set': 'service', 'tunnels.get': 'id',
            'tunnels.delete': 'id', 'tunnels.rename': 'id', 'tunnels.default': 'id', 'tunnels.action': 'id', 'tunnels.account': 'id',
            'backups.delete': 'filename', 'databases.backup.delete': 'id', 'databases.backup.test': 'id', 'databases.backup.fetch': 'pg', 'alerts.ack': 'id'}
@@ -191,7 +194,7 @@ def _quiet(a, error, what):
 def target_of(op, args):
     value = args.get(TARGETS.get(op, 'name')) if isinstance(args, dict) else None
     if value is None and isinstance(args, dict):
-        value = args.get('service') or args.get('name')
+        value = args.get('service') or args.get('name') or (args.get('database') if op in VIEWS else None)
     return clean(value, 120) if isinstance(value, (str, int)) and not isinstance(value, bool) else 'SYSTEM'
 
 
@@ -200,9 +203,11 @@ def begin(a, op, args=None, who=None, target=None, detail=None):
     who = actor(who)
     entry = {'uid': uuid.uuid4().hex, 'op': clean(op, 80), 'actor': who, 'started': time.time(), 'clock': time.monotonic(),
              'target': clean(target, 120) if target else target_of(op, args or {}), 'saved': False,
-             'detail': detail or summary(args or {}), 'read': op in READS}
+             'detail': detail or summary(args or {}), 'read': op in READS, 'view': op in VIEWS}
+    if entry['view']:
+        entry['detail'] = json.dumps({k: clean(args[k], 200) for k in VIEWED if (args or {}).get(k)}, ensure_ascii=False, sort_keys=True)
     # A page asks for the reads every few seconds: keep them only when an AI session or an API key does the reading.
-    if entry['read'] and who['kind'] not in ('ai', 'key'):
+    if entry['view'] or entry['read'] and who['kind'] not in ('ai', 'key'):
         return entry
     try:
         with connection(a) as db:
@@ -231,8 +236,8 @@ def finish(a, entry, state='ok', code=None, error=None):
                 db.execute('UPDATE log SET state=?,ms=?,code=?,error=? WHERE uid=?', (state, ms, code, error, entry['uid']))
             else:
                 # A read that failed for a page: worth one row, however often the page asks again.
-                same = db.execute('SELECT id FROM log WHERE op=? AND target=? AND state=? AND error IS ? AND actor=? AND at>? ORDER BY id DESC LIMIT 1',
-                                  (entry['op'], entry['target'], state, error, entry['actor']['name'], entry['started'] - REPEAT_SECONDS)).fetchone()
+                same = db.execute('SELECT id FROM log WHERE op=? AND target=? AND state=? AND error IS ? AND actor=? AND at>? AND (? OR detail=?) ORDER BY id DESC LIMIT 1',
+                                  (entry['op'], entry['target'], state, error, entry['actor']['name'], entry['started'] - REPEAT_SECONDS, not entry['view'], entry['detail'])).fetchone()
                 if same:
                     db.execute('UPDATE log SET repeats=repeats+1 WHERE id=?', (same['id'],))
                 else:

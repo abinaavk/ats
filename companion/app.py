@@ -54,6 +54,8 @@ import manage_api
 app.register_blueprint(manage_api.bp)
 import databases_api
 app.register_blueprint(databases_api.bp)
+import tables_api
+app.register_blueprint(tables_api.bp)
 # Accounts, what they may use (access.py checks every request), API keys, and the log of everything done here
 import accounts
 app.register_blueprint(accounts.bp)
