@@ -68,7 +68,7 @@ It needs free space of twice the size of the data. Restoring puts every file and
 | Jobs | a worker or task runs in a container of its own, from the image of the part that answers visitors |
 | Databases that ATS manages | can be linked. The app reaches them by their web address, as a Docker service does |
 | Load balancing | refused: every copy would have a database of its own |
-| Live copies and switching by itself | refused for now: a live copy can only follow a database that ATS manages |
+| Live copies and switching by itself | work, about a minute behind: the second server gets a whole copy of all volumes, as they were at one moment ([live-copies.md](live-copies.md#docker-compose-apps)). Changing places on purpose loses nothing |
 | Rollback | the code and images of the earlier version, never the data |
 
 Deleting the service removes its containers, networks and images, and its data when you choose to delete its files.

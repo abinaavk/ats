@@ -10,6 +10,7 @@ The code is `ats_copies.py` and `ats_link.py`.
 | PostgreSQL databases made by ATS | At once, while they are written (streaming replication) |
 | SQLite files | About once a minute, as a whole and consistent snapshot, also while the site writes |
 | Other files, settings, code, the tunnel's key | About once a minute. Large sites less often, so that copying never takes more than a sixth of the time |
+| Everything a Docker Compose app keeps, its own databases too | About once a minute, as one whole copy of one moment ([below](#docker-compose-apps)) |
 | Backups | Made on the primary only. The older ones move along when the two change places |
 
 ## Safe and fast
@@ -27,6 +28,30 @@ machine only. When the first copy is made, the site stops for the seconds it tak
 need the same PostgreSQL major version and the same kind of processor.
 
 Services that use the same database are always one set.
+
+## Docker Compose apps
+
+ATS does not know what runs inside such an app. It may be PostgreSQL, MySQL, Redis or anything else that keeps its data in many files which only make sense together, and following those one by one would give a copy that no database can open.
+What they all survive is a power cut: every file as it was at one instant. So the copy is made that way (`ats_still.py`):
+
+1. The primary copies what changed to a second folder beside the data, while the app runs, until little is left.
+2. It pauses all containers, copies the rest and lets them go on. Requests wait for that moment. The page shows how long it was. It never lasts longer than 60 seconds: then the app goes on and ATS tries again later.
+3. Only what changed crosses to the secondary, where it is put together in a second folder. That one takes the place of the data in one step. So the secondary holds a whole copy at every instant, also when a server or the line dies in the middle.
+
+The more an app writes, the less often this happens: copying never takes more than a sixth of the time, and pauses never more than a hundredth. When nothing changed, nothing is paused.
+
+What that means:
+
+- **Changing places on purpose loses nothing.** The app is stopped first, and its last state goes the same way.
+- **When the primary fails, what the app saved since the last copy is missing** on the secondary, usually up to about a minute. That goes for a database inside the app too, and safe mode does not change it. It stays on the old primary, set aside.
+  For a site where every save has to survive, use a database that ATS manages and link it to the app: that one follows at once, as above.
+- Both servers need the same kind of processor, and room for the data a second time on the primary and twice on the secondary. ATS looks first and says what is missing.
+- The secondary uses exactly the images the primary runs where a registry has them. An image that is built from the repository is built on each server.
+- Load balancing stays refused. Two copies of such an app that run at once would each have a database of its own, and what one visitor saves the next would not see.
+- Extended attributes of files are not carried over. Sockets and pipes are made anew by the app.
+
+Measured with real PostgreSQL 16, MariaDB 11 and Redis 7 in one app, all written to as fast as they take it (about 4,000 saves a second, 830 MB at the end): the containers stood still for 0.3 to 0.4 seconds per copy. All five copies
+opened, and none lacked anything that had been confirmed before it was made. `tests/test_still.py` and `tests/test_compose_servers.py` cut the power and the line in the middle.
 
 ## The line between the servers
 

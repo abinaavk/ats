@@ -739,10 +739,10 @@ def check(a, args):
             found['problems'] += ats_still.problems(a, x)
             found['notes'].append(f'{x} is a Docker Compose app. Its data follows about once a minute as a whole copy of one moment, and its containers stand still for that moment, usually less than a second. '
                                   'Changing places on purpose loses nothing. If this server fails, what the app saved since the last copy is missing, also in a database inside it: "safe" does not change that.')
-    found.update(_facts(a), files=[])
+    found.update(_facts(a), files=[], compose=[x for x in found['names'] if ats_still.is_compose(a, x)])
     for x in found['names']:
         value = ats_datamap.records(a).get(x) or {}
-        if value.get('kind') == 'files':
+        if value.get('kind') == 'files' and x not in found['compose']:
             found['files'].append(x)
     if found['files']:
         found['notes'].append(f"{', '.join(found['files'])} keeps data in SQLite or files. That part follows once a minute, so the copy can be up to a minute behind. "
@@ -1106,7 +1106,7 @@ def switch(a, args):
         if rec['engine'] and not _streaming(a, rec):
             raise Failed(f"The database here does not follow {rec['peer']['name']} at the moment, so it may miss something. Wait until the copy is in step")
         if rec.get('reseed'):
-            raise Failed('The database here is being copied anew. Wait until the copy is in step')
+            raise Failed('The data here is being copied anew. Wait until the copy is in step')
         runtime.step(a, 'copy_round', lambda: _round(a, rec, ask))
         ask('change', move=move)
         try:
@@ -1898,15 +1898,23 @@ def forget(a, names):
                 state.pop(ident, None)
 
 
+def _composed(a, name):
+    try:
+        return ats_still.is_compose(a, name)
+    except Exception:                                         # it is not on this server yet
+        return False
+
+
 def _public(a, rec):
+    still = {n: ats_still.shown(a, rec['id'], n) for n in rec['names'] if _composed(a, n)}
     out = {k: rec.get(k) for k in ('id', 'names', 'role', 'epoch', 'mode', 'peer', 'state', 'in_step', 'sync', 'files_at', 'error', 'since', 'taken', 'kept', 'auto')}
     out.update(backup=(rec.get('backup') or {}).get('database'), boot=boot(), accounts=[x['account_id'] for x in ats_tunnels.accounts(a._ats_load_config_file())], databases=[d['name'] for d in rec['databases']], waiting=rec['role'] == 'primary' and not allowed(rec), reseed=bool(rec.get('reseed')),
-               port=(rec['engine'] or {}).get('port'), still={n: ats_still.shown(a, rec['id'], n) for n in rec['names']})
+               port=(rec['engine'] or {}).get('port'), still=still)
     with contextlib.suppress(OSError, ValueError), open(permit(rec['id']) + '.json') as stream:
         out['now'] = json.load(stream)
     if rec['role'] == 'primary':                              # what follows only once a minute
         kinds = ats_datamap.records(a)
-        out['files'] = [n for n in rec['names'] if (kinds.get(n) or {}).get('kind') == 'files']
+        out['files'] = [n for n in rec['names'] if (kinds.get(n) or {}).get('kind') == 'files' and n not in still]
     if rec.get('peer'):
         out.update(line=way(rec['peer']['id']), addresses=_addresses())
     return out
