@@ -7425,6 +7425,8 @@ async def run_daemon():
         import ats_docker
         import ats_restore_test
         import ats_soon
+        import ats_patches
+        _daemon_task(ats_patches.worker(sys.modules[__name__]))       # which Linux updates wait on this server
         _daemon_task(ats_soon.worker(sys.modules[__name__]))          # what visitors see while a site is down
         _daemon_task(ats_docker.worker(sys.modules[__name__]))        # old images and build cache of ATS's own services
         _daemon_task(ats_operations.worker(sys.modules[__name__]))
@@ -7459,6 +7461,8 @@ async def run_daemon():
     import ats_docker
     import ats_restore_test
     import ats_soon
+    import ats_patches
+    _daemon_task(ats_patches.worker(sys.modules[__name__]))       # which Linux updates wait on this server
     _daemon_task(ats_soon.worker(sys.modules[__name__]))
     _daemon_task(ats_docker.worker(sys.modules[__name__]))
     _daemon_task(ats_operations.worker(sys.modules[__name__]))

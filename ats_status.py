@@ -379,6 +379,15 @@ def update_access():
         return None
 
 
+def linux_updates():
+    """How many Linux updates wait here, and since when; None before ATS has looked, or where it does not (ats_patches.py)."""
+    try:
+        import ats_patches
+        return ats_patches.cached()
+    except Exception:
+        return None
+
+
 def collect(adapter=None, storage=(), ops_db=None):
     """Everything a fleet view needs about this host, in one small JSON-safe dict."""
     checkout = Path(__file__).resolve().parent
@@ -393,7 +402,7 @@ def collect(adapter=None, storage=(), ops_db=None):
                                                        'cpus': os.cpu_count(), 'uptime': uptime(), 'failed_units': failed_units()},
             'alerts': ops_alerts(ops_db),
             'ats': repo_info(checkout), 'companion': repo_info(companion) if companion else {'available': False},
-            'updates': update_access(),
+            'updates': update_access(), 'linux': linux_updates(),
             'metrics': {'cpu_percent': cpu_percent(), 'load': load, 'memory': memory(), 'temperature_c': cpu['celsius'] if cpu else None, 'cpu_temp': cpu,
                         'disks': disks((*storage, *(m['path'] for m in mounts if m['mounted'] and m['fstype'] not in NETWORK_FS))), 'mounts': mounts,
                         'smart': smart_health()}}

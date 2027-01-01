@@ -889,6 +889,27 @@ def docker_space_clear():
     return _job_accepted(start_job('docker.tidy', 'docker', {}, lock='system:docker-space'), 'docker.tidy', 'docker')
 
 
+@bp.route('/linux/updates')
+def linux_updates():
+    """The Linux updates that wait on this server, and which of them are security updates."""
+    return _sync('linux.updates.get', timeout=100)
+
+
+@bp.route('/linux/updates/<what>', methods=['POST'])
+def linux_updates_do(what):
+    src = _body()
+    if what not in ('check', 'install', 'restart'):
+        raise ApiError('not found', 'notfound')
+    _reject_unknown(src, {'what'} if what == 'install' else set(), 'Linux updates')
+    args = {}
+    if what == 'install':
+        args['what'] = src.get('what', 'security')
+        if args['what'] not in ('security', 'all'):
+            raise ApiError('what must be security or all')
+    op = 'linux.updates.' + what
+    return _job_accepted(start_job(op, 'Linux updates', args, lock='system:linux'), op, 'Linux updates')
+
+
 @bp.route('/soon')
 def soon():
     """The "Back soon" page that visitors get while a site on this server is down."""
