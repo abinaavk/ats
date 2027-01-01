@@ -221,8 +221,10 @@ def attach(socketio, sessions, sid, server_id, auth_id, *, namespace, output_eve
         server = None
     if not server or server['local']:
         return refuse('Unknown server: no terminal was opened')
-    if not server['secret'] or not server['connected']:
-        return refuse(f"{server['name']} is disconnected or revoked: reconnect it in Settings → Servers")
+    if not server['secret']:
+        return refuse(f"{server['name']} has not joined this Monitor yet, or was revoked: see Settings → Servers")
+    if not server['connected']:
+        return refuse(f"{server['name']} is disconnected: reconnect it in Settings → Servers")
     if sum(1 for item in sessions.values() if item.get('relay')) >= MAX_RELAYS:
         return refuse('Too many remote terminals are open; close one first')
     def info(data):
