@@ -178,7 +178,7 @@ class ScheduleTests(ServiceCase):
         self.assertEqual(self.states(), [('local', 'passed')])
         with self.assertRaises(ValueError):
             ats_api.run(self.a, 'backups.tests.set', {'every': 'hour'})
-        page = ats_api.run(self.a, 'backups.tests', {})
+        page = ats_api.run(self.a, 'backups.tests.list', {})
         self.assertEqual(page['settings'], {'every': 'week'})
         self.assertEqual([(t['kind'], t['name'], t['local']['state'], t['gdrive']) for t in page['tests']], [('service', 'svc', 'passed', None)])
         self.assertEqual(page['tests'][0]['newest']['id'], page['tests'][0]['local']['backup_id'])
@@ -295,7 +295,7 @@ class DatabaseTests(DatabaseCase):
         self.assertEqual((result['state'], result['message']), ('passed', '2 tables with 1,234 rows came back'), result)
         self.assertEqual((self.databases_here(), self.leftovers()), (before, []))
         self.assertEqual(os.popen('pgrep -f [.]ats-test-').read(), '')
-        self.assertEqual([t['local']['state'] for t in ats_api.run(self.a, 'backups.tests', {})['tests'] if t['name'] == 'shop'], ['passed'])
+        self.assertEqual([t['local']['state'] for t in ats_api.run(self.a, 'backups.tests.list', {})['tests'] if t['name'] == 'shop'], ['passed'])
 
     def test_a_dump_that_does_not_load_fails_and_its_alert_stays(self):
         self.op('create', name='brittle')
