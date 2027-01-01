@@ -822,7 +822,7 @@ def _move_in(a, rec, databases):
         shutil.rmtree(rec['building']['data'], ignore_errors=True)
     e = _new_engine(a, rec['id'])
     _set(a, rec['id'], building=e)
-    runtime.step(a, 'files', lambda: ats_databases.initdb(e))
+    runtime.step(a, 'files', lambda: ats_databases.initdb(e), 'Creating the data folder')
     fresh = dict(rec, engine=e, peer=None)
     ats_databases.write_config(e, {'ats-copy.conf': _copy_conf(a, fresh)})
     _engine_up(a, fresh)

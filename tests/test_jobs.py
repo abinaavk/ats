@@ -1,5 +1,6 @@
 """What ATS does for the Monitor's jobs: waiting for a lock instead of failing, and updating itself from outside its daemon."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -13,12 +14,34 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import ats_agent
 import ats_api
+import ats_manage_runtime
 import ats_turn
 import ats_update
 
 
 class Busy(Exception):
     pass
+
+
+class StepTests(unittest.TestCase):
+    """What a job's log says it is doing."""
+    def test_every_step_has_words_of_its_own(self):
+        used = {}
+        for path in ROOT.glob('*.py'):
+            for name in re.findall(r"\bstep\(\s*a\w*\s*,\s*'([a-z_]+)'", path.read_text()):
+                used.setdefault(name, path.name)
+        self.assertGreater(len(used), 20)
+        self.assertEqual({n: f for n, f in used.items() if n not in ats_manage_runtime.STEP_TITLES}, {})
+
+    def test_setting_up_databases_does_not_say_that_files_are_deleted(self):
+        text = (ROOT / 'ats_databases.py').read_text() + (ROOT / 'ats_copies.py').read_text()
+        shared = re.findall(r"step\(a, '(?:files|start|swap)'.*", text)
+        self.assertTrue(shared)
+        for line in shared:
+            self.assertRegex(line, r", '[A-Z][^']+'\)")
+        said = []
+        ats_manage_runtime.step(mock.Mock(api_log=lambda m, level: said.append(m)), 'files', lambda: None, 'Creating the data folder')
+        self.assertEqual(said, ['▸ Creating the data folder...'])
 
 
 class TurnTests(unittest.TestCase):

@@ -100,6 +100,11 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(cli.configuration_issues(node, outbound=True), [])
         self.assertTrue(cli.configuration_issues(node))            # without a Monitor it would need an API address
 
+    def test_a_question_for_a_move_ends_at_once_on_a_server_that_never_joined(self):
+        # Waiting for a connection that is not there kept such a move at "Preparing" for half an hour, with nothing to press.
+        with self.assertRaisesRegex(ats_agent.Refused, 'server join --monitor'):
+            ats_agent.move_request(self.store, 'a' * 16, 'state', {})
+
     def test_a_code_works_once(self):
         self.joined()
         with self.assertRaisesRegex(ats_agent.AgentError, 'did not accept the code'):

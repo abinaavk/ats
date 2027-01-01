@@ -156,8 +156,8 @@ def move_request(store, ident, what, args, timeout=150, wait=None):
     """One question to the server a service is being moved away from (ats_move.py), through the Monitor, which passes on only what
     belongs to that move. AgentError: no answer, ask again. Refused: the other server said no."""
     node, target = store.node(), monitor(store)
-    if not node or not target:
-        raise AgentError('This server has not joined a Monitor')
+    if not node or not target:                       # asking again changes nothing
+        raise Refused('This server has no connection of its own to the Monitor. Run "server join --monitor https://..." on it and restart its ATS', 'unsupported')
     body = json.dumps({'kind': 'move', 'id': ident, 'what': what, 'args': args, 'timeout': timeout}, separators=(',', ':')).encode()
     headers = cluster.signed_headers(node['secret'], node['id'], body, path=MOVE_PATH)
     headers['X-ATS-Monitor'] = target['id']
