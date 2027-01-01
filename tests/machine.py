@@ -340,7 +340,11 @@ ats_databases.GATE_USER = 'nogroup'
         for name in names:
             subprocess.run(['systemctl', 'start', name], env=self.env, capture_output=True, timeout=60)
             if name == 'ats-postgres':
-                time.sleep(1)
+                for _ in range(5):                            # its unit says Restart=on-failure, so a start that fails is tried again
+                    time.sleep(1)
+                    if self.running(name):
+                        break
+                    subprocess.run(['systemctl', 'start', name], env=self.env, capture_output=True, timeout=60)
         with open(self.state / 'daemon.log', 'ab') as log:
             self.daemon = subprocess.Popen([sys.executable, str(self.root / 'daemon.py')], env=self.env, stdout=log, stderr=log, start_new_session=True)
         self.on = True
@@ -635,7 +639,7 @@ class World:
             connection.request(method, path)
             answer = connection.getresponse()
             return answer.status, json.loads(answer.read() or b'null')
-        except OSError:
+        except (OSError, http.client.HTTPException):          # also a site that ends in the middle of its answer
             return 502, None
         finally:
             connection.close()
