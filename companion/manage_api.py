@@ -863,6 +863,32 @@ def dependency_install():
     return _job_accepted(start_job('system.install', name, {'name': name}, lock='system:' + name), 'system.install', name)
 
 
+@bp.route('/docker/space')
+def docker_space():
+    """What Docker takes on this server, and what ATS can clear of what its own builds left."""
+    return _sync('docker.space.get', timeout=100)
+
+
+@bp.route('/docker/space', methods=['PUT'])
+def docker_space_set():
+    src = _body()
+    _reject_unknown(src, {'on', 'days'}, 'Docker space')
+    if not src:
+        raise ApiError('give on, days or both')
+    args = {}
+    if 'on' in src:
+        args['on'] = _bool(src['on'], 'on')
+    if 'days' in src:
+        args['days'] = _int(src['days'], 'days', 1, 90)
+    return _sync('docker.tidy.set', args, timeout=100)
+
+
+@bp.route('/docker/space/clear', methods=['POST'])
+def docker_space_clear():
+    _reject_unknown(_body(), set(), 'Docker space')
+    return _job_accepted(start_job('docker.tidy', 'docker', {}, lock='system:docker-space'), 'docker.tidy', 'docker')
+
+
 @bp.route('/domains/check')
 def domains_check():
     return _sync('domains.check', {'domain': _host(request.args.get('domain', ''))})
