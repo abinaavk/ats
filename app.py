@@ -552,6 +552,12 @@ C_CYAN = "\033[96m"
 C_BLUE = "\033[94m"
 C_MAGENTA = "\033[95m"
 
+def own_version() -> str:
+    """The version of ATS that runs here, as "server version" says it."""
+    import ats_status
+    return str((ats_status.repo_info(os.path.dirname(os.path.abspath(__file__))) or {}).get('short') or '')
+
+
 def print_header():
     os.system('clear')
     print(f"{C_CYAN}{C_BOLD}")
@@ -565,7 +571,6 @@ def print_header():
 
       ░▒▓ AUTOMATED TECH STACK (or) ABINAAV TIME SAVER ▓▒░
       ────────────────────────────────────────────────────
-                        Version 1.0.2 | ATS
                     Hardened • Automated • Scalable
     """ + f"{C_RESET}")
     print(f"{C_CYAN}{'=' * 70}{C_RESET}")
@@ -1710,7 +1715,7 @@ def generate_systemd_service(config: ServiceConfig, api_dir: str, log_dir: str, 
     if db_dir:
         env_block += f'\nEnvironment="ATS_DATABASE_DIR={db_dir}"'
     content = f"""[Unit]
-Description={config.name} API [ATS v7.0 MANAGED]
+Description={config.name} API [ATS managed]
 After=network-online.target
 Wants=network-online.target
 Documentation=https://{MAIN_DOMAIN}/docs/{config.name}
@@ -7370,7 +7375,7 @@ async def mainmenu():
                 await asyncio.to_thread(ats_databases_menu.menu, sys.modules[__name__])
             elif choice == "0":
                 print(f"\n{C_CYAN}{'═' * 70}{C_RESET}")
-                print(f"{C_CYAN}Thank you for using ATS v7.0!{C_RESET}")
+                print(f"{C_CYAN}Thank you for using ATS!{C_RESET}")
                 print(f"{C_CYAN}{'═' * 70}{C_RESET}")
                 sys.exit(0)
             else:
@@ -7414,7 +7419,7 @@ async def run_daemon():
     from ats_server_cli import ensure_startup_configuration
     ensure_startup_configuration(interactive=False)
     print_header()
-    print(f"{C_GREEN}Starting ATS Daemon v7.0...{C_RESET}")
+    print(f"{C_GREEN}Starting the ATS daemon {own_version()}{C_RESET}")
     import ats_oplog
     ats_oplog.set_process_actor(ats_oplog.SYSTEM)             # what the daemon does by itself is written down as ATS's own
     ats_oplog.event(sys.modules[__name__], 'ATS_STARTED')
@@ -7553,7 +7558,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     print_header()
-    print(f"{C_GREEN}Initializing ATS v7.0...{C_RESET}")
+    print(f"{C_GREEN}ATS {own_version()}{C_RESET}")
     
     try:
         asyncio.run(mainmenu())

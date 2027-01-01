@@ -370,7 +370,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
                 record('down', sid, name, f"{name} is unreachable after {entry['fails']} failed checks: {error}", 'reachable')
             elif entry['status'] == 'down' and now - entry.get('last_alert', 0) >= REPEAT_DOWN:
                 entry['last_alert'] = now
-                record('still_down', sid, name, f"{name} has been down since {time.strftime('%Y-%m-%d %H:%M', time.localtime(entry['since']))}: {error}", 'reachable')
+                record('still_down', sid, name, f"{name} has been down for {round((now - entry['since']) / 3600)} hours: {error}", 'reachable')
             if entry['status'] == 'down':
                 forget_fixed(sid, None, down=True)
     for gone in set(state) - seen:
