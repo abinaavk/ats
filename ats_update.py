@@ -381,6 +381,7 @@ def _write_note(directory, leaf, value):
     path = _note(directory, leaf)
     fresh = path.with_name(path.name + '.new')
     fresh.write_text(json.dumps(value))
+    os.chmod(fresh, 0o644)                                  # whatever umask the caller runs with: root acts on what it says
     os.replace(fresh, path)
 
 
@@ -592,15 +593,19 @@ def undo_command(directory):
     base, note = release_base(directory), _note(directory, 'undone')
     if base is not None and not (directory / '.git').exists():
         running, link = (base / 'current').resolve().name, str(base / '.current-undo')
+        still = f'[ "$(readlink -f {shlex.quote(str(base / "current"))})" = {shlex.quote(str((base / "current").resolve()))} ]'
         steps = [['ln', '-sfn', str(base / 'releases' / earlier['ref']), link], ['mv', '-T', link, str(base / 'current')]]
     else:
         owner = checkout_owner(directory)
         running = label(directory, owner=owner)
         move = ['checkout', '--quiet', '--force', '--detach'] if git(directory, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner) == 'HEAD' else ['reset', '--quiet', '--hard']
+        ask = shlex.join(['git', '-c', f'safe.directory={directory}', '-C', str(directory), 'rev-parse', 'HEAD'])
+        still = f'[ "$({ask})" = {git(directory, "rev-parse", "HEAD", owner=owner)} ]'
         steps = [[*(['setpriv', f'--reuid={owner.pw_uid}', f'--regid={owner.pw_gid}', '--clear-groups', 'env', f'HOME={owner.pw_dir}'] if owner else []),
                   'git', '-c', 'core.hooksPath=/dev/null', '-c', f'safe.directory={directory}', '-C', str(directory), *move, earlier['ref']]]
     text = json.dumps({'name': running, 'at': int(time.time())})
-    return ' && '.join(shlex.join(step) for step in steps) + f' && printf %s {shlex.quote(text)} > {shlex.quote(str(note))}'
+    # Only while that version is still the one here: someone may have updated again, or gone back, in the meantime.
+    return ' && '.join([still, *(shlex.join(step) for step in steps)]) + f' && printf %s {shlex.quote(text)} > {shlex.quote(str(note))}'
 
 
 def _undo(directory, back):
@@ -729,7 +734,7 @@ def schedule_units_restart(units, delay=RESTART_DELAY, undo=None):
         first = shlex.quote(units[0])
         script += (f'; sleep {PROVE}; if {ctl} is-active --quiet {first} && [ "$({ctl} show -p NRestarts --value {first})" = 0 ]; then exit 0; fi'
                    f'; echo "The new version did not stay up, so the one before it is put back"; {{ {undo}; }} && {script}')
-    result = subprocess.run([run, f'--on-active={int(delay)}', f'--unit=ats-restart-{secrets.token_hex(4)}', '--collect', '--quiet',
+    result = subprocess.run([run, f'--on-active={int(delay)}', '--timer-property=AccuracySec=500ms', f'--unit=ats-restart-{secrets.token_hex(4)}', '--collect', '--quiet',
                              '--description=ATS update: restart ATS and the Monitor', '/bin/sh', '-c', script],
                             capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     if result.returncode:

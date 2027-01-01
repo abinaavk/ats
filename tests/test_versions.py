@@ -170,6 +170,15 @@ class Versions(unittest.TestCase):
         self.update()
         self.assertIsNone(ats_update.undone(self.clone))
 
+    def test_a_version_is_taken_back_only_while_it_is_still_the_one_here(self):
+        self.commit('first', 'v1.0.0')
+        self.update()
+        command = ats_update.undo_command(self.clone)
+        second = self.commit('second', 'v1.1.0')
+        self.update()
+        self.assertNotEqual(subprocess.run(['/bin/sh', '-c', command]).returncode, 0)
+        self.assertEqual((self.head(), ats_update.undone(self.clone)), (second, None))
+
     def test_the_version_is_what_the_monitor_is_told(self):
         self.commit('first', 'v1.0.0')
         self.update()
