@@ -11,7 +11,6 @@ import time
 
 from flask import Blueprint, g, jsonify, request
 
-import access
 import accounts
 import security
 
@@ -100,12 +99,11 @@ def _list():
 
 @bp.post('/api/app/alerts')
 def choose():
-    """The signed-in app turns its alerts on, off or to another pace. On gives it a new key and the place in the list to start from."""
+    """The signed-in app turns its alerts on, off or to another pace. On gives it a new key and the place in the list to start from.
+    Administrators only, as everything access.py was told nothing about."""
     data = request.get_json(silent=True)
     if request.headers.get('X-ATS-App') != '1' or not isinstance(data, dict) or data.get('mode') not in MODES:
         return jsonify(error='Expected a request from the ATS Monitor app'), 400
-    if not g.account['admin']:
-        return jsonify(error='Alerts are for administrators of this Monitor.'), 403
     mode, key, start = data['mode'], None, 0
     if mode != 'off':
         import fleet_api
@@ -151,5 +149,3 @@ def new():
                 return jsonify(error='This phone gets no alerts any more. Turn them on again in the app.'), 401
     return jsonify(ok=True, alerts=found, more=more, last=newest)
 
-
-access.declare('phone_alerts.choose', access.SELF)

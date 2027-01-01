@@ -1,6 +1,6 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "60b6c843b11140511429dc8f8da230dda863333d",
+ "commit": "2d3e86e1bdf959bb947a5df54d208bbae3fd50fe",
  "files": {
   "access.py": "b4c2f133ca93f2c946def32217d36a5bc70d77aa796e86b809b4eb1d7bb5a9e7",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
@@ -37,7 +37,7 @@
   "operations.py": "6846e80c8606733b8ce4dd847d05b711c0ca5f2189f270015be5f8ba9c78115a",
   "outbox.py": "79235c98bb81123bf43d46634d0c90fac8ccead3b53bda52ab4f18394d110456",
   "outside_check.py": "55bd34fef8c66949d1ed3f7ee9e5d67b1fc1ace9c1ea7271c70b77a1beff7268",
-  "phone_alerts.py": "bb076448eeb7746080325525f2217f481c543e16e61e368f66bd5b70162793b2",
+  "phone_alerts.py": "1167471708dacafd8f8baed45558e375438046fd24edb16c79c2a9702d604e97",
   "ptyutil.py": "d337fa96a986b930835c8d3c99434aba1ea600ea4f897039c18ab4b8d16f58cd",
   "public_url.py": "2ea9ef0464c71b96933263d2d2da1b925df9e783379acf1c8ff34818dcfe7afb",
   "push_api.py": "cc01ae3eac82ca03194241a8881cc7c6f3bcd32b3d36093fd5fc271b74531632",
