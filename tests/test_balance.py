@@ -211,11 +211,13 @@ class Host(tunnels.TunnelTests):
         self.site.start()
         return made
 
-    def tick(self, times=1):
+    def tick(self, times=1, between=''):
+        """`between`: what another process does after a check has decided and before it acts."""
         fixture = Path(self.env.root) / 'fixture.py'
         code = ('import sys,json,importlib.util\nsys.path.insert(0,%r)\nspec=importlib.util.spec_from_file_location("ats_t",%r)\n'
                 'm=importlib.util.module_from_spec(spec);sys.modules["ats_t"]=m;spec.loader.exec_module(m)\nimport ats_balance\n'
-                'out=[x for _ in range(%d) for x in ats_balance.tick(m)]\nsys.stderr.write("\\nMOVED"+json.dumps(out))' % (str(HERE.parent), str(fixture), times))
+                'act=ats_balance.apply\ndef late(*args):\n ats_balance.apply=act;%s;return act(*args)\nats_balance.apply=late\n'
+                'out=[x for _ in range(%d) for x in ats_balance.tick(m)]\nsys.stderr.write("\\nMOVED"+json.dumps(out))' % (str(HERE.parent), str(fixture), between or 'pass', times))
         with self.there():
             r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
@@ -313,6 +315,17 @@ class TwoServerTests(unittest.TestCase):
         self.assertFalse(self.other.running(unit))                                # nothing else starts its connector meanwhile
         self.assertTrue(self.other.api('balance.resume', {'name': 'demo'})['in_rotation'])
         self.assertTrue(self.other.running(unit))
+
+    def test_a_check_from_before_never_undoes_what_was_just_decided(self):
+        self.balanced()
+        unit = self.other.copy()['unit']
+        self.other.api('balance.pause', {'name': 'demo'})
+        self.other.tick(between='ats_balance.pause(m, {"name": "demo"}, False)')
+        self.assertTrue(self.other.copy()['in_rotation'])
+        self.assertTrue(self.other.running(unit))                                 # it saw the pause, and was late
+        self.other.tick(between='ats_balance.pause(m, {"name": "demo"})')
+        self.assertFalse(self.other.copy()['in_rotation'])
+        self.assertFalse(self.other.running(unit))
 
     def test_an_update_steps_aside_first_when_the_other_copy_is_healthy(self):
         self.balanced()
