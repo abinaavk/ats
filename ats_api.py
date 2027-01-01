@@ -496,7 +496,8 @@ def run(a,op,args):
     if op=='ats.update.server':
         # A server that joined a Monitor updates itself, as a job: outside the daemon, which systemd restarts at the end.
         import ats_update
-        try:return ats_update.server_update(args.get('targets','both'))
+        if not isinstance(args.get('back',False),bool):raise ValueError('back must be true or false')
+        try:return ats_update.server_update(args.get('targets','both'),back=args.get('back',False))
         except ats_update.NotUnderSystemd as error:          # the Monitor then asks the daemon itself, as before
             raise a.ServiceOpError(str(error),'unsupported') from None
         except ats_update.UpdateError as error:
@@ -508,7 +509,7 @@ def run(a,op,args):
             if op=='ats.local_state':return ats_update.local_state()
             also=args.get('also_restart') or []
             if not isinstance(also,list) or len(also)>4:raise ValueError('also_restart must be a short list of units')
-            return ats_update.local_update(also)
+            return ats_update.local_update(also,back=args.get('back') is True)
         except ats_update.UpdateError as error:
             raise a.ServiceOpError(str(error),'conflict') from None
     if op in ('ai.start','ai.stop','ai.send','ai.adopt'):

@@ -5,10 +5,16 @@ Servers set up by the one-line installer have no git checkout: each version is u
 against the release's SHA256SUMS (and its minisign signature when ATS_RELEASE_PUBKEY is set), unpacks it beside the
 others, checks the code, and only then moves `current`. The previous two versions are kept to go back to.
 
+A git checkout of the official repository that stands on main moves to the newest release's tag in the same way (see followed()):
+merged work reaches a server only once it is part of a published version. Until the first version exists it follows main, and a
+checkout of another branch or another repository, or one with ATS_UPDATE_BRANCH, goes on following its branch. go_back() puts
+the version before back.
+
 Only a fast-forward is ever applied, a checkout with local changes is refused, the new code must import
 (or compile) before it is kept, and a failed check puts the previous commit back. The daemon then re-executes
 itself in place so the new code runs without a unit name, a reboot or an operator.
 """
+import json
 import os
 from pathlib import Path
 import pwd
@@ -29,6 +35,10 @@ ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'GIT_TERMINAL_PROMPT': '0', 'LC_A
 
 class UpdateError(ValueError):
     """A failure whose message is written here and safe to return to the signed caller."""
+
+
+class NoRelease(UpdateError):
+    """GitHub answered that the repository has no published version."""
 
 
 def checkout_owner(directory):
@@ -151,19 +161,28 @@ def check_access(directory, name='ats'):
             latest = latest_tag(repo)
         except UpdateError as exc:
             return {'ok': False, 'user': _me(), 'error': str(exc), 'fix': ''}
-        return {'ok': True, 'user': _me(), 'branch': 'releases', 'newer': latest if latest != directory.name else None}
+        return {'ok': True, 'user': _me(), 'branch': 'releases', 'newer': latest if number(latest) > number(directory.name) else None,
+                'previous': (previous(directory) or {}).get('name'), 'undone': undone(directory)}
     owner = checkout_owner(directory)
     user = owner.pw_name if owner else _me()
     try:
-        target = _target(directory, owner)
+        kind, target = followed(directory, name, owner)
+        here = {'previous': (previous(directory) or {}).get('name'), 'undone': undone(directory)}
     except UpdateError as exc:
         return {'ok': False, 'user': user, 'error': str(exc), 'fix': ''}
     first = None
     for who in ([owner, None] if owner else [None]):
         try:
+            if kind == 'release':
+                lines = [line.split() for line in git(directory, 'ls-remote', 'origin', f'refs/tags/{target}', f'refs/tags/{target}^{{}}', timeout=30, owner=who).splitlines()]
+                if not lines:
+                    raise UpdateError(f'the origin repository has no tag {target}')
+                commit = lines[-1][0]                 # the commit itself (^{}) comes last when the tag is an object of its own
+                newer = None if git_ok(directory, 'merge-base', '--is-ancestor', commit, 'HEAD', owner=owner) else target
+                return {'ok': True, 'user': who.pw_name if who else _me(), 'branch': 'releases', 'newer': newer, **here}
             tip = git(directory, 'ls-remote', 'origin', 'refs/heads/' + target, timeout=30, owner=who).split()
             newer = tip[0][:7] if tip and not git_ok(directory, 'merge-base', '--is-ancestor', tip[0], 'HEAD', owner=owner) else None
-            return {'ok': True, 'user': who.pw_name if who else _me(), 'branch': target, 'newer': newer}
+            return {'ok': True, 'user': who.pw_name if who else _me(), 'branch': target, 'newer': newer, **here}
         except UpdateError as exc:
             first = first or exc            # the owner's error is the one worth showing
     return {'ok': False, 'user': user, 'branch': target, 'error': str(first), 'fix': access_fix(str(first), directory, user)}
@@ -240,13 +259,22 @@ def _download(url, dest, limit=200 * 1024 * 1024):
         raise UpdateError(f'could not download {url.rsplit("/", 1)[-1]} ({getattr(exc, "reason", exc)})') from None
 
 
+def number(tag):
+    """(1, 2, 3) for v1.2.3, and (0, 0, 0) for anything else, so versions can be compared."""
+    return tuple(int(x) for x in tag[1:].split('.')) if TAG.fullmatch(str(tag)) else (0, 0, 0)
+
+
 def latest_tag(repo):
-    import json
+    import urllib.error
     import urllib.request
     req = urllib.request.Request(f'{GITHUB_API}/{repo}/releases/latest', headers={'User-Agent': 'ats-update', 'Accept': 'application/vnd.github+json'})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             tag = json.loads(r.read(1_000_000)).get('tag_name', '')
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise NoRelease(f'{repo} has no published version yet') from None
+        raise UpdateError(f'could not ask GitHub for the newest {repo} release (HTTP {exc.code})') from None
     except (OSError, ValueError) as exc:
         raise UpdateError(f'could not ask GitHub for the newest {repo} release ({getattr(exc, "reason", exc)})') from None
     if not TAG.fullmatch(str(tag)):
@@ -309,6 +337,83 @@ def _point(base, version_dir):
     os.replace(tmp, Path(base) / 'current')
 
 
+def official(url, repo):
+    """Whether a checkout's origin is the repository whose releases these are. A copy of it (a fork, a mirror) has versions of its own."""
+    url = re.sub(r'(?<=://)[^/@]*@', '', str(url or '').strip()).rstrip('/').removesuffix('.git')
+    host, _, owner = GITHUB.partition('://')[2].partition('/')
+    return url.lower() in {f'{GITHUB}/{repo}'.lower(), f'git@{host}:{owner}/{repo}'.lower(), f'ssh://{host}/{owner}/{repo}'.lower()}
+
+
+def followed(directory, name, owner=None, branch=None):
+    """What a git checkout gets its updates from: ('release', 'v1.2.3') or ('branch', 'main')."""
+    target = _target(directory, owner, branch)
+    repo = RELEASE_REPOS.get(name, 'ats')
+    if branch or os.environ.get('ATS_UPDATE_BRANCH') or target != 'main' or not official(git(directory, 'config', '--get', 'remote.origin.url', check=False, owner=owner), repo):
+        return 'branch', target
+    try:
+        return 'release', latest_tag(repo)
+    except NoRelease:
+        # The first version is not out yet: main, as before. A checkout that has been on a version never goes back to following main.
+        if git(directory, 'tag', '--list', 'v[0-9]*', owner=owner):
+            raise UpdateError(f'GitHub lists no version of {repo}, although this server already had one. Nothing was changed; try again later') from None
+        return 'branch', target
+
+
+# The version before, to go back to, and a version that was taken back because it did not start. Kept beside the code they are about.
+def _note(directory, leaf):
+    directory = Path(directory)
+    base = release_base(directory)
+    if base is not None and not (directory / '.git').exists():
+        return base / ('.' + leaf)
+    folder = directory / '.git'
+    return (folder if folder.is_dir() else Path(git(directory, 'rev-parse', '--absolute-git-dir'))) / ('ats-' + leaf)
+
+
+def _read_note(directory, leaf):
+    try:
+        value = json.loads(_note(directory, leaf).read_text())
+    except (OSError, ValueError, UpdateError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _write_note(directory, leaf, value):
+    path = _note(directory, leaf)
+    fresh = path.with_name(path.name + '.new')
+    fresh.write_text(json.dumps(value))
+    os.chmod(fresh, 0o644)                                  # whatever umask the caller runs with: root acts on what it says
+    os.replace(fresh, path)
+
+
+def remember(directory, ref, name):
+    """Write down what ran until now. A failure to do so never stops an update that worked."""
+    try:
+        _write_note(directory, 'previous', {'ref': ref, 'name': name, 'at': int(time.time())})
+        _note(directory, 'undone').unlink(missing_ok=True)
+    except (OSError, UpdateError):
+        pass
+
+
+def previous(directory):
+    """{'ref', 'name'} of the version that ran before this one and is still here, or None."""
+    value = _read_note(directory, 'previous')
+    if not value or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', str(value.get('ref'))):
+        return None
+    base = release_base(directory)
+    if base is not None and not (Path(directory) / '.git').exists():
+        here = (base / 'releases' / value['ref']).is_dir() and value['ref'] != Path(directory).name
+    else:
+        runs = git(directory, 'rev-parse', 'HEAD', check=False)
+        here = bool(runs) and runs != value['ref'] and git_ok(directory, 'cat-file', '-e', value['ref'] + '^{commit}')
+    return {'ref': value['ref'], 'name': str(value.get('name'))[:40]} if here else None
+
+
+def undone(directory):
+    """'v1.2.0' when that version was installed here, did not start, and was taken back by itself (watch()); else None."""
+    value = _read_note(directory, 'undone')
+    return str(value.get('name'))[:40] if value else None
+
+
 def update_release(name, directory, tag=None):
     """Install the newest release of `name` beside the running one and switch to it. Raises UpdateError and changes nothing
     when anything fails before the switch."""
@@ -320,11 +425,11 @@ def update_release(name, directory, tag=None):
     repo = RELEASE_REPOS[name]
     before = directory.name
     tag = tag or latest_tag(repo)
-    if tag == before:
+    if number(tag) <= number(before):                       # the newest one runs, or a newer one than GitHub names
         return {'changed': False, 'before': before, 'after': before, 'commits': [], 'release': True}
     target = base / 'releases' / tag
-    if target.exists():
-        raise UpdateError(f'{name}: {target} already exists but is not the running version; remove it and try again')
+    if target.exists():                                     # it ran here before and someone went back: it was checked then
+        return _switch(name, base, directory, target)
     asset = f'{repo}-{tag}.tar.gz'
     with tempfile.TemporaryDirectory(prefix='ats-update-') as tmp:
         _download(f'{GITHUB}/{repo}/releases/download/{tag}/{asset}', str(Path(tmp) / asset))
@@ -339,34 +444,104 @@ def update_release(name, directory, tag=None):
         except (UpdateError, OSError, subprocess.SubprocessError) as exc:
             shutil.rmtree(staging, ignore_errors=True)
             raise UpdateError(f'{name}: {exc}; the running version was kept') from None
-    _point(base, target)
-    # Keep the newest few versions (the running one always stays).
-    versions = sorted((p for p in (base / 'releases').iterdir() if p.is_dir() and not p.name.startswith('.') and p != target),
+    done = _switch(name, base, directory, target)
+    # Keep the newest few versions (the running one and the one before it always stay).
+    versions = sorted((p for p in (base / 'releases').iterdir() if p.is_dir() and not p.name.startswith('.') and p not in (target, directory)),
                       key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in versions[KEEP_RELEASES - 1:]:
+    for old in versions[KEEP_RELEASES - 2:]:
         shutil.rmtree(old, ignore_errors=True)
+    return done
+
+
+def _switch(name, base, directory, target):
+    """Run another installed version: check it, point `current` at it, and remember the one that ran."""
+    try:
+        check_code(name, target)
+    except (UpdateError, subprocess.SubprocessError) as exc:
+        raise UpdateError(f'{name}: {exc}; the running version was kept') from None
+    _point(base, target)
+    remember(target, directory.name, directory.name)
     ats_status.forget()
-    return {'changed': True, 'before': before, 'after': tag, 'commits': [], 'release': True}
+    return {'changed': True, 'before': directory.name, 'after': target.name, 'commits': [], 'release': True}
 
 
-def update_one(name, directory, branch=None):
-    """Fast-forward one checkout. Returns what changed; raises UpdateError and leaves the checkout as it was."""
-    directory = Path(directory)
-    if release_base(directory) is not None and not (directory / '.git').exists():
-        return update_release(name, directory)
-    owner = checkout_owner(directory)
+def label(directory, commit='HEAD', owner=None):
+    """What a commit is called: its version when it is one, else its short hash."""
+    tags = [t for t in git(directory, 'tag', '--points-at', commit, owner=owner, check=False).split() if TAG.fullmatch(t)]
+    return max(tags, key=number) if tags else git(directory, 'rev-parse', '--short=7', commit, owner=owner)
+
+
+def _clean(name, directory, owner):
     if git(directory, 'rev-parse', '--is-inside-work-tree', check=False, owner=owner) != 'true':
         raise UpdateError(f'{name}: {directory} is not a git checkout')
     if git(directory, 'status', '--porcelain', '--untracked-files=no', owner=owner):
         raise UpdateError(f'{name}: the checkout has local changes; commit or discard them first')
+
+
+def go_back(name, directory):
+    """Run the version that ran before this one. What runs now is remembered in its place, so the same button undoes this."""
+    directory = Path(directory)
+    earlier = previous(directory)
+    if not earlier:
+        raise UpdateError(f'{name}: there is no earlier version on this server to go back to')
+    base = release_base(directory)
+    if base is not None and not (directory / '.git').exists():
+        return _switch(name, base, directory, base / 'releases' / earlier['ref'])
+    owner = checkout_owner(directory)
+    _clean(name, directory, owner)
     before = git(directory, 'rev-parse', 'HEAD', owner=owner)
-    current = git(directory, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner)
-    detached = current == 'HEAD'
-    target = branch or os.environ.get('ATS_UPDATE_BRANCH') or (None if detached else current) or 'main'
-    fetch(directory, target, owner)
-    incoming = git(directory, 'rev-parse', 'FETCH_HEAD', owner=owner)
-    if incoming == before:
-        return {'changed': False, 'before': before[:7], 'after': before[:7], 'commits': [], 'detached': detached}
+    was = label(directory, before, owner)
+    _stand_on(directory, earlier['ref'], owner)
+    try:
+        check_code(name, directory, owner)
+    except (UpdateError, subprocess.SubprocessError) as exc:
+        _stand_on(directory, before, owner)
+        raise UpdateError(f'{name}: {exc}; the running version was kept') from None
+    remember(directory, before, was)
+    ats_status.forget()
+    return {'changed': True, 'before': was, 'after': earlier['name'], 'commits': []}
+
+
+def _stand_on(directory, commit, owner):
+    """Put a clean checkout on a commit: its branch moves along, a detached one stays detached."""
+    if git(directory, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner) == 'HEAD':
+        git(directory, 'checkout', '--quiet', '--detach', commit, owner=owner)
+    else:
+        git(directory, 'reset', '--quiet', '--hard', commit, owner=owner)
+
+
+def _incoming(directory, kind, target, before, owner):
+    """Fetch what to move to. Returns (commit, whether this checkout already holds it and maybe more)."""
+    if kind == 'release':
+        ref = f'refs/tags/{target}'
+        if not git_ok(directory, 'rev-parse', '--verify', '--quiet', ref + '^{commit}', owner=owner):
+            fetch(directory, f'{ref}:{ref}', owner)
+        incoming = git(directory, 'rev-parse', ref + '^{commit}', owner=owner)
+    else:
+        fetch(directory, target, owner)
+        incoming = git(directory, 'rev-parse', 'FETCH_HEAD', owner=owner)
+    related = lambda a, b: git_ok(directory, 'merge-base', '--is-ancestor', a, b, owner=owner)
+    if not related(before, incoming) and not related(incoming, before) and git(directory, 'rev-parse', '--is-shallow-repository', owner=owner) == 'true':
+        git(directory, 'fetch', '--quiet', '--unshallow', 'origin', timeout=180, owner=owner)      # the installer's copy has one commit: which came first cannot be told
+    return incoming, kind == 'release' and related(incoming, before)
+
+
+def update_one(name, directory, branch=None):
+    """Fast-forward one checkout to the newest version, or to its branch (followed()). Returns what changed; raises UpdateError and
+    leaves the checkout as it was."""
+    directory = Path(directory)
+    if release_base(directory) is not None and not (directory / '.git').exists():
+        return update_release(name, directory)
+    owner = checkout_owner(directory)
+    _clean(name, directory, owner)
+    before = git(directory, 'rev-parse', 'HEAD', owner=owner)
+    detached = git(directory, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner) == 'HEAD'
+    kind, target = followed(directory, name, owner, branch)
+    incoming, held = _incoming(directory, kind, target, before, owner)
+    was = label(directory, before, owner)
+    if incoming == before or held:
+        # A server that followed main until the first version came out can be ahead of it: it stays where it is until a version has that too.
+        return {'changed': False, 'before': was, 'after': was, 'commits': [], 'detached': detached, **({'ahead_of': target} if incoming != before else {})}
     if not git_ok(directory, 'merge-base', '--is-ancestor', before, incoming, owner=owner):
         raise UpdateError(f'{name}: this checkout has commits that {target} does not; it cannot be fast-forwarded')
     commits = git(directory, 'log', '--format=%s', f'{before}..{incoming}', '-n', '10', owner=owner).splitlines()
@@ -377,13 +552,11 @@ def update_one(name, directory, branch=None):
     try:
         check_code(name, directory, owner)
     except (UpdateError, subprocess.SubprocessError) as exc:
-        if detached:
-            git(directory, 'checkout', '--quiet', '--detach', before, owner=owner)
-        else:
-            git(directory, 'reset', '--quiet', '--hard', before, owner=owner)
+        _stand_on(directory, before, owner)
         raise UpdateError(f'{name}: {exc}; the previous version was restored') from None
+    remember(directory, before, was)
     ats_status.forget()
-    return {'changed': True, 'before': before[:7], 'after': incoming[:7], 'commits': commits, 'detached': detached}
+    return {'changed': True, 'before': was, 'after': label(directory, incoming, owner), 'commits': commits, 'detached': detached}
 
 
 RESTART_PATIENCE = 15 * 60
@@ -406,11 +579,43 @@ class NotUnderSystemd(UpdateError):
     pass
 
 
-def schedule_units_restart_later(unit):
-    return schedule_units_restart([unit])
+def schedule_units_restart_later(unit, undo=None):
+    return schedule_units_restart([unit], undo=undo)
 
 
-def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
+def undo_command(directory):
+    """Shell commands that put the version before back and write down which one did not start. For watch(): by then the new code may not
+    run at all, so nothing here needs Python."""
+    directory = Path(directory)
+    earlier = previous(directory)
+    if not earlier:
+        return None
+    base, note = release_base(directory), _note(directory, 'undone')
+    if base is not None and not (directory / '.git').exists():
+        running, link = (base / 'current').resolve().name, str(base / '.current-undo')
+        still = f'[ "$(readlink -f {shlex.quote(str(base / "current"))})" = {shlex.quote(str((base / "current").resolve()))} ]'
+        steps = [['ln', '-sfn', str(base / 'releases' / earlier['ref']), link], ['mv', '-T', link, str(base / 'current')]]
+    else:
+        owner = checkout_owner(directory)
+        running = label(directory, owner=owner)
+        move = ['checkout', '--quiet', '--force', '--detach'] if git(directory, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner) == 'HEAD' else ['reset', '--quiet', '--hard']
+        ask = shlex.join(['git', '-c', f'safe.directory={directory}', '-C', str(directory), 'rev-parse', 'HEAD'])
+        still = f'[ "$({ask})" = {git(directory, "rev-parse", "HEAD", owner=owner)} ]'
+        steps = [[*(['setpriv', f'--reuid={owner.pw_uid}', f'--regid={owner.pw_gid}', '--clear-groups', 'env', f'HOME={owner.pw_dir}'] if owner else []),
+                  'git', '-c', 'core.hooksPath=/dev/null', '-c', f'safe.directory={directory}', '-C', str(directory), *move, earlier['ref']]]
+    text = json.dumps({'name': running, 'at': int(time.time())})
+    # Only while that version is still the one here: someone may have updated again, or gone back, in the meantime.
+    return ' && '.join([still, *(shlex.join(step) for step in steps)]) + f' && printf %s {shlex.quote(text)} > {shlex.quote(str(note))}'
+
+
+def _undo(directory, back):
+    """For a restarter: how to take a new version back. Nothing when it was itself put back, or there is nothing before it."""
+    command = None if back else undo_command(directory)
+    return {'undo': command} if command else {}
+
+
+def update(targets='both', restart=True, dirs=None, restarter=schedule_restart, back=False):
+    """Update to the newest version, or with back=True put the version before back. ATS restarts when its code changed."""
     if targets not in ('ats', 'companion', 'both'):
         raise UpdateError('Choose ats, companion or both')
     if not LOCK.acquire(blocking=False):
@@ -425,7 +630,7 @@ def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
         result, failure = {}, None
         for name in wanted:
             try:
-                result[name] = update_one(name, dirs[name])
+                result[name] = go_back(name, dirs[name]) if back else update_one(name, dirs[name])
             except UpdateError as exc:
                 # ATS may already be on its new commit: still restart into it below, so the files on disk and the running
                 # daemon never differ (modules imported later would otherwise mix two versions), then report the failure.
@@ -443,14 +648,14 @@ def update(targets='both', restart=True, dirs=None, restarter=schedule_restart):
         LOCK.release()
 
 
-def server_update(targets='both', dirs=None, restarter=schedule_units_restart_later):
+def server_update(targets='both', dirs=None, restarter=schedule_units_restart_later, back=False):
     """update() from outside the daemon (`app.py --api ats.update.server`): the daemon's own unit is restarted by systemd. Also when
     nothing new arrived but the daemon still runs older code, which an update that was cut off before its restart leaves behind."""
     dirs = dirs or directories()
     unit = local_state(dirs['ats'])['unit']
     if not unit:
         raise NotUnderSystemd('The ATS daemon was not found running under systemd, so nothing was updated')
-    result = update(targets, dirs=dirs, restarter=lambda: restarter(unit))
+    result = update(targets, dirs=dirs, restarter=lambda: restarter(unit, **_undo(dirs['ats'], back)), back=back)
     if not result['restart'] and targets != 'companion' and local_state(dirs['ats'])['stale']:
         restarter(unit)
         result['restart'] = True
@@ -463,6 +668,7 @@ def server_update(targets='both', dirs=None, restarter=schedule_units_restart_la
 # so after the pull both units are restarted by systemd a few seconds later, once the reply is back in the browser.
 UNIT = re.compile(r'[A-Za-z0-9][A-Za-z0-9@_.:-]{0,127}\.service\Z')
 RESTART_DELAY = 3
+PROVE = 25                              # seconds a new version has to stay up before it is kept
 
 
 def unit_of(pid):
@@ -513,17 +719,22 @@ def local_state(directory=None):
     return {'unit': unit, 'stale': bool(started and newest > started + 1)}
 
 
-def schedule_units_restart(units, delay=RESTART_DELAY):
+def schedule_units_restart(units, delay=RESTART_DELAY, undo=None):
     """Ask systemd to restart `units` in `delay` seconds, from a transient timer of its own, so the restart outlives the
     processes it restarts (this CLI call and the Monitor that asked). reset-failed first: rapid restarts must not leave a
-    unit in start-limit-hit and down."""
+    unit in start-limit-hit and down. With `undo` (undo_command()) the first unit is looked at again after a while: when it
+    is not running, or had to be started more than once, those commands put the version before back and it is restarted."""
     units = list(dict.fromkeys(u for u in units if isinstance(u, str) and UNIT.match(u)))
     run = shutil.which('systemd-run', path=ENV['PATH'])
     ctl = shutil.which('systemctl', path=ENV['PATH'])
     if not units or not run or not ctl or not os.path.isdir('/run/systemd/system'):
         raise UpdateError('ATS was updated, but systemd could not be asked to restart it here; restart ATS and the Monitor by hand')
     script = f'{shlex.join([ctl, "reset-failed", *units])}; {shlex.join([ctl, "restart", *units])}'
-    result = subprocess.run([run, f'--on-active={int(delay)}', f'--unit=ats-restart-{secrets.token_hex(4)}', '--collect', '--quiet',
+    if undo:
+        first = shlex.quote(units[0])
+        script += (f'; sleep {PROVE}; if {ctl} is-active --quiet {first} && [ "$({ctl} show -p NRestarts --value {first})" = 0 ]; then exit 0; fi'
+                   f'; echo "The new version did not stay up, so the one before it is put back"; {{ {undo}; }} && {script}')
+    result = subprocess.run([run, f'--on-active={int(delay)}', '--timer-property=AccuracySec=500ms', f'--unit=ats-restart-{secrets.token_hex(4)}', '--collect', '--quiet',
                              '--description=ATS update: restart ATS and the Monitor', '/bin/sh', '-c', script],
                             capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     if result.returncode:
@@ -559,14 +770,14 @@ def update_monitor(directory):
             installed = subprocess.run([str(python), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-r', str(requirements)], capture_output=True,
                                        text=True, timeout=240, stdin=subprocess.DEVNULL, cwd=str(directory), **as_owner(owner))
             if installed.returncode:
-                git(directory, 'reset', '--quiet', '--hard', before, owner=owner)
+                _stand_on(directory, before, owner)
                 raise UpdateError('its new Python packages could not be installed; the previous version was restored')
         return done
     except (UpdateError, OSError, subprocess.SubprocessError) as exc:
         return {'changed': False, 'error': str(exc).replace('companion: ', '')[:300] or type(exc).__name__}
 
 
-def local_update(also_restart=(), dirs=None, restarter=schedule_units_restart):
+def local_update(also_restart=(), dirs=None, restarter=schedule_units_restart, back=False):
     """Update the Local's ATS checkout and the Monitor's own (the first unit in `also_restart` that runs one); restart the
     daemon and those units when new code arrived or the daemon still runs older code than the files on disk. Returns what
     changed and what restarts."""
@@ -574,17 +785,18 @@ def local_update(also_restart=(), dirs=None, restarter=schedule_units_restart):
         raise UpdateError('An update is already running')
     try:
         directory = (dirs or directories())['ats']
-        result = {'ats': update_one('ats', directory)}
+        result = {'ats': go_back('ats', directory) if back else update_one('ats', directory)}
         state = local_state(directory)
         extra = [u for u in (also_restart or []) if isinstance(u, str) and UNIT.match(u)]
         monitor = monitor_checkout(extra)
-        if monitor and monitor != Path(directory).resolve():
+        if monitor and monitor != Path(directory).resolve() and not back:
             result['monitor'] = update_monitor(monitor)
         needed = result['ats']['changed'] or state['stale']
         if needed and not state['unit']:
             raise UpdateError('ATS was updated, but its daemon was not found running under systemd; restart it by hand')
         fresh = (result.get('monitor') or {}).get('changed')
-        result['restart'] = restarter([state['unit'], *extra] if needed else extra) if needed or fresh else []
+        more = _undo(directory, back) if result['ats']['changed'] else {}
+        result['restart'] = restarter([state['unit'], *extra] if needed else extra, **more) if needed or fresh else []
         return result
     finally:
         forget_access()

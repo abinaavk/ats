@@ -9,10 +9,10 @@ Every Global reports the commit of its ATS checkout and of its Monitor companion
 **Update** (Monitor → Settings → Servers → Fleet overview) sends an `update` request. On the Global it:
 
 1. refuses if the checkout is not a git repository or has local changes (nothing is touched),
-2. fetches the tracked branch (`ATS_UPDATE_BRANCH`, else the current branch, else `main`),
+2. fetches the newest published version ([releases.md](releases.md)); a checkout of another branch or repository, or one with `ATS_UPDATE_BRANCH`, fetches its branch instead,
 3. applies a **fast-forward only** (a detached checkout is moved to the new commit),
 4. imports/compiles the new code; if that fails the previous commit is restored,
-5. re-executes the daemon in place (same PID, arguments and environment) once the reply is sent.
+5. restarts the daemon once the reply is sent, and looks 25 seconds later whether it stayed up. If not, the version before is put back.
 
 A Global running an ATS from before this feature cannot update itself; update it once by hand (`git pull`, restart ATS). The Local's own Update button pulls ATS and the Monitor's git checkout (with its Python packages when `requirements.txt` changed) and restarts them through systemd. A Monitor from before this pulled ATS only: update that Monitor once by hand (`git pull`, restart) to get it.
 

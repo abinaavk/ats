@@ -293,8 +293,8 @@ def renew_copies(store, g, main):
 # ── watching ────────────────────────────────────────────────────────────────
 def _alert(store, title, text, level):
     try:
-        import ats_notify
-        ats_notify.send(ats_notify.load(store), title, text, level)
+        import phone_alerts
+        phone_alerts.tell(store, title, text, level)
     except Exception:
         pass
 

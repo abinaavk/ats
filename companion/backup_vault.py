@@ -258,8 +258,8 @@ def check(store, path):
         db.execute('INSERT OR REPLACE INTO backup_checks(folder,at,path,state,message) VALUES(?,?,?,?,?)', (path.rsplit('/', 1)[0], time.time(), path, state, message))
     if state == 'failed':
         with contextlib.suppress(Exception):
-            import ats_notify
-            ats_notify.send(ats_notify.load(store), 'An uploaded backup is no good', f'{path}: {message}', 'warn')
+            import phone_alerts
+            phone_alerts.tell(store, 'An uploaded backup is no good', f'{path}: {message}', 'warn')
     return state
 
 
