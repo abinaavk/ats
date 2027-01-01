@@ -85,6 +85,8 @@ import central_backups
 app.register_blueprint(central_backups.bp)
 import outside_check     # asks Cloudflare to say when this Monitor and the servers are all silent
 app.register_blueprint(outside_check.bp)
+import versions          # published versions of ATS and this Monitor, and what changed in them
+app.register_blueprint(versions.bp)
 import balance
 import copies
 import moves

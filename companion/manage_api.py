@@ -1625,11 +1625,16 @@ def job_confirm(job_id):
 def ats_update():
     """Update the ATS of this server. It waits for the jobs before it, and later ones wait for it; then ATS restarts."""
     src = _body()
-    _reject_unknown(src, {'targets'}, 'update')
+    _reject_unknown(src, {'targets', 'back'}, 'update')
     targets = src.get('targets', 'both')
     if targets not in ('ats', 'companion', 'both'):
         raise ApiError('targets must be ats, companion or both')
-    return _ok(run_job('ats.update.server', 'ATS', {'targets': targets}, job_run.EVERYTHING))
+    args = {'targets': targets}
+    if 'back' in src:                                        # put the version before this one back
+        if src['back'] is not True:
+            raise ApiError('back must be true')
+        args['back'] = True
+    return _ok(run_job('ats.update.server', 'ATS', args, job_run.EVERYTHING))
 
 
 @bp.route('/jobs')

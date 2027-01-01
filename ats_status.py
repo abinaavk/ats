@@ -44,10 +44,12 @@ def repo_info(directory, ttl=30):
     if not commit:
         # Set up by the installer: no git, each version in its own folder named after the release (see ats_update).
         folder = Path(directory).resolve()
-        info = {'available': True, 'short': folder.name, 'release': True} if folder.parent.name == 'releases' and RELEASE.fullmatch(folder.name) else {'available': False}
+        info = {'available': True, 'short': folder.name, 'version': folder.name, 'release': True} if folder.parent.name == 'releases' and RELEASE.fullmatch(folder.name) else {'available': False}
     else:
         branch = _git(directory, 'rev-parse', '--abbrev-ref', 'HEAD')
-        info = {'available': True, 'commit': commit, 'short': commit[:7], 'detached': branch == 'HEAD',
+        tags = [t for t in (_git(directory, 'tag', '--points-at', 'HEAD') or '').split() if RELEASE.fullmatch(t)]
+        version = max(tags, key=lambda t: [int(x) for x in t[1:].split('.')]) if tags else None
+        info = {'available': True, 'commit': commit, 'short': version or commit[:7], 'version': version, 'detached': branch == 'HEAD',
                 'branch': None if branch in (None, 'HEAD') else branch,
                 'subject': (_git(directory, 'log', '-1', '--format=%s') or '')[:120],
                 'date': _git(directory, 'log', '-1', '--format=%cI') or ''}
