@@ -277,6 +277,8 @@ def _guard():
     if request.method != 'GET' and (request.headers.get('X-Requested-With') != 'ats-monitor' or not security.same_origin()):
         return jsonify(ok=False, error='missing X-Requested-With header', code='forbidden'), 403
     if central_backups._store() is None:
+        if request.method == 'GET':
+            return jsonify(ok=True, data=None)                # the Servers page asks: it shows no card then
         return jsonify(ok=False, error='The outside check needs the Monitor in control mode', code='unsupported'), 409
 
 

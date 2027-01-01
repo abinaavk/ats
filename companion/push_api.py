@@ -173,11 +173,9 @@ def overview():
 @bp.get('/api/pushes/waiting')
 def waiting():
     """Only the pushes that are not live yet: for a service's page and the Overview."""
-    error = _guard(change=False)
-    if error:
-        return error
     import deploy_checks
-    return jsonify(ok=True, data={'waiting': deploy_checks.rows(_monitor()[0], 'held', 'pending', 'running')})
+    store, _ = _monitor()                                    # every page asks this, so a Monitor without pushes says "none", not an error
+    return jsonify(ok=True, data={'waiting': deploy_checks.rows(store, 'held', 'pending', 'running') if store else []})
 
 
 @bp.put('/api/pushes/checks')
