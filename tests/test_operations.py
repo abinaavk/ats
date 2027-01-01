@@ -4,6 +4,7 @@ os.environ.setdefault('ATS_GITHUB_CLI', 'off')      # the host's own gh login mu
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -32,6 +33,17 @@ class OperationsTests(unittest.TestCase):
 
     def tearDown(self):
         self.host.tearDown()
+
+    def test_the_first_look_of_a_new_server_does_not_wait_for_itself(self):
+        # Right after ATS was installed the tables of the databases are not there yet. Making them in the middle of its own change held
+        # everything up for half a minute, and a push that arrived then was lost.
+        with sqlite3.connect(self.a.DB_FILE) as db:
+            for table in ('managed_databases', 'managed_secrets', 'managed_backups'):
+                db.execute('DROP TABLE IF EXISTS ' + table)
+        began = time.monotonic()
+        ops.collect(self.a)
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(ops.get(self.a, {})['collector']['services'], 1)
 
     def test_config_limits_and_legacy_override(self):
         self.assertTrue(ops.get(self.a, {'name': 'demo'})['schedule']['legacy_midnight'])

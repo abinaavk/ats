@@ -415,6 +415,9 @@ def collect(a, backups=True):
             pct = round(disk.used / disk.total * 100, 1)
             alert(a, 'host:disk', 'SYSTEM', 'disk', 'Storage disk is ' + str(pct) + '% used', pct >= 90)
         except OSError: pass
+        # Before the first change below: it may still have to make its tables, and would wait for this very change to end.
+        import ats_databases
+        managed = {d['name'] for d in ats_databases._rows(a, 'SELECT name FROM managed_databases')}
         with connection(a) as c:
             c.execute('INSERT OR REPLACE INTO ops_state(key,value) VALUES (?,?)', ('collector', json.dumps({'at': time.time(), 'errors': errors, 'services': len(services)})))
             names = {s['name'] for s in services}
@@ -422,8 +425,7 @@ def collect(a, backups=True):
                 if row['name'] not in names:
                     c.execute('DELETE FROM ops_config WHERE name=?', (row['name'],))
             # The databases ATS manages raise alerts under their own names: without them here, a failed backup of one was silent after a minute.
-            import ats_databases
-            names |= {d['name'] for d in ats_databases._rows(a, 'SELECT name FROM managed_databases')}
+            names |= managed
             # A deleted service can no longer recover, so its alerts would stay "active" (and on the fleet page) forever.
             for row in c.execute("SELECT DISTINCT name FROM ops_alerts WHERE active=1 AND name!='SYSTEM'").fetchall():
                 if row['name'] not in names:

@@ -187,11 +187,11 @@ async def start(a, bind=None, port=PORT):
             failures += 1
             if failures == 1:
                 a.print_status(f'Webhook listener cannot use {bind}:{port}: {e.strerror or e}. Trying again every {BIND_RETRY} seconds.', 'error')
-                _alert(a, f'Webhooks are not received: port {port} is in use or not available ({e.strerror or e})', True)
+                await asyncio.to_thread(_alert, a, f'Webhooks are not received: port {port} is in use or not available ({e.strerror or e})', True)
             a.logger.error(f'Webhook listener cannot use {bind}:{port} (attempt {failures}): {e}')
             await asyncio.sleep(BIND_RETRY)
             continue
-        _alert(a, '', False)
+        await asyncio.to_thread(_alert, a, '', False)           # the database may be busy; the pushes that arrive now are not kept waiting for it
         a.logger.info(f'Webhook listener active on {bind}:{port}')
         if bind not in ('127.0.0.1', '::1', 'localhost'):
             a.logger.warning(f'Webhook listener is bound to {bind}, not loopback; deliveries are still checked by their signature')
