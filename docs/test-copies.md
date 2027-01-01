@@ -48,9 +48,8 @@ overview. Pushes reach it only by following its branch: it has no webhook.
 
 ## The tunnel
 
-A new address takes a restart of the tunnel that carries it, as with every new site ([tunnels](tunnels.md)). So when a copy is made and when it is
-deleted, every site on that tunnel can miss a visit at that moment, the live one included. The live site itself is not restarted, and a new commit
-in the copy does not restart the tunnel.
+A new address takes a restart of the tunnel that carries it, as with every new site. Another cloudflared serves the sites meanwhile, so they miss
+no visit ([tunnels](tunnels.md#restarts)). The live site itself is not restarted, and a new commit in the copy does not restart the tunnel.
 
 ## Deleting
 

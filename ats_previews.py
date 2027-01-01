@@ -165,7 +165,6 @@ def plan(a, args):
         notes.append('All of its containers run in the copy too, workers included.')
     if s['runtime'] == 'compose' and size:
         notes.append('The live app pauses for some seconds while its data is copied.')
-    notes.append('The tunnel restarts when the copy is made and when it is deleted, as for any new site, so the sites on it can miss a visit at that moment.')
     branches = []
     with contextlib.suppress(a.ServiceOpError, OSError):
         answer = runtime.git_remote(a, ['git', 'ls-remote', '--heads', 'origin'], runtime.paths(a, s)[0], s.get('repo_url'), timeout=30, stream=False)

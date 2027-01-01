@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, current_app, g, jsonify, request
 
 import activity
+import phone_alerts
 import security
 import servers_api
 from cluster_support import CONTROL, TransportError, registry, remote
@@ -244,9 +245,17 @@ def update_global(sid):
     targets = value.get('targets', 'both')
     if targets not in ('ats', 'companion', 'both'):
         raise ValueError('Choose ats, companion or both')
+    back = value.get('back', False)
+    if not isinstance(back, bool):
+        raise ValueError('back must be true or false')
     server = store.server(sid)
+    if back and not (((store.kv_get('fleet_state', {}).get(sid) or {}).get('metrics') or {}).get('versions') or {}).get('ats', {}).get('previous'):
+        raise ValueError(f"{server['name']} has no earlier version to go back to")      # and an ATS from before this would update instead
+    if back:
+        targets = 'ats'
+    more = {'back': True} if back else {}
     if server['local']:
-        return update_local(server)
+        return update_local(server, more)
     if CONTROL:
         import outbox
         if outbox.knows_jobs(store, server):                 # as a job: it goes on, or waits, when the connection is lost
@@ -254,17 +263,17 @@ def update_global(sid):
             if not outbox.JOB.fullmatch(asked):
                 raise ValueError('X-ATS-Job must be 16 hex characters')
             who = {'account': g.account['id'], 'key': None, 'via': g.who.via}
-            reply = outbox.forward(store, server, 'POST', '/api/manage/ats/update', {'targets': targets}, asked, who)
+            reply = outbox.forward(store, server, 'POST', '/api/manage/ats/update', {'targets': targets, **more}, asked, who)
             # An ATS that systemd does not run cannot be updated from outside its daemon: that one is asked itself, below.
             old_way = reply['body'].get('code') == 'unsupported'
             if not old_way:
-                security.record('server_updated', activity.describe(server['name'], status=reply['status']))
+                security.record('server_updated', activity.describe(server['name'], 'the version before' if back else '', status=reply['status']))
             if reply['status'] >= 400 and not old_way:
                 return jsonify(error=reply['body'].get('error') or 'The update failed'), reply['status']
             if not old_way:
                 return jsonify(ok=True, result=reply['body']['data'], pending=reply['status'] == 202)
     try:
-        result = remote(server, {'kind': 'update', 'targets': targets, 'restart': True}, timeout=100)
+        result = remote(server, {'kind': 'update', 'targets': targets, 'restart': True, **more}, timeout=100)
     except TransportError as exc:
         if exc.code == 'adapter' and 'Unsupported request kind' in str(exc):
             raise ValueError('That Global runs an older ATS that cannot update itself. Update it once by hand (git pull and restart ATS); after that this button works.')
@@ -302,7 +311,7 @@ def local_update_state():
         return {'available': True, 'stale': False}
 
 
-def update_local(server):
+def update_local(server, more=None):
     """Update ATS on this server through its root-only CLI; systemd restarts ATS and this Monitor a few seconds after
     the reply, so the page reconnects by itself."""
     import manage_api
@@ -310,7 +319,7 @@ def update_local(server):
     try:
         # Called directly, not through offload(): under gevent, subprocess is already cooperative, and a threadpool thread
         # cannot start one at all ("child watchers are only available on the default loop").
-        result = manage_api.ats_call('ats.update', {'also_restart': [unit] if unit else []}, timeout=300)
+        result = manage_api.ats_call('ats.update', {'also_restart': [unit] if unit else [], **(more or {})}, timeout=300)
     except manage_api.ApiError as exc:
         text = str(exc.error or '')
         if 'unknown op' in text.lower() or 'unsupported' in text.lower():
@@ -745,7 +754,7 @@ def ai_access_decide(rid):
 def alerts_get():
     store, _ = local()
     notify = ats('ats_notify')
-    return jsonify(config=notify.mask(notify.load(store)), last=store.kv_get('fleet_notify'))
+    return jsonify(config=notify.mask(notify.load(store)), last=store.kv_get('fleet_notify'), phones=phone_alerts.phones())
 
 
 @bp.put('/api/alerts')
@@ -764,6 +773,10 @@ def alerts_test():
     store, _ = local()
     notify = ats('ats_notify')
     channel = body().get('channel')
+    if channel == 'phone':
+        phone_alerts.keep(store, 'ATS test alert', 'If you can read this, alerts from ATS reach this phone.', 'info')
+        security.record('alert_tested', channel)
+        return jsonify(ok=True, phones=phone_alerts.phones())
     config = notify.load(store)
     if not isinstance(channel, str) or channel not in config['enabled']:
         raise ValueError('Choose ntfy, telegram or webhook')

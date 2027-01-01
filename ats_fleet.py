@@ -49,6 +49,15 @@ def update_waiting(data):
     return {part: str(r['newer'])[:20] if r['newer'] else None for part, r in known.items()} or None
 
 
+def versions(data):
+    """{part: {'previous', 'undone', 'follows'}} as that server said: what it can go back to, a version it took back because it did not
+    start, and whether it follows published versions or a branch. None when its ATS does not say."""
+    updates = (data or {}).get('updates')
+    known = {part: r for part, r in updates.items() if part in ('ats', 'companion') and isinstance(r, dict) and 'previous' in r} if isinstance(updates, dict) else {}
+    return {part: {key: str(r[key])[:40] if r.get(key) else None for key in ('previous', 'undone')} | {'follows': 'versions' if r.get('branch') == 'releases' else str(r.get('branch'))[:100]}
+            for part, r in known.items()} or None
+
+
 def compact(data, now):
     metrics = (data or {}).get('metrics') or {}
     disks = metrics.get('disks') or []
@@ -62,7 +71,8 @@ def compact(data, now):
             'disk_health': [f"{d.get('device')}: {p.get('text')}" for d in metrics.get('smart') or [] if isinstance(d, dict)
                             for p in d.get('problems') or [] if isinstance(p, dict)][:10], 'uptime': (data or {}).get('host', {}).get('uptime'),
             'ats': ((data or {}).get('ats') or {}).get('short'), 'companion': ((data or {}).get('companion') or {}).get('short'),
-            'legacy': bool((data or {}).get('legacy')), 'update_blocked': update_blocks(data), 'update_waiting': update_waiting(data)}
+            'legacy': bool((data or {}).get('legacy')), 'update_blocked': update_blocks(data), 'update_waiting': update_waiting(data),
+            'versions': versions(data)}
 
 
 class Finding(tuple):

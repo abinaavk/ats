@@ -107,7 +107,7 @@ def _call(method, path, token=None, body=None, params=None, raw=None):
         parsed = json.loads(raw.decode('utf-8', 'replace')) if raw.strip() else {}
     except ValueError:
         parsed = {}
-    if status == 200 and isinstance(parsed, dict) and parsed.get('success'):
+    if status == 200 and isinstance(parsed, dict) and (parsed.get('success') or path == '/graphql'):        # GraphQL says what went wrong in a 200
         return parsed
     errors = parsed.get('errors') if isinstance(parsed, dict) else None
     detail = '; '.join(str(e.get('message', ''))[:120] for e in errors or [] if isinstance(e, dict))

@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Optional, Dict, List, Tuple, Callable
 from dataclasses import dataclass
 import threading
+import ats_steady                 # restarts a tunnel without its sites missing a visit
 import ats_github                 # git → github.com through gh when the service user is logged in
 
 # --- DEPENDENCY SAFEGUARD ---
@@ -1141,7 +1142,14 @@ def run_root(cmd: List[str], timeout: int = 60):
         logger.error(f"Command failed: {' '.join(cmd)}\n{detail}")
         raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{detail}")
 
-def restart_cloudflared_resilient(poll_timeout: int = 20, poll_interval: float = 1.0,
+def restart_cloudflared_resilient(*args, service_name: str = None, **kwargs):
+    """Restart a tunnel so that its sites miss no visit: a second cloudflared serves it meanwhile (ats_steady). Every change of a
+    tunnel's routes comes through here."""
+    svc = service_name or CLOUDFLARED_SERVICE
+    ats_steady.restart(svc, lambda: _restart_cloudflared(*args, service_name=svc, **kwargs), logger.warning)
+
+
+def _restart_cloudflared(poll_timeout: int = 20, poll_interval: float = 1.0,
                                    max_attempts: int = 3, backoff_seconds: Tuple[int, ...] = (10, 20, 30),
                                    service_name: str = None):
     """
@@ -1439,13 +1447,15 @@ class CloudflareManager:
             return previous
         try:
             self.restart()
-        except Exception:
-            self._put_back(previous)
+        except Exception as error:
+            self._put_back(previous, restart=not isinstance(error, ats_steady.Refused))
             raise
         return previous
 
-    def _put_back(self, previous: str):
+    def _put_back(self, previous: str, restart: bool = True):
         _atomic_write_text(self.config_path, previous)
+        if not restart:
+            return                            # the tunnel never stopped running with it
         try:
             # Single fast attempt only: the caller already exhausted its own full retry budget before reaching here, so doubling
             # that wait would just delay surfacing the real error. If cloudflared genuinely can't come up right now, it'll pick
@@ -1577,7 +1587,7 @@ class CloudflareManager:
                 raise
 
     def set_routes(self, wanted: Dict[str, int]) -> bool:
-        """Add or correct several routes with one restart of the tunnel (every restart drops the visitors of all its sites)."""
+        """Add or correct several routes with one restart of the tunnel (each one takes about ten seconds)."""
         def change(ingress):
             return any([self._set_rule(ingress, domain, port) for domain, port in wanted.items()])
         with self.locked():
