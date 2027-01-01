@@ -39,6 +39,7 @@ import time
 import ats_apps
 import ats_background
 import ats_balance
+import ats_compose
 import ats_databases
 import ats_datamap
 import ats_judge
@@ -46,6 +47,7 @@ import ats_link
 import ats_manage_runtime as runtime
 import ats_move
 import ats_rewind
+import ats_still
 import ats_tunnels
 
 pg = ats_databases.pg
@@ -536,6 +538,11 @@ def answer_to(a, peer_id, ident, what, args):
     if what == 'joined':
         return _joined(a, peer_id, ident)
     args = dict(args, id=ident, what=what, **{'from': peer_id})
+    if what == 'still':
+        rec = ats_move._get(a, ident, 'from')
+        if rec['peer']['id'] != peer_id or not rec.get('copy') or args.get('name') not in rec['names'] or not ats_still.is_compose(a, args['name']):
+            raise Failed('That server has no part in this set', 'notfound')
+        return ats_still.answer(a, rec, args['name'], args.get('turn'))
     if what == 'work':
         if args.get('do') not in ats_move.WORK:
             raise ValueError('Unknown work')
@@ -728,8 +735,10 @@ def check(a, args):
         if mine:
             found['problems'].append(f"{name} has a live copy already.")
     for x in found['names']:
-        if runtime.row(a, x)['runtime'] == 'compose':
-            found['problems'].append(f'{x} is a Docker Compose app. Its volumes cannot be kept in step on two servers, so it gets no live copy. You can move it, and back it up.')
+        if ats_still.is_compose(a, x):
+            found['problems'] += ats_still.problems(a, x)
+            found['notes'].append(f'{x} is a Docker Compose app. Its data follows about once a minute as a whole copy of one moment, and its containers stand still for that moment, usually less than a second. '
+                                  'Changing places on purpose loses nothing. If this server fails, what the app saved since the last copy is missing, also in a database inside it: "safe" does not change that.')
     found.update(_facts(a), files=[])
     for x in found['names']:
         value = ats_datamap.records(a).get(x) or {}
@@ -748,6 +757,13 @@ def room(a, args):
     about = args.get('about')
     found = ats_move.room(a, {'about': about})
     mine = _facts(a)
+    if 'compose' in (about.get('runtimes') or []):
+        if about.get('machine') != mine['machine']:
+            found['problems'].append(f"The two servers have different processors ({about.get('machine')} and {mine['machine']}). The data of a Compose app may only open on the same kind; moving the site works.")
+        import ats_api
+        free, size = a._free_bytes(ats_api.settings(a)['storage_root']), about.get('size')
+        if isinstance(size, int) and free is not None and size * 3 + ats_still.SPARE > free:
+            found['problems'].append(f'A live copy of a Compose app needs room for its data twice: about {(size * 3 + ats_still.SPARE) / 1024 ** 3:.1f} GB here, and {free / 1024 ** 3:.1f} GB is free.')
     if about.get('databases') and mine['version'] and (about.get('version'), about.get('machine')) != (mine['version'], mine['machine']):
         if about.get('version') != mine['version']:
             found['problems'].append(f"The databases are on PostgreSQL {about.get('version')} there and {mine['version']} here. A live copy needs the same version on both.")
@@ -915,6 +931,7 @@ def create(a, args):
                 if rec['engine']:
                     runtime.step(a, 'move_databases', lambda: _seed(a, rec))
                 runtime.step(a, 'move_copy', lambda: _files(a, ask, rec, say))
+                _pin(a, rec, about)
             ask('joined')
             _set(a, ident, state='on', files_at=time.time())
         except BaseException as error:
@@ -971,11 +988,14 @@ def _settings(a, ask, rec, about):
 def _files(a, ask, rec, say=None):
     crossed = 0
     for name in rec['names']:
-        for area in ('data', 'app'):
+        whole = ats_still.is_compose(a, name)
+        if whole:
+            crossed += ats_still.take(a, ask, rec['id'], name, say)
+        for area in ('app',) if whole else ('data', 'app'):
             here = ats_move.copy_files(a, ask, rec['id'], name, area, False, say, live=True)
             crossed += here
         s = runtime.row(a, name)
-        if here and s['runtime'] == 'docker':                 # files git does not have can be part of the image
+        if here and s['runtime'] in ats_apps.CONTAINERS:                 # files git does not have can be part of the image
             runtime.dependencies(a, s)
     return crossed
 
@@ -1103,6 +1123,9 @@ def _after_switch(a, ident, move):
             moves.pop(move, None)
         rec = _get(a, ident)
         _permit(rec, False)
+        for name in rec['names']:
+            if ats_still.is_compose(a, name) and not a.check_systemd_active(name):
+                ats_still.back(a, ident, name)
         if rec['engine'] and rec.get('promoted'):
             _set(a, ident, reseed=True, promoted=False)
 
@@ -1247,6 +1270,9 @@ def _take_over(a, rec, epoch):
         for i, r in list(moves.items()):
             if set(r['names']) & set(rec['names']):
                 del moves[i]
+    for name in rec['names']:
+        if ats_still.is_compose(a, name):
+            ats_still.ready(a, name)
     # `alone`: the old primary did not agree to this, so when it is back, what it holds is set aside.
     _become_primary(a, rec, epoch, taken={'at': time.time(), 'lsn': at, 'epoch': epoch})
     _start_services(a, _get(a, rec['id']))
@@ -1645,8 +1671,16 @@ def _round(a, rec, ask=None):
             _files(a, ask, rec)
         public = {d['record']['id']: bool(d['record']['public']) for d in about['databases']}
         _set(a, rec['id'], files_at=time.time(), error=None, databases=[dict(d, public=public.get(d['id'], False)) for d in rec['databases']])
-        if rec['engine'] and rec.get('reseed'):
-            _seed(a, rec)
+        if rec.get('reseed'):                                # files that were whole again a line above, or a database that now gets there
+            _seed(a, rec) if rec['engine'] else _set(a, rec['id'], reseed=False)
+        _pin(a, rec, about)
+
+
+def _pin(a, rec, about):
+    """The exact images of the primary's Compose apps, after their data: a registry that does not answer must not hold the data up."""
+    for name, images in (about.get('images') or {}).items():
+        if name in rec['names']:
+            ats_compose.pin(a, name, images)
 
 
 def rounds(a):
@@ -1673,7 +1707,7 @@ def rounds(a):
             ROUNDS.pop(ident, None)
             LOCAL.round = None
         took = time.monotonic() - began
-        flow['next'] = time.monotonic() + (10 if flow['failed'] or rec.get('reseed') else max(ROUND, took * 5))      # large sites less often, so that copying is never most of the work
+        flow['next'] = time.monotonic() + (10 if flow['failed'] or rec.get('reseed') else max(ROUND, took * 5, ats_still.PAUSED.get(ident, 0) * 100))      # large sites less often, so that copying is never most of the work
 
 
 def serve(a):
@@ -1789,6 +1823,7 @@ def stop(a, args):
                         c.query('SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name <> $1::name', [ats_rewind.SLOT])
             _link_file(a, lambda c: (c['pg'].pop(ident, None), c['out'].pop(ident, None)))
             for x in rec['names']:
+                ats_still.clear(a, ident, x)
                 t = ats_balance.shared(a).get(x)
                 if t and t.get('role') == 'owner':
                     ats_balance.rekey(a, {'name': x})         # the files the other server had open nothing any more
@@ -1819,6 +1854,7 @@ def _remove_copy(a, rec):
                 break
         for name in rec['names']:
             if a.db.query('SELECT 1 FROM services WHERE name=?', (name,), fetch_one=True):
+                ats_still.clear(a, ident, name)
                 with ats_databases.records(a) as c:           # its user is in the instance that goes
                     c.execute('DELETE FROM managed_secrets WHERE service=? AND database_id IN (%s)' % ','.join('?' * len(rec['databases'])), (name, *(d['id'] for d in rec['databases'])))
                 runtime.delete(a, {'name': name, 'confirm': name, 'backup_first': False})
@@ -1865,7 +1901,7 @@ def forget(a, names):
 def _public(a, rec):
     out = {k: rec.get(k) for k in ('id', 'names', 'role', 'epoch', 'mode', 'peer', 'state', 'in_step', 'sync', 'files_at', 'error', 'since', 'taken', 'kept', 'auto')}
     out.update(backup=(rec.get('backup') or {}).get('database'), boot=boot(), accounts=[x['account_id'] for x in ats_tunnels.accounts(a._ats_load_config_file())], databases=[d['name'] for d in rec['databases']], waiting=rec['role'] == 'primary' and not allowed(rec), reseed=bool(rec.get('reseed')),
-               port=(rec['engine'] or {}).get('port'))
+               port=(rec['engine'] or {}).get('port'), still={n: ats_still.shown(a, rec['id'], n) for n in rec['names']})
     with contextlib.suppress(OSError, ValueError), open(permit(rec['id']) + '.json') as stream:
         out['now'] = json.load(stream)
     if rec['role'] == 'primary':                              # what follows only once a minute

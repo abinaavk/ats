@@ -344,7 +344,10 @@ def describe(a, names, copy=False):
                 extensions = [r[0] for r in c.query("SELECT extname::text FROM pg_extension WHERE extname <> 'plpgsql'").rows]
             out.append({'record': d, 'secrets': held, 'verifiers': {k: v for k, v in verifiers.items() if v}, 'extensions': extensions, 'size': ats_databases.size_of(a, d)})
     engine = dict(ats_databases._main(a), **next((e for e in (ats_copies.engine_of(a, x) for x in databases) if e), {}))
-    return {'services': services, 'jobs': {x: ats_background.carried(a, x) for x in names}, 'databases': out, 'engine': {'version': engine.get('version'), 'port': engine.get('port'), 'host': engine.get('host')}}
+    import ats_compose
+    import ats_still
+    images = {'images': {x: ats_compose.exact(a, runtime.row(a, x)) for x in names if ats_still.is_compose(a, x)}} if copy else {}
+    return {**images, 'services': services, 'jobs': {x: ats_background.carried(a, x) for x in names}, 'databases': out, 'engine': {'version': engine.get('version'), 'port': engine.get('port'), 'host': engine.get('host')}}
 
 
 # ── the server the services are on ──────────────────────────────────────────
@@ -401,6 +404,9 @@ def _source(a, rec, area, name, path):
         if name not in rec['names'] or os.path.basename(path or '') in ASIDE or (area == 'app' and runtime.REBUILT & set(str(path).split('/'))):
             raise ValueError('Not part of this move')
         return _inside(_root(a, area, name), path)
+    if area == 'still' and rec.get('copy') and name in rec['names']:
+        import ats_still
+        return _inside(ats_still.source(a, rec, name), path)
     if area == 'dump':
         done = (rec.get('dumps') or {}).get(name)
         if not done:
@@ -494,6 +500,7 @@ def ask(a, args):
     if rec['state'] == 'deleted':
         raise MoveError('The old copy was deleted')
     what = args.get('what')
+    import ats_still
     if what == 'set' and rec.get('copy'):
         import ats_copies
         mine = ats_copies.read(a)[rec['copy']]
@@ -505,7 +512,7 @@ def ask(a, args):
         return dict(_public(rec), final=rec.get('final'), work=_work(a, rec), dumps={k: {x: v[x] for x in ('size', 'sha256')} for k, v in (rec.get('dumps') or {}).items()})
     if what == 'describe':
         for name in rec['names']:
-            missing = (ats_apps.features(runtime.row(a, name)) | ats_background.features(a, name)) - set(args.get('features') or ())
+            missing = (ats_apps.features(runtime.row(a, name)) | ats_background.features(a, name) | ({'still'} if rec.get('copy') and ats_still.is_compose(a, name) else set())) - set(args.get('features') or ())
             if missing:                                                       # it would come up there without its build, or not at all
                 raise MoveError(f"{name} {' and '.join(sorted(ats_apps.FEATURES[x] for x in missing))}. The ATS on the other server is too old for that. Update it there first.", 'conflict')
         return describe(a, rec['names'], copy=bool(rec.get('copy')))
@@ -513,15 +520,20 @@ def ask(a, args):
         if args.get('name') not in rec['names'] or not isinstance(args.get('after', ''), str):
             raise ValueError('Not part of this move')
         import ats_compose
+        if args.get('area') == 'still' and rec.get('copy'):
+            return ats_still.owners(a, rec, args['name'], args.get('after', ''))
         return ats_compose.owners(a, args['name'], args.get('after', ''))
     if what == 'credentials':
         if args.get('name') not in rec['names']:
             raise ValueError('Not part of this move')
         return ats_balance.credentials(a, {'name': args['name']})
     if what == 'files':
-        if args.get('name') not in rec['names'] or args.get('area') not in ('data', 'app'):
+        if args.get('name') not in rec['names'] or args.get('area') not in ('data', 'app') + (('still',) if rec.get('copy') else ()):
             raise ValueError('Not part of this move')
         after = args.get('after') or ''
+        if args['area'] == 'still':
+            listed = [e for e in ats_still.files(a, rec, args['name']) if e[0] > after]
+            return {'files': listed[:PAGE], 'more': len(listed) > PAGE}
         if not after:
             os.sync()                                                         # a file changed through memory gets a new time only after its pages were written out
         listed = files(a, args['area'], args['name'])
@@ -873,15 +885,16 @@ def _known_path(a, ident, name, area):
     return os.path.join(folder, f'{ident}.{name}.{area}.json')
 
 
-def copy_files(a, ask, ident, name, area, last, say=None, live=False):
+def copy_files(a, ask, ident, name, area, last, say=None, live=False, root=None, remember=None):
     """Make this server's folder the same as the other one's. What was already copied and has not changed since is left alone, so
     the last round is short. `live`: again and again while the site runs there, so its SQLite files come as snapshots.
+    `root`, `remember`: into this folder instead of the service's own, with this note of what it holds (ats_still.py).
     Returns the bytes that crossed."""
-    root = _root(a, area, name)
+    beside, root = root is not None, root or _root(a, area, name)
     if os.path.islink(root):
         raise MoveError(f'{root} is a link')
     os.makedirs(root, exist_ok=True)
-    remember = _known_path(a, ident, name, area)
+    remember = remember or _known_path(a, ident, name, area)
     try:
         with open(remember) as stream:
             known = json.load(stream)
@@ -897,7 +910,7 @@ def copy_files(a, ask, ident, name, area, last, say=None, live=False):
     owner = {'user': a.SERVICE_USER, 'group': a.SERVICE_GROUP}
     here = {e[0]: e for e in listed}
     # First what must go: a file where a folder comes now, and what the other server does not have (any more).
-    present = [e[0] for e in _entries(root)] if area == 'data' else [p for p in known if p not in here]
+    present = [e[0] for e in _entries(root)] if area in ('data', 'still') else [p for p in known if p not in here]
     for path in sorted(present, reverse=True):
         target = os.path.join(root, path)
         entry = here.get(path)
@@ -928,7 +941,7 @@ def copy_files(a, ask, ident, name, area, last, say=None, live=False):
         elif kind == 's':
             if known.get(path) != here[path][1:5] or not os.path.isfile(target):
                 lites.append(here[path])
-        elif live and path not in known and _same(target, size, changed):       # this server had it already, before the two changed places
+        elif (live or beside) and path not in known and _same(target, size, changed):       # this server had it already, before the two changed places
             known[path] = here[path][2:5]
         elif known.get(path) != here[path][2:5] or not os.path.isfile(target) or os.path.getsize(target) != size:
             known.pop(path, None)
@@ -1183,6 +1196,7 @@ def _stop_here(a, names):
 def take(a, args, send=None):
     """Bring the services here. Run again with the same id after a failure, it goes on with what is already here."""
     import ats_copies
+    import ats_still
     ident, names = _args(a, args)
     peer, copy = _peer(args.get('from')), args.get('copy')
     hold_for, spare = (ats_copies.HOLD, ats_copies.SPARE) if copy else (HOLD, SPARE)
@@ -1230,7 +1244,10 @@ def take(a, args, send=None):
             with _scratch(a) as folder:
                 def copying():
                     for name in names:
-                        for area in ('data', 'app'):
+                        whole = copy and ats_still.is_compose(a, name)
+                        if whole:
+                            ats_still.take(a, ask, copy, name, say)
+                        for area in ('app',) if whole else ('data', 'app'):
                             crossed = copy_files(a, ask, copy or ident, name, area, False, say, live=bool(copy))
                         s = runtime.row(a, name)
                         if crossed and s['runtime'] in ats_apps.CONTAINERS:               # files git does not have can be part of the image
@@ -1264,11 +1281,15 @@ def take(a, args, send=None):
 
                 def last():
                     for name in names:
+                        whole = copy and ats_still.is_compose(a, name)
                         for area in ('data', 'app'):
                             _still_time(a, ident)
                             more_time()
-                            copy_files(a, ask, copy or ident, name, area, True, say)
-                        if runtime.row(a, name)['runtime'] == 'compose':
+                            if whole and area == 'data':
+                                ats_still.take(a, ask, copy, name, say, last=True)
+                            else:
+                                copy_files(a, ask, copy or ident, name, area, True, say)
+                        if not whole and runtime.row(a, name)['runtime'] == 'compose':
                             import ats_compose
                             ats_compose.own(a, name, ask)                      # each container's files are its own user's again
                     _still_time(a, ident)

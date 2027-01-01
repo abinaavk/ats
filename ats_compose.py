@@ -24,6 +24,8 @@ import ats_manage_runtime as runtime
 FILES = ('compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml')
 FIELDS = ('compose_file', 'compose_service')
 OURS, ENV, ARCHIVE = '.ats.compose.json', '.ats.compose.env', '__compose__.tar'
+PINS = '.ats.compose.images.json'                       # on a server of a live copy: the exact version of each image that is fetched
+EXACT = re.compile(r'@sha256:[0-9a-f]{64}$')
 MARK = '# Written by ATS from the environment variables of this service. Change them in the Monitor.\n'
 SERVICE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}')
 FILE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\.ya?ml')
@@ -345,6 +347,9 @@ def render(a, s, env=None):
         made, notes = convert(model, s['name'], directory, data, s.get('compose_service'), s.get('container_port') or None, images=images)
     except Refused as error:
         raise a.ServiceOpError(f'{error}.', 'validation') from None
+    for part in made['services'].values():                 # a live copy runs exactly the images the other server runs
+        if 'build' not in part and part.get('image') in _pins(directory):
+            part['image'] = _pins(directory)[part['image']]
     part = made['services'][made['x-ats']['web']]           # the part that answers visitors has the service's own variables, as with every other runtime
     part['environment'] = dict(part.get('environment') or {}, **{k: v.replace('$', '$$') for k, v in env.items()})
     for folder in ['volumes/' + v for v in made.get('volumes') or ()] + made['x-ats']['folders']:
@@ -392,6 +397,9 @@ def _tagged(image):
 def build(a, s, recreate=False):
     """Before a (re)start: our file, and every image built or fetched, so that the app is only away for the change itself."""
     directory, _ = runtime.paths(a, s)
+    if recreate:                                             # the newest of everything is wanted
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(directory, PINS))
     notes = render(a, s)
     for note in notes or ():
         runtime.log(a, note)
@@ -410,6 +418,50 @@ def build(a, s, recreate=False):
     for note in render(a, s) or ():                          # once more: the images are here now and say where they keep data
         if note not in said:
             runtime.log(a, note)
+
+
+def _pins(directory):
+    try:
+        with open(os.path.join(directory, PINS)) as stream:
+            return {k: v for k, v in json.load(stream).items() if EXACT.search(v)}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def exact(a, s):
+    """{image: its exact version} for the images this app fetches, as they run here now. Two servers that each fetch "postgres:16" can get two
+    different ones, and the data of one may not open with the other."""
+    out, pins = {}, {v: k for k, v in _pins(runtime.paths(a, s)[0]).items()}
+    for part in ((read(a, s) or {}).get('services') or {}).values():
+        image = part.get('image')
+        if 'build' in part or not image:
+            continue
+        if EXACT.search(image):
+            out[pins.get(image, image)] = image
+            continue
+        code, text, _ = a.run_as_gaia([plugin(a), 'image', 'inspect', image, '--format', '{{json .RepoDigests}}'], capture=True, timeout=30)
+        with contextlib.suppress(ValueError, TypeError):
+            found = [x for x in json.loads(text) if isinstance(x, str) and EXACT.search(x)] if not code else []
+            if found:
+                out[image] = found[0]
+    return out
+
+
+def pin(a, name, images):
+    """Run these exact versions here from now on. They are fetched now, so that they are here when this server has to take over."""
+    s = runtime.row(a, name)
+    directory, _ = runtime.paths(a, s)
+    images = {str(k): v for k, v in (images or {}).items() if isinstance(v, str) and EXACT.search(v) and k != v}
+    if images == _pins(directory):
+        return False
+    before = _pins(directory)
+    runtime.atomic(os.path.join(directory, PINS), json.dumps(images))
+    try:
+        build(a, s)
+    except BaseException:                                    # tried again at the next round
+        runtime.atomic(os.path.join(directory, PINS), json.dumps(before))
+        raise
+    return True
 
 
 def variables(s):
@@ -501,14 +553,28 @@ def still(a, s):
         done = ask('pause')
         if done.returncode:
             ask('unpause')
-            raise a.ServiceOpError('The containers could not be paused for the backup: ' + (done.stderr or done.stdout).strip()[-300:])
+            raise a.ServiceOpError('The containers could not be paused for the copy: ' + (done.stderr or done.stdout).strip()[-300:])
+    beside = _jobs(s, 'running')                             # a scheduled job runs in a container of its own, which Compose does not pause
     try:
+        if beside:
+            subprocess.run(['docker', 'pause', *beside], capture_output=True, timeout=120)
         yield
     finally:
+        if beside:
+            subprocess.run(['docker', 'unpause', *beside], capture_output=True, timeout=120)
         if running:
             for attempt in range(3):
                 if not ask('unpause').returncode or not ask('ps', '--status', 'paused', '--quiet').stdout.split():
                     break
+
+
+def _jobs(s, state):
+    """Containers that `docker compose run` made for this app, which its other commands leave out."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        found = subprocess.run(['docker', 'ps', '--quiet', '--no-trunc', '--filter', f"label=com.docker.compose.project={project(s['name'])}", '--filter', 'label=com.docker.compose.oneoff=True',
+                                '--filter', f'status={state}'], capture_output=True, text=True, timeout=30).stdout.split()
+        return [x for x in found if re.fullmatch(r'[0-9a-f]{64}', x)]
+    return []
 
 
 def wake(a):
@@ -520,7 +586,10 @@ def wake(a):
                 env = dict(os.environ, **dict(x.split('=', 1) for x in variables(s)))
                 if read(a, s) and subprocess.run(command(a, s) + ['ps', '--status', 'paused', '--quiet'], capture_output=True, text=True, timeout=30, env=env).stdout.split():
                     subprocess.run(command(a, s) + ['unpause'], capture_output=True, timeout=60, env=env)
-                    a.logger.warning(f"[{s['name']}] Its containers were still paused from an interrupted backup. They go on now.")
+                    a.logger.warning(f"[{s['name']}] Its containers were still paused from an interrupted copy. They go on now.")
+                beside = _jobs(s, 'paused')
+                if beside:
+                    subprocess.run(['docker', 'unpause', *beside], capture_output=True, timeout=60)
 
 
 def archive(a, s, target):
@@ -576,12 +645,12 @@ def owners(a, name, after=''):
     return {'owners': out[:5000], 'more': len(out) > 5000}
 
 
-def own(a, name, ask):
+def own(a, name, ask, root=None, area='data'):
     """On the new server, after the last files: `ask('owners', ...)` is the old one's answer."""
-    _, data = runtime.paths(a, runtime.row(a, name))
+    data = root or runtime.paths(a, runtime.row(a, name))[1]
     after = ''
     while True:
-        page = ask('owners', name=name, after=after)
+        page = ask('owners', name=name, after=after, **({'area': area} if area != 'data' else {}))
         for relative, uid, gid, mode in page['owners']:
             if not isinstance(relative, str) or relative.startswith('/') or '..' in relative.split('/') or not all(isinstance(x, int) and 0 <= x < 2 ** 32 for x in (uid, gid)):
                 raise ValueError('Invalid owner')
