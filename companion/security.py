@@ -21,7 +21,7 @@ import access
 import accounts
 import api_keys
 import oauth
-from flask import current_app, g, jsonify, redirect, render_template, request, session
+from flask import current_app, g, has_app_context, jsonify, redirect, render_template, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 STANDARD_SECONDS = 600
@@ -70,7 +70,10 @@ def same_secret(given, expected):
 
 @contextmanager
 def database():
-    conn = sqlite3.connect(current_app.config['ATS_SECURITY_DB'], timeout=15)
+    # The control service has no Flask app, and asks GitHub and Cloudflare with the sign-ins that are kept here.
+    path = current_app.config['ATS_SECURITY_DB'] if has_app_context() else \
+        os.environ.get('ATS_SECURITY_DB') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'security.sqlite3')
+    conn = sqlite3.connect(path, timeout=15)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute('PRAGMA foreign_keys=ON')

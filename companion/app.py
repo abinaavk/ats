@@ -83,6 +83,8 @@ import ai_rules_api
 app.register_blueprint(ai_rules_api.bp)
 import central_backups
 app.register_blueprint(central_backups.bp)
+import outside_check     # asks Cloudflare to say when this Monitor and the servers are all silent
+app.register_blueprint(outside_check.bp)
 import balance
 import copies
 import moves

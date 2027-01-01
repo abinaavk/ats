@@ -46,7 +46,7 @@ FIRST_PORT, FIRST_GATE_PORT = 5433, 5480
 LIMITS = {'seconds': (1, 60, 10), 'rows': (1, 10000, 1000)}
 KEEP_NIGHTLY, KEEP_BEFORE_RESTORE, KEEP_SCHEDULED = 7, 3, 3
 OPS = {'databases.' + x for x in ('list', 'setup', 'engine', 'create', 'rename', 'secret', 'limits', 'host', 'public', 'link', 'unlink', 'used_by',
-                                  'backups', 'backup', 'backup.read', 'backup.delete', 'restore', 'revive', 'delete', 'where', 'where.set')}
+                                  'backups', 'backup', 'backup.read', 'backup.delete', 'backup.test', 'backup.fetch', 'restore', 'revive', 'delete', 'where', 'where.set')}
 
 
 ON = threading.local()             # .engine: the PostgreSQL that this thread means, when it is not the ordinary one
@@ -1185,7 +1185,7 @@ def _archive(a, row):
         result = subprocess.run(['rclone', 'copy', _drive_folder(a, row) + '/' + row['filename'], scratch, '--bwlimit', a.RCLONE_BWLIMIT], capture_output=True, text=True, timeout=6 * 3600, stdin=subprocess.DEVNULL)
         sealed, opened = os.path.join(scratch, row['filename']), os.path.join(scratch, 'backup.dump')
         if result.returncode or not os.path.isfile(sealed):
-            raise DatabaseError('Drive download failed: ' + result.stderr.strip()[-300:], 'failed')
+            raise DatabaseError('Drive download failed: ' + result.stderr.strip()[-300:], 'unreachable')
         if row['sha256'] and a.calculate_file_hash(sealed) != row['sha256']:
             raise DatabaseError('The copy on Drive does not match the one that was uploaded, so it was not used', 'failed')
         if not a._decrypt_file(sealed, opened):
@@ -1460,7 +1460,10 @@ def tunnel_user(a):
 
 def run(a, op, args):
     import ats_datamap
+    import ats_offsite
+    import ats_restore_test
     simple = {'databases.list': listing, 'databases.backups': backups, 'databases.backup.read': backup_read, 'databases.setup': setup,
+              'databases.backup.test': ats_restore_test.verify_database, 'databases.backup.fetch': ats_offsite.fetch_database,
               'databases.where': ats_datamap.get, 'databases.where.set': ats_datamap.set_where}
     locked = {'databases.engine': engine_action, 'databases.create': create, 'databases.rename': rename, 'databases.secret': change_secret,
               'databases.limits': set_limits, 'databases.host': set_host, 'databases.public': set_public, 'databases.link': link, 'databases.unlink': unlink,
