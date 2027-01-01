@@ -168,8 +168,10 @@ WantedBy=multi-user.target
 
 # ── the receiver ───────────────────────────────────────────────────────────
 def _facts(c):
-    """What tells one chain of changes from another."""
-    row = c.query('SELECT (SELECT system_identifier::text FROM pg_control_system()), (SELECT timeline_id::text FROM pg_control_checkpoint()), pg_is_in_recovery()::text').rows[0]
+    """What tells one chain of changes from another. A server that has just become the primary writes a new timeline at once, but its last
+    checkpoint still names the old one, for minutes when there is much to write. So a primary is asked for the one it writes."""
+    row = c.query("""SELECT (SELECT system_identifier::text FROM pg_control_system()), CASE WHEN pg_is_in_recovery() THEN (SELECT timeline_id::text FROM pg_control_checkpoint())
+        ELSE ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int::text END, pg_is_in_recovery()::text""").rows[0]
     return {'system': row[0], 'timeline': row[1]}, row[2] == 'true'
 
 

@@ -14,11 +14,11 @@ It is on by default. Settings > This server has a switch for each server and nam
 ## How it works
 
 `ats-soon.service` watches which ports have a listener, five times a second. For a site whose port has none, and where a real connection was refused, it puts one rule into the kernel's `nftables`: connections from this machine to that
-port go to its own small page. cloudflared is such a connection. When the site listens again the rule is gone. The page steps in after about a tenth of a second and steps aside just as fast.
+port go to its own small page. cloudflared is such a connection. When the site listens again the rule leads nobody there any more, and ten seconds later it is gone: visitors who are just being given the page still get all of it. The page steps in after about a tenth of a second and steps aside just as fast.
 
 Why it is built like this, and not as a proxy in front of every site:
 
-- A site that is up is never touched. While all of them are up, there is no rule at all.
+- A site that is up is never touched. Ten seconds after the last one is back, there is no rule at all.
 - Every entry ends by itself after 20 seconds unless it is renewed, and systemd removes the rules when the program ends. So a crash cannot keep visitors away from a site that works.
 - The rules are in a table of their own (`ip ats_soon`). Firewalls, Docker and other tables stay as they are. If another program clears all rules, they come back within seconds.
 

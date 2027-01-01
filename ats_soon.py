@@ -3,7 +3,8 @@
 cloudflared sends every visitor to http://localhost:PORT. While a site restarts, or is down, nobody listens there, and the visitor gets
 Cloudflare's error page. This program fills that gap without standing in the way of a site that works: it watches which of the sites'
 ports have a listener, and for those that have none it asks the kernel (nftables) to lead new local connections to its own small page.
-The moment the site listens again, the rule is gone. While every site is up there is no rule at all.
+The moment the site listens again, it is led there no more, and a few seconds later the rule is gone. While every site is up there is
+no rule at all.
 
 Why not a proxy in front of every site: that would be one more thing that can fail for sites that are fine.
 
@@ -31,6 +32,7 @@ TABLE = 'ats_soon'
 MARK = 'X-ATS-Back-Soon'
 OPS = {'soon.get', 'soon.set'}
 TICK, LAST, AGAIN = .2, 20, 7      # seconds: between two looks, how long an entry lives, and when it is renewed
+STAY = 10                          # seconds the empty rule stays: without one the kernel drops the visitors who are just being given the page
 FIRST_PORT = 7990
 
 PAGE = b'''<!doctype html>
@@ -228,17 +230,25 @@ class Rules:
 
     def set(self, down, now):
         if not down:
-            if self.there:
+            if self.there and self.now:
+                self._write(())
+                self.now, self.renew = set(), now + STAY
+            elif self.there and now >= self.renew:
                 self.clear()
             return
         if down == self.now and now < self.renew:
             return
+        self._write(down)
+        self.there, self.now, self.renew = True, set(down), now + AGAIN
+
+    def _write(self, down):
         entries = ', '.join(f'{p} timeout {LAST}s' for p in sorted(down))
+        entries = entries and f' elements = {{ {entries} }}'
         # One step for the kernel: from one list of ports to the next, with nothing in between.
         self.run(f'''add table ip {TABLE}
 delete table ip {TABLE}
 table ip {TABLE} {{
- set down {{ type inet_service; flags timeout; elements = {{ {entries} }} }}
+ set down {{ type inet_service; flags timeout;{entries} }}
  chain out {{
   type nat hook output priority -110; policy accept;
   ip saddr {SOURCE} return
@@ -246,7 +256,6 @@ table ip {TABLE} {{
  }}
 }}
 ''')
-        self.there, self.now, self.renew = True, set(down), now + AGAIN
 
 
 def _ports(path, before):

@@ -1,12 +1,15 @@
 """Rewind (docs/rewind.md): a real PostgreSQL, a real receiver of its changes, and going back to chosen moments."""
 import os
 import random
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
 
-from database_env import DatabaseCase, until
+from database_env import DatabaseCase, missing, until
 
 import ats_databases
 import ats_pgwire as pg
@@ -313,6 +316,50 @@ class RewindTests(RewindCase):
             self.assertNotEqual(done.returncode, 0)
         with ats_databases.admin(self.a) as c:
             self.assertEqual(c.query("SELECT rolsuper, rolcreaterole, rolpassword IS NULL FROM pg_authid WHERE rolname='ats_archive'").rows[0], [False, False, True])
+
+
+class NewPrimaryTests(unittest.TestCase):
+    """A second server that has just become the primary (a live copy that changed places), with a lot still to write to its disk."""
+    def setUp(self):
+        if missing():
+            self.skipTest(missing())
+        self.dir = tempfile.mkdtemp(prefix='ats-new-primary-')
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        shutil.chown(self.dir, 'postgres')
+
+    def tool(self, name, *argv):
+        r = subprocess.run([os.path.join(ats_databases.bindir(), name), *argv], user='postgres', group='postgres', extra_groups=[], cwd=self.dir, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE if name != 'pg_ctl' else subprocess.DEVNULL, text=True, timeout=90)
+        self.assertEqual(r.returncode, 0, (name, argv, r.stderr))
+
+    def start(self, which):
+        self.tool('pg_ctl', '-D', which, '-l', which + '.log', '-w', 'start')
+        self.addCleanup(subprocess.run, [os.path.join(ats_databases.bindir(), 'pg_ctl'), '-D', which, '-m', 'immediate', 'stop'], user='postgres', group='postgres', extra_groups=[], cwd=self.dir, capture_output=True)
+
+    def ask(self, port, sql, look=None):
+        with pg.Connection(self.dir, port, 'postgres', 'postgres', timeout=60) as c:
+            return look(c) if look else c.query(sql).rows
+
+    def test_a_power_cut_right_after_it_is_no_reason_for_a_new_chain(self):
+        self.tool('initdb', '-D', 'a', '-A', 'trust', '--no-sync')
+        with open(os.path.join(self.dir, 'a', 'postgresql.conf'), 'a') as f:
+            f.write(f"port = 5601\nunix_socket_directories = '{self.dir}'\nlisten_addresses = ''\nshared_buffers = 128MB\ncheckpoint_timeout = 1h\nmax_wal_size = 10GB\n")
+        self.start('a')
+        self.tool('pg_basebackup', '-h', self.dir, '-p', '5601', '-D', 'b', '-R', '-c', 'fast')
+        with open(os.path.join(self.dir, 'b', 'postgresql.conf'), 'a') as f:
+            f.write('port = 5602\n')
+        self.start('b')
+        self.ask(5601, "CREATE TABLE t AS SELECT g, repeat('x', 500) FROM generate_series(1, 100000) g")
+        end = self.ask(5601, 'SELECT pg_current_wal_lsn()::text')[0][0]
+        until(lambda: self.ask(5602, f"SELECT pg_last_wal_replay_lsn() >= '{end}'::pg_lsn")[0][0] in ('t', True), 60)
+        facts = lambda: self.ask(5602, None, ats_rewind._facts)
+        self.assertTrue(facts()[1])
+        self.ask(5602, 'SELECT pg_promote()')
+        first = facts()
+        self.assertEqual((first[0]['timeline'], first[1]), ('2', False))
+        self.tool('pg_ctl', '-D', 'b', '-m', 'immediate', 'stop')
+        self.start('b')
+        self.assertEqual(facts(), first)
 
 
 class PolicyTests(unittest.TestCase):
