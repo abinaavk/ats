@@ -259,8 +259,8 @@ def ask(store, route, commit, arrived, newer=False, since=None):
 
 
 def alert(store, route, commit, text, server):
-    import ats_notify
-    ats_notify.send(ats_notify.load(store), f"{route['service']}: a push is not live", f"{text}. {server} keeps running the version before {commit[:7]}. "
+    import phone_alerts
+    phone_alerts.tell(store, f"{route['service']}: a push is not live", f"{text}. {server} keeps running the version before {commit[:7]}. "
                     'Fix it and push again, run the checks again at GitHub, or press Deploy anyway on the service in the Monitor.', 'warn')
 
 

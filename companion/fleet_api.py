@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, current_app, g, jsonify, request
 
 import activity
+import phone_alerts
 import security
 import servers_api
 from cluster_support import CONTROL, TransportError, registry, remote
@@ -753,7 +754,7 @@ def ai_access_decide(rid):
 def alerts_get():
     store, _ = local()
     notify = ats('ats_notify')
-    return jsonify(config=notify.mask(notify.load(store)), last=store.kv_get('fleet_notify'))
+    return jsonify(config=notify.mask(notify.load(store)), last=store.kv_get('fleet_notify'), phones=phone_alerts.phones())
 
 
 @bp.put('/api/alerts')
@@ -772,6 +773,10 @@ def alerts_test():
     store, _ = local()
     notify = ats('ats_notify')
     channel = body().get('channel')
+    if channel == 'phone':
+        phone_alerts.keep(store, 'ATS test alert', 'If you can read this, alerts from ATS reach this phone.', 'info')
+        security.record('alert_tested', channel)
+        return jsonify(ok=True, phones=phone_alerts.phones())
     config = notify.load(store)
     if not isinstance(channel, str) or channel not in config['enabled']:
         raise ValueError('Choose ntfy, telegram or webhook')

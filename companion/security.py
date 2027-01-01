@@ -305,7 +305,7 @@ def sign_out(db, account_id, but_device=None):
     notice within two seconds: they ask socket_authorized."""
     db.execute('UPDATE auth_sessions SET revoked=1 WHERE device_id IS NOT ? AND device_id IN (SELECT id FROM devices WHERE coalesce(account_id,?)=?)',
                (but_device, accounts.OWNER, account_id))
-    db.execute('UPDATE devices SET trusted_until=NULL WHERE id IS NOT ? AND coalesce(account_id,?)=?', (but_device, accounts.OWNER, account_id))
+    db.execute('UPDATE devices SET trusted_until=NULL,alert_hash=NULL WHERE id IS NOT ? AND coalesce(account_id,?)=?', (but_device, accounts.OWNER, account_id))
 
 
 def password_ok(value, account=None):
@@ -374,6 +374,9 @@ def init_app(app, legacy_password):
             db.execute('ALTER TABLE devices ADD COLUMN kind TEXT')          # NULL: a browser; 'app': the Android app
         if 'app_lock' not in device_columns:
             db.execute('ALTER TABLE devices ADD COLUMN app_lock TEXT')      # how the app unlocks: fingerprint, password or off
+        for column, kind in (('alerts', 'TEXT'), ('alert_hash', 'TEXT'), ('alerts_at', 'REAL')):          # alerts on a phone (phone_alerts.py)
+            if column not in device_columns:
+                db.execute(f'ALTER TABLE devices ADD COLUMN {column} {kind}')
         if 'account_id' not in device_columns:
             db.execute('ALTER TABLE devices ADD COLUMN account_id TEXT')    # NULL: the owner, as every device registered before accounts
         audit_columns = {row[1] for row in db.execute('PRAGMA table_info(security_audit)')}
@@ -549,7 +552,7 @@ def init_app(app, legacy_password):
             db.execute('UPDATE auth_sessions SET revoked=1 WHERE device_id=?',(g.auth['device_id'],))
             db.execute('UPDATE devices SET trusted_until=NULL WHERE id=?',(g.auth['device_id'],))
             # Signing out of the Android app makes the phone forget its key, so the key must stop working here too.
-            db.execute("UPDATE devices SET revoked_at=? WHERE id=? AND kind='app'",(time.time(),g.auth['device_id']))
+            db.execute("UPDATE devices SET revoked_at=?,alert_hash=NULL WHERE id=? AND kind='app'",(time.time(),g.auth['device_id']))
             audit(db,'logout',g.auth['device_id'])
         session.clear()
         g.clear_session=True
@@ -585,6 +588,7 @@ def init_app(app, legacy_password):
         with database() as db:
             # An administrator sees every device; anyone else their own.
             rows=db.execute('''SELECT d.id,d.name,d.os,d.browser,d.device_type,d.ip,d.first_login,d.last_active,d.trusted_until,d.revoked_at,d.kind,d.app_lock,
+                CASE WHEN d.alert_hash IS NOT NULL THEN d.alerts END AS alerts,d.alerts_at,
                 coalesce(d.account_id,:owner) AS account_id,
                 (SELECT count(*) FROM auth_sessions s WHERE s.device_id=d.id AND s.revoked=0 AND s.expires_at>:now) AS active_sessions
                 FROM devices d WHERE :admin OR coalesce(d.account_id,:owner)=:me ORDER BY last_active DESC''',
@@ -621,7 +625,7 @@ def init_app(app, legacy_password):
                     raw=request.cookies.get(DEVICE_COOKIE)
                     if raw:g.new_device=raw
             else:
-                db.execute('UPDATE devices SET trusted_until=NULL,revoked_at=? WHERE id=?',(time.time() if action=='revoke' else None,device_id))
+                db.execute('UPDATE devices SET trusted_until=NULL,alert_hash=NULL,revoked_at=? WHERE id=?',(time.time() if action=='revoke' else None,device_id))
                 db.execute('UPDATE auth_sessions SET revoked=1 WHERE device_id=?',(device_id,))
             audit(db,'device_'+action,g.auth['device_id'],row['name'],target=device_id)
         if device_id==g.auth['device_id'] and action!='trust':

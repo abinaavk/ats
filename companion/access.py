@@ -38,7 +38,7 @@ GROUPS = {
 }
 HIDDEN = '********'
 THIS = 'this'                  # the server's id where no registry is set up: this Monitor manages only its own server
-PUBLIC = {'login', 'static', 'pwa_worker', 'app_login', 'app_session',
+PUBLIC = {'login', 'static', 'pwa_worker', 'app_login', 'app_session', 'phone_alerts.new',
           'agent.join', 'agent.poll', 'agent.ai', 'agent.move', 'agent.backup', 'push.receive',          # each of these authorizes its own requests
           'oauth.protected_resource', 'oauth.server_metadata', 'oauth.register', 'oauth.token', 'oauth.revoke'}
 
