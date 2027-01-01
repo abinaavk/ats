@@ -383,6 +383,12 @@ def read(a, s):
         return None
 
 
+def _tagged(image):
+    """The name Docker lists an image under."""
+    image = image.removeprefix('docker.io/').removeprefix('library/')
+    return image if '@' in image or ':' in image.rsplit('/', 1)[-1] else image + ':latest'
+
+
 def build(a, s, recreate=False):
     """Before a (re)start: our file, and every image built or fetched, so that the app is only away for the change itself."""
     directory, _ = runtime.paths(a, s)
@@ -393,11 +399,14 @@ def build(a, s, recreate=False):
     base = command(a, s)
     made = read(a, s)['services']
     fixed = variables(s)
-    if any('build' in p for p in made.values()):
-        runtime.user(a, ['env', *fixed] + base + ['build'] + (['--no-cache', '--pull'] if recreate else []), directory, timeout=3600, stream=True)
-    fetched = [n for n, p in made.items() if 'build' not in p]
-    if fetched:
-        runtime.user(a, ['env', *fixed] + base + ['pull', '--quiet'] + ([] if recreate else ['--policy', 'missing']) + fetched, directory, timeout=3600, stream=True)
+    import ats_docker
+    built = sum('build' in p for p in made.values())
+    with ats_docker.watch(a, s['name'], [_tagged(p['image']) for p in made.values() if p.get('image')], built):
+        if built:
+            runtime.user(a, ['env', *fixed] + base + ['build'] + (['--no-cache', '--pull'] if recreate else []), directory, timeout=3600, stream=True)
+        fetched = [n for n, p in made.items() if 'build' not in p]
+        if fetched:
+            runtime.user(a, ['env', *fixed] + base + ['pull', '--quiet'] + ([] if recreate else ['--policy', 'missing']) + fetched, directory, timeout=3600, stream=True)
     for note in render(a, s) or ():                          # once more: the images are here now and say where they keep data
         if note not in said:
             runtime.log(a, note)
