@@ -86,18 +86,26 @@ class Real(base.HostAPI):
             return r.status, body
         return r.status, 'too many redirects'
 
+    def ready(self, port, host):
+        """Its page, and the seconds it took: some answer before they are done with starting."""
+        began = time.monotonic()
+        while True:
+            try:
+                status, body = self.look(port, host)
+            except OSError as error:
+                status, body = 0, str(error)
+            if status == 200 and '<' in body:
+                return body, time.monotonic() - began
+            if time.monotonic() > began + 120:
+                raise RuntimeError(f'answered {status}: {body[:200]!r}')
+            time.sleep(2)
+
     def one(self, ident):
         app, began = ats_store.apps()[ident], time.monotonic()
         host = ident + '.example.com'
         made = self.call('store.install', {'app': ident, 'name': ident, 'domain': host, 'folders': {f['key']: self.media for f in app.get('folders') or ()}})
         took = time.monotonic() - began
-        for _ in range(60):                                         # some say that they are starting, for a while
-            status, body = self.look(made['port'], host)
-            if status == 200 and '<' in body:
-                break
-            time.sleep(2)
-        if status != 200 or '<' not in body:
-            raise RuntimeError(f'answered {status}: {body[:200]!r}')
+        body, _ = self.ready(made['port'], host)
         title = (re.search(r'<title[^>]*>([^<]*)', body) or [None, '?'])[1].strip()
         data = Path(self.env.storage, 'database', ident)
         before = {str(p.relative_to(data)) for p in data.rglob('*') if p.is_file()}
@@ -110,12 +118,11 @@ class Real(base.HostAPI):
             if subprocess.run(['docker', 'exec', '--user', '0', f'ats-{ident}-{ident}-1', 'touch', f['inside'] + '/x'], capture_output=True).returncode == 0:
                 raise RuntimeError(f"it can write to {f['inside']}")
         self.call('store.update', {'name': ident})
-        if self.look(made['port'], host)[0] != 200:
-            raise RuntimeError('it does not answer after an update')
+        _, slow = self.ready(made['port'], host)
         lost = before - {str(p.relative_to(data)) for p in data.rglob('*') if p.is_file()}
         peak = subprocess.run(['docker', 'stats', '--no-stream', '--format', '{{.MemUsage}}', f'ats-{ident}-{ident}-1'], capture_output=True, text=True).stdout.strip()
         self.call('services.delete', {'name': ident, 'confirm': ident, 'delete_files': True, 'delete_backups': True})
-        return f'{took:.0f} s to install, "{title}", {len(before)} files kept{f", {len(lost)} gone after the update: {sorted(lost)[:3]}" if lost else ""}, memory {peak}'
+        return f'{took:.0f} s to install, "{title}", {len(before)} files kept{f", {len(lost)} gone after the update: {sorted(lost)[:3]}" if lost else ""}, memory {peak}{f", ready {slow:.0f} s after its update" if slow > 3 else ""}'
 
 
 if __name__ == '__main__':
