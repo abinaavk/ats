@@ -120,6 +120,7 @@ OPS = [(m, re.compile(p), kind, op) for m, p, kind, op in (
     ('POST', r'/api/manage/databases/db/([^/]+)/(secret|backup|restore|rewind)', 'database', 'databases.{}'),
     ('PUT', r'/api/manage/databases/rewind', None, 'databases.rewind.set'),
     ('PUT', r'/api/manage/docker/space', None, 'docker.tidy.set'),
+    ('PUT', r'/api/manage/soon', None, 'soon.set'),
     ('POST', r'/api/manage/docker/space/clear', None, 'docker.tidy'),
     ('PUT', r'/api/manage/databases/db/([^/]+)/(limits|public)', 'database', 'databases.{}'),
     ('POST', r'/api/manage/databases/backups/(test|fetch)', None, 'databases.backup.{}'),
