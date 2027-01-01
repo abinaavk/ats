@@ -9,3 +9,4 @@ The first numbered version. From here on a server installs versions like this on
 
 - Update installs the newest finished version, and the Monitor shows which one each server runs.
 - Go back puts the version before back. A new version that does not stay up is taken back by itself.
+- Adding, changing or removing a site no longer interrupts the other sites on its tunnel.

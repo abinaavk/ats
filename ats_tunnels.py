@@ -434,7 +434,7 @@ ExecStart={binary} --no-autoupdate --config {config} tunnel run
 Restart=always
 RestartSec=5s
 TimeoutStartSec=45s
-TimeoutStopSec=15s
+TimeoutStopSec=35s
 LimitNOFILE=65536
 
 [Install]
