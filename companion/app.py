@@ -89,6 +89,8 @@ import versions          # published versions of ATS and this Monitor, and what 
 app.register_blueprint(versions.bp)
 import phone_alerts      # alerts on the phones with the app, which ask for them here
 app.register_blueprint(phone_alerts.bp)
+import visits            # visits and errors of every site, as Cloudflare counted them
+app.register_blueprint(visits.bp)
 import balance
 import copies
 import moves
