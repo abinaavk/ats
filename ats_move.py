@@ -151,7 +151,7 @@ def awake(*names):
 
 
 READS = {'services.get', 'services.list', 'services.logs', 'services.logs.clear', 'services.resources', 'services.status_text', 'operations.get', 'backups.list', 'backups.read',
-         'backups.verify', 'balance.status', 'databases.list', 'databases.backups', 'databases.backup.read', 'databases.where', 'repo.inspect', 'webhook.get', 'log.read'}
+         'backups.verify', 'backups.tests.list', 'balance.status', 'databases.list', 'databases.backups', 'databases.backup.read', 'databases.backup.test', 'databases.where', 'repo.inspect', 'webhook.get', 'log.read'}
 
 
 def guard(a, op, args):

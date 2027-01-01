@@ -39,7 +39,7 @@ GROUPS = {
 HIDDEN = '********'
 THIS = 'this'                  # the server's id where no registry is set up: this Monitor manages only its own server
 PUBLIC = {'login', 'static', 'pwa_worker', 'app_login', 'app_session',
-          'agent.join', 'agent.poll', 'agent.ai', 'agent.move', 'push.receive',          # each of these authorizes its own requests
+          'agent.join', 'agent.poll', 'agent.ai', 'agent.move', 'agent.backup', 'push.receive',          # each of these authorizes its own requests
           'oauth.protected_resource', 'oauth.server_metadata', 'oauth.register', 'oauth.token', 'oauth.revoke'}
 
 # Who may use an endpoint, when it is not about one service or database.
@@ -608,6 +608,15 @@ def _database_backup_delete(ask):
     return [('delete', 'database', _database_of_backup(ask, ask.body.get('id')), ask.server)]
 
 
+def _database_backup_test(ask):
+    return [('control', 'database', _database_of_backup(ask, ask.body.get('id')), ask.server)]
+
+
+def _tests(who, server, d):
+    return {'settings': d.get('settings'), 'tests': [t for t in d.get('tests') or [] if isinstance(t, dict) and t.get('kind') in ('service', 'database')
+                                                     and who.allows('read', t['kind'], str(t.get('name')), server)]}
+
+
 def _revive(ask):
     if ask.body.get('file'):
         raise Denied('Only an administrator brings a database back from a file on the server.')
@@ -655,6 +664,7 @@ def _policy():
     declare(m + 'backups_list', SERVER, keep=_data(lambda who, server, d: {'backups': of_service(who, server, d.get('backups'))}))
     declare(m + 'backups_create', service('control', body='name'))
     declare(m + 'verify_backup', service('control', body='name'))
+    declare(m + 'backups_tests', SERVER, keep=_data(_tests))
     declare(m + 'backups_restore', service('delete', body='name'))
     declare(m + 'backups_delete', _backup_delete)
     declare(m + 'operations_overview', SERVER, keep=_data(_operations))
@@ -684,6 +694,7 @@ def _policy():
     declare(d + 'backup', database('control'))
     declare(d + 'restore', database('delete'))          # ATS refuses a backup of another database
     declare(d + 'backup_delete', _database_backup_delete)
+    declare(d + 'backup_test', _database_backup_test)
     declare(d + 'revive', _revive)
     declare(d + 'where', service('read', 'service'))
     declare(d + 'where_set', service('edit', 'service'))

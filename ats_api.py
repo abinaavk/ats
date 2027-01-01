@@ -506,6 +506,12 @@ def run(a,op,args):
     if op in ('operations.get','operations.set','operations.collect','deployments.rollback','backups.verify','alerts.ack'):
         import ats_operations
         return ats_operations.run(a,op,args)
+    if op in ('backups.key','backups.key.add','backups.fetch'):
+        import ats_offsite
+        return ats_offsite.OPS[op](a,args)
+    if op in ('backups.tests.list','backups.tests.set'):
+        import ats_restore_test
+        return ats_restore_test.overview(a,args) if op=='backups.tests.list' else ats_restore_test.set_settings(a,args)
     if op.startswith('databases.'):
         import ats_databases
         if op in ats_databases.OPS:return ats_databases.run(a,op,args)
