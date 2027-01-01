@@ -319,7 +319,7 @@ def condition(s, now=None):
     if second.get('error') or not two:
         return 'warn', 'The second server does not answer the Monitor'
     if two.get('reseed'):
-        return 'busy', 'The database is being copied anew'
+        return 'busy', 'The data is being copied anew'
     if two.get('error'):
         return 'warn', two['error']
     if one.get('port') and not one.get('in_step'):
@@ -487,6 +487,12 @@ def _failed(error):
     return balance._failed(error)
 
 
+def _still(x):
+    """Docker Compose apps follow as whole copies: when the last one is from, and how long the app stood still for it."""
+    values = [v for v in (x.get('still') or {}).values() if v and v.get('at')]
+    return {'at': min(v['at'] for v in values), 'pause': max(v.get('pause') or 0 for v in values)} if values else None
+
+
 def public(s, names):
     seen = s.get('seen') or {}
     server = lambda sid: {'id': sid, 'name': names.get(sid) or 'Removed server'}
@@ -496,12 +502,12 @@ def public(s, names):
         x = value.get('set') or {}
         flow, line = x.get('now') or {}, x.get('line') or {}
         return dict(server(sid), answers=bool(x) and not value.get('error'), role=x.get('role'), at=value.get('at'), in_step=x.get('in_step'), waiting=bool(x.get('waiting')), files_at=x.get('files_at'),
-                    behind=flow.get('behind'), lag=flow.get('lag'), way=line.get('way'), kept=(x.get('kept') or {}).get('at'), error=value.get('error') or x.get('error'))
+                    behind=flow.get('behind'), lag=flow.get('lag'), way=line.get('way'), kept=(x.get('kept') or {}).get('at'), still=_still(x), error=value.get('error') or x.get('error'))
     state, words = condition(s) if s['state'] == 'on' and seen else ('busy', '')
     first = (seen.get(s['primary']) or {})
     return {'id': s['id'], 'service': s['service'], 'names': s['names'], 'databases': s.get('databases') or [], 'domain': s.get('domain'), 'state': s['state'], 'mode': s['mode'],
             'condition': state, 'words': words, 'primary': side(s['primary']), 'secondary': side(s['secondary']), 'error': s.get('error'), 'unseen': s.get('unseen'), 'away': s.get('away'),
-            'gone': s['state'] == 'on' and bool(first.get('error')) and time.time() - (first.get('at') or 0) > 20, 'lines': (s.get('job_state') or {}).get('lines') or [], 'files': (first.get('set') or {}).get('files') or s.get('files') or [],
+            'gone': s['state'] == 'on' and bool(first.get('error')) and time.time() - (first.get('at') or 0) > 20, 'lines': (s.get('job_state') or {}).get('lines') or [], 'files': (first.get('set') or {}).get('files') or s.get('files') or [], 'compose': s.get('compose') or [],
             'auto': bool(s.get('auto')), 'pending': _pending(s, seen), 'troubles': [{'server': names.get(k), 'text': v['problem']} for k, v in (s.get('agreed') or {}).items() if v.get('problem')],
             'log': (s.get('log') or [])[::-1][:12], 'unanswered': bool((seen.get(s['secondary']) or {}).get('error'))}
 
@@ -563,7 +569,7 @@ def check():
     store = _store()
     first, second = moves._servers(store, request.args)
     about, problems = _look(store, first, second, balance._service(request.args.get('service')))
-    return jsonify(ok=True, data={'names': about['names'], 'databases': about.get('databases') or [], 'files': about.get('files') or [], 'size': about.get('size'),
+    return jsonify(ok=True, data={'names': about['names'], 'databases': about.get('databases') or [], 'files': about.get('files') or [], 'compose': about.get('compose') or [], 'size': about.get('size'),
                                   'notes': [str(n)[:500] for n in about.get('notes') or []], 'problems': problems, 'domain': about.get('domain')})
 
 
@@ -582,7 +588,7 @@ def create():
         raise ValueError(' '.join(problems))
     ident = about.get('set')                                  # its databases have a PostgreSQL of their own from an earlier copy
     ident = ident if isinstance(ident, str) and moves.MOVE_RE.fullmatch(ident) else secrets.token_hex(8)
-    value = {'id': ident, 'service': service, 'names': about['names'], 'databases': about.get('databases') or [], 'files': about.get('files') or [], 'domain': about.get('domain'), 'about': about, 'mode': mode,
+    value = {'id': ident, 'service': service, 'names': about['names'], 'databases': about.get('databases') or [], 'files': about.get('files') or [], 'compose': about.get('compose') or [], 'domain': about.get('domain'), 'about': about, 'mode': mode,
              'primary': first['id'], 'secondary': second['id'], 'epoch': about.get('epoch') or 1, 'created': time.time(), 'state': 'making', 'want_auto': d.get('auto', False), 'log': []}
     with store.db() as db:
         db.execute('INSERT INTO service_copies(id,data) VALUES(?,?)', (ident, json.dumps(value)))
