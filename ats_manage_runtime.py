@@ -1366,10 +1366,11 @@ def still_answering(port, patience=5):
     """True when a program listens on the port of a service that was just stopped: the service moved out of ATS (into a container of
     its own, say) and its address now belongs to that program. A listener that is only slow to go away gets a few seconds."""
     import socket
+    import ats_soon
     deadline = time.monotonic() + patience
     while True:
         try:
-            with socket.create_connection(('127.0.0.1', int(port)), timeout=2):
+            with socket.create_connection(('127.0.0.1', int(port)), timeout=2, source_address=(ats_soon.SOURCE, 0)):
                 pass
         except (OSError, ValueError, OverflowError):
             return False
@@ -1701,6 +1702,7 @@ INSTALLABLE = {
     # Not in the distributions: from Cloudflare's own package repository, added first (see cloudflare_repository).
     'cloudflared': {'binary': 'cloudflared', 'apt': ['cloudflared'], 'dnf': ['cloudflared'], 'label': 'cloudflared'},
     # Its server programs are not on the PATH on Debian and Ubuntu (see installed_program).
+    'nftables': {'binary': 'nft', 'apt': ['nftables'], 'dnf': ['nftables'], 'label': 'nftables'},
     'nodejs-lts': {'binary': None, 'label': 'Node.js for apps that need a newer one'},      # from nodejs.org, beside the server's own (ats_apps.install_node)
     'postgresql': {'binary': 'postgres', 'apt': ['postgresql'], 'dnf': ['postgresql-server', 'postgresql-contrib'], 'label': 'PostgreSQL'},
 }

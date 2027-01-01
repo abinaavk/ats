@@ -71,6 +71,7 @@ RULES = [
     ('POST', r'/api/manage/databases/revive', 'database_brought_back', 'body:name'),
     ('PUT', r'/api/manage/databases/rewind', 'databases_rewind_set', None),
     ('PUT', r'/api/manage/docker/space', 'docker_space_set', None),
+    ('PUT', r'/api/manage/soon', 'back_soon_page_set', None),
     ('POST', r'/api/manage/docker/space/clear', 'docker_space_cleared', None),
     ('POST', rf'/api/manage/databases/db/{NAME}/rewind', 'database_rewound', 'path'),
     ('POST', r'/api/manage/tables/(?:list|rows)', 'database_viewed', 'body:database,service'),

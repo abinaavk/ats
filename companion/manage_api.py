@@ -81,7 +81,7 @@ RANGES = {
     'cpu_quota': (5, 800),
 }
 ENTRYPOINT_RE = re.compile(r'[A-Za-z_./][A-Za-z0-9_./]{0,150}:[A-Za-z_][A-Za-z0-9_]{0,60}(?:\(\))?')
-INSTALLABLE = ('cloudflared', 'docker', 'docker-compose', 'git', 'node', 'nodejs-lts', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
+INSTALLABLE = ('cloudflared', 'docker', 'docker-compose', 'git', 'nftables', 'node', 'nodejs-lts', 'npm', 'postgresql', 'rclone')      # what ATS's system.install knows
 DEPLOY_KEYS = {'name', 'domain', 'port', 'repo_url', 'branch', 'runtime', 'storage_root', 'workers', 'database_mode',
                'max_memory_mb', 'cpu_quota', 'container_port', 'env', 'auto_update', 'tunnel', 'new_tunnel', 'entrypoint',
                'build_command', 'start_command', 'static_dir', 'app_server', 'compose_file', 'compose_service'}
@@ -887,6 +887,19 @@ def docker_space_set():
 def docker_space_clear():
     _reject_unknown(_body(), set(), 'Docker space')
     return _job_accepted(start_job('docker.tidy', 'docker', {}, lock='system:docker-space'), 'docker.tidy', 'docker')
+
+
+@bp.route('/soon')
+def soon():
+    """The "Back soon" page that visitors get while a site on this server is down."""
+    return _sync('soon.get')
+
+
+@bp.route('/soon', methods=['PUT'])
+def soon_set():
+    src = _body()
+    _reject_unknown(src, {'on'}, 'Back soon page')
+    return _sync('soon.set', {'on': _bool(src.get('on'), 'on')}, timeout=60)
 
 
 @bp.route('/domains/check')

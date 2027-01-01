@@ -273,7 +273,8 @@ def sample(a, s, now):
         pass
     if cfg['health_enabled']:
         started = time.monotonic()
-        conn = http.client.HTTPConnection('127.0.0.1', s['port'], timeout=cfg['timeout_seconds'])
+        import ats_soon
+        conn = http.client.HTTPConnection('127.0.0.1', s['port'], timeout=cfg['timeout_seconds'], source_address=(ats_soon.SOURCE, 0))
         try:
             conn.request('GET', cfg['health_path'], headers={'Connection': 'close', 'User-Agent': 'ATS-health/1'})
             response = conn.getresponse()
