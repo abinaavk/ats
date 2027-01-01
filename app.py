@@ -7422,6 +7422,7 @@ async def run_daemon():
     import ats_cluster
     import ats_fleet
     import ats_balance
+    import ats_gate
     import ats_move
     registry = ats_cluster.Store()
     node = registry.node()
