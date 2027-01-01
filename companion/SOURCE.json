@@ -1,6 +1,6 @@
 {
  "note": "Copied from ats-monitor with tools/sync_companion.py. Change it there, never here.",
- "commit": "4c1ded4e4a3159f99265383bd4aca015c179d9b3",
+ "commit": "c16613c10d23a1946a21f4e0a05cdafad68f5359",
  "files": {
   "access.py": "9e9b3214327a61c8b01fd9b780a7699cee8a4346022b1217438fccf99004ab9b",
   "accounts.py": "652dcb25d74e0a3c58ed7c005fc7ad163228a8cd42f2433cf3d9e0dc1a91dfc9",
@@ -30,7 +30,7 @@
   "launch.py": "bba58b0f7e4688d8de2a8ee0147b024d50408dca6f842a49d625dea25d2551ff",
   "limited_terminal.py": "cf009f3356b300e15789b66ec646dac3de0b65fee812225723bd89df87511f64",
   "log_api.py": "34868767f431f17ac28328f74328c4bfab5f375d432afd9c410ec03e1a51eb2d",
-  "manage_api.py": "f3f32b97bedf156f4f76d8000a37a6dc4e7385bdc0d453487fecbd0aff1dd79c",
+  "manage_api.py": "dd63ebf285d0244613e674ba69ead4930481913697b002e89cf317c37638ef46",
   "mcp_server.py": "13bb4c744bf9c4dec9c7e843ebd1da3bb53b35f7f10cbd8dc670f4ca3da4f2e9",
   "moves.py": "ae3c6d4ab7e439f3c9f73e34cbf432566b29af12d7476aae8fd29d96a9935f8b",
   "oauth.py": "0a86f931ab75c562d73f493e7c8df7c2dd9ec21eb2662c0937dc9f188ab8cb4e",

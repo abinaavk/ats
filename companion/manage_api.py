@@ -1352,7 +1352,7 @@ def cloudflare_sync():
     src = _body()
     _reject_unknown(src, {'remove_orphans', 'tunnel'}, 'sync')
     args = {'remove_orphans': _bool(src['remove_orphans'], 'remove_orphans')} if 'remove_orphans' in src else {}
-    return _sync('cloudflare.sync', _tunnel_body(src, args), timeout=120)
+    return _sync('cloudflare.sync', _tunnel_body(src, args), timeout=200)
 
 
 # ── Cloudflare DNS records (the API token lives on the ATS server, never here and never in a response) ──
@@ -1389,7 +1389,7 @@ def cloudflare_dns_check():
 def cloudflare_restart():
     src = _body()
     _reject_unknown(src, {'tunnel'}, 'restart')
-    return _sync('cloudflare.restart', _tunnel_body(src, {}), timeout=120)
+    return _sync('cloudflare.restart', _tunnel_body(src, {}), timeout=200)
 
 
 # ── Cloudflare accounts and tunnels (ats_tunnels.py on the server; tokens stay there and are never returned) ──
