@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, g, has_request_context, jsonify, request
 
 import job_run
+import warm
 
 bp = Blueprint('manage_api', __name__, url_prefix='/api/manage')
 
@@ -445,6 +446,33 @@ def _signed(args, argv):
     return dict(args, _actor=access.actor())
 
 
+def _ready_answer(argv, op, payload, timeout):
+    """What the ATS that is ready says (warm.py), for a question of a page. None: start ATS as always."""
+    if not has_request_context() or request.method != 'GET':
+        return None
+    try:
+        said = warm.ask('ats', argv, {'op': op, 'input': payload}, timeout)
+    except TimeoutError:
+        raise subprocess.TimeoutExpired(argv, timeout) from None
+    if said:
+        try:
+            said = json.loads(said)
+            if _final_result(_parse_events(said['out'])):
+                return subprocess.CompletedProcess(argv, said['code'], said['out'], '')
+        except (ValueError, KeyError, TypeError):
+            pass
+    warm.ready('ats', argv)
+    return None
+
+
+def get_ready():
+    """Someone opens the page: what it asks for next comes from ATS, so that is loaded meanwhile."""
+    import cluster_support
+    argv = ats_command()[1]
+    if argv and not cluster_support.CONTROL:                    # a Monitor for several servers has no ATS beside it
+        warm.ready('ats', argv)
+
+
 def ats_call(op, args=None, timeout=SYNC_TIMEOUT):
     """Run one ats op synchronously. Returns `data` or raises ApiError."""
     raw, argv = ats_command()
@@ -452,8 +480,8 @@ def ats_call(op, args=None, timeout=SYNC_TIMEOUT):
         raise _bridge_error('ATS_CLI is empty or malformed', 'unreachable')
     payload = json.dumps(_signed(args or {}, argv))
     try:
-        r = subprocess.run(argv + ['--api', op], input=payload, capture_output=True, text=True,
-                           timeout=timeout)
+        r = _ready_answer(argv, op, payload, timeout) or subprocess.run(argv + ['--api', op], input=payload, capture_output=True, text=True,
+                                                                        timeout=timeout)
     except subprocess.TimeoutExpired:
         raise _bridge_error(f'ats {op} timed out after {timeout}s')
     except (FileNotFoundError, PermissionError, OSError) as e:
@@ -855,10 +883,9 @@ def settings_put():
 @bp.route('/dependencies')
 def dependencies():
     deps = ats_call('system.dependencies')
-    try:
-        docker = ats_call('docker.info')
-    except ApiError:
-        docker = None
+    # What docker.info says is part of the same answer. Asking for both started every program twice.
+    docker, access = (deps.get(key) if isinstance(deps.get(key), dict) else {} for key in ('docker', 'docker_access'))
+    docker = {'available': docker.get('ok'), 'version': docker.get('version'), 'access': access.get('ok'), 'hint': access.get('hint')} if docker else None
     return _ok({'dependencies': deps, 'docker': docker})
 
 

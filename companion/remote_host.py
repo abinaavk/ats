@@ -9,6 +9,26 @@ import re
 import sys
 import time
 from urllib.parse import urlsplit
+import warm
+
+RAW = None                      # the request, when it was read below
+if __name__ == '__main__' and sys.argv[1:] != ['--check']:
+    # A question is answered by the program that is ready, if there is one (warm.py), before anything else is loaded here.
+    RAW = sys.stdin.buffer.read(warm.LIMIT + 1)
+    try:
+        asked = json.loads(RAW)
+        asked = isinstance(asked, dict) and asked.get('method') == 'GET' and not asked.get('job') and not asked.get('delivery') and asked
+    except ValueError:
+        asked = None
+    if asked:
+        try:
+            said = warm.ask('adapter', [sys.executable, os.path.abspath(__file__)], asked, 55)
+        except TimeoutError:
+            sys.exit('adapter-error: TimeoutError')
+        if said:
+            sys.stdout.buffer.write(said)
+            sys.exit(0)
+        warm.ready('adapter', [sys.executable, os.path.abspath(__file__)])
 import cluster_support
 
 
@@ -220,10 +240,9 @@ if __name__ == '__main__':
             output.write(json.dumps(report))
         sys.exit(0 if report['ok'] else 2)
     try:
-        raw = sys.stdin.buffer.read(cluster_support.MAX_BODY+1)
-        if len(raw)>cluster_support.MAX_BODY:
+        if len(RAW)>cluster_support.MAX_BODY:
             raise ValueError('Request too large')
-        result = dispatch(json.loads(raw))
+        result = dispatch(json.loads(RAW))
         with os.fdopen(result_fd, 'w') as output:
             output.write(json.dumps(result))
     except Exception as exc:

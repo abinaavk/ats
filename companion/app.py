@@ -8,7 +8,7 @@ except ImportError:
     pass
 
 import json, re, sqlite3, subprocess, time, datetime, socket, threading, select, signal, pty, fcntl, termios, struct
-from flask import Flask, render_template, session, redirect, request, jsonify, url_for, send_from_directory
+from flask import Flask, g, has_app_context, render_template, session, redirect, request, jsonify, url_for, send_from_directory
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 
@@ -33,6 +33,8 @@ except ImportError:
 app = Flask(__name__)
 import security
 import ptyutil
+import delivery
+delivery.init_app(app)
 security.init_app(app, None)
 
 @app.route('/sw.js')
@@ -147,6 +149,7 @@ BACKUP_DIR   = ats_config.backup_dir()
 
 @app.route('/')
 def index():
+    manage_api.get_ready()
     return render_template('index.html', server_name=ats_config.server_name(),
                            device_trusted=security.current_device_is_trusted(), me=security.g.who.public())
 
@@ -187,11 +190,16 @@ def dbq(sql, args=(), fetch_all=False, fetch_one=False):
     if not os.path.exists(DB_FILE):
         return None
     try:
-        # Linux standard: three slashes for absolute paths in file URIs
-        path = os.path.abspath(DB_FILE)
-        uri = f'file://{path}?mode=ro'
-        conn = sqlite3.connect(uri, uri=True, timeout=15)
-        conn.row_factory = sqlite3.Row
+        # One connection for all the questions of a request: the pages ask five for each service.
+        conn = g.get('ats_db') if has_app_context() else None
+        if conn is None:
+            # Linux standard: three slashes for absolute paths in file URIs
+            path = os.path.abspath(DB_FILE)
+            uri = f'file://{path}?mode=ro'
+            conn = sqlite3.connect(uri, uri=True, timeout=15)
+            conn.row_factory = sqlite3.Row
+            if has_app_context():
+                g.ats_db = conn
         cur = conn.cursor()
         cur.execute(sql, args)
         if fetch_all: res = [dict(r) for r in cur.fetchall()]
@@ -199,11 +207,20 @@ def dbq(sql, args=(), fetch_all=False, fetch_one=False):
             row = cur.fetchone()
             res = dict(row) if row else None
         else: res = None
-        conn.close()
+        cur.close()
+        if not has_app_context():
+            conn.close()
         return res
     except Exception as e:
         print(f"DATABASE ERROR: {e}")
         return None
+
+
+@app.teardown_appcontext
+def _close_ats_db(error=None):
+    conn = g.pop('ats_db', None)
+    if conn is not None:
+        conn.close()
 
 # ══════════════════════════════════════════════════════
 #   UTILITIES
@@ -212,17 +229,21 @@ def table_exists(table_name):
     res = dbq("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,), fetch_one=True)
     return bool(res)
 
-def systemd_state(name):
-    """What systemd says of a unit: active, inactive (stopped on purpose, or never started), failed, activating…; '' when it does not answer."""
-    try:
-        r = subprocess.run(['systemctl', 'is-active', name], capture_output=True, text=True, timeout=5)
-        return r.stdout.strip().split('\n')[0]
-    except (OSError, subprocess.SubprocessError):
-        return ''
+def systemd_states(names):
+    """What systemd says of each unit: active, inactive (stopped on purpose, or never started), failed, activating…; '' when it does not
+    answer. All of them in one question: a program started for each took longer than everything else on the page."""
+    def ask(units):
+        try:
+            r = subprocess.run(['systemctl', 'is-active', '--', *units], capture_output=True, text=True, timeout=10)
+            return [x.strip() for x in r.stdout.splitlines()]
+        except (OSError, subprocess.SubprocessError):
+            return []
+    names = list(dict.fromkeys(names))
+    said = ask(names) if names else []
+    if len(said) != len(names):                                 # it refuses the whole question for one name it cannot read
+        said = [(ask([name]) or [''])[0] for name in names] if len(names) > 1 else ['']
+    return dict(zip(names, said))
 
-
-def systemd_active(name):
-    return systemd_state(name) == 'active'
 
 _NAIVE_LOCAL = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$')
 _LOG_STAMP = re.compile(r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:[,.]\d+)?\s')
@@ -267,10 +288,43 @@ def host_cpu_percent():
     # get an average over a few milliseconds. Readings closer together than this share the last one.
     if now - _cpu_seen['at'] < 2 and _cpu_seen.get('value') is not None:
         return _cpu_seen['value']
-    recent = now - _cpu_seen['at'] < 120
-    value = psutil.cpu_percent(interval=None if recent else 0.25)
+    if HEADLESS:
+        value = _cpu_since_last_process()
+    else:
+        recent = now - _cpu_seen['at'] < 120
+        value = psutil.cpu_percent(interval=None if recent else 0.25)
     _cpu_seen.update(at=now, value=value)
     return value
+
+def _cpu_since_last_process():
+    """The same for a process that answers one request and is gone: the reading before this one is in a file. Without it every answer of
+    a joined server waited a quarter of a second for a sample."""
+    def times():
+        t = psutil.cpu_times()
+        return sum(t) - getattr(t, 'guest', 0) - getattr(t, 'guest_nice', 0), t.idle + getattr(t, 'iowait', 0)
+    path, now = os.path.join(manage_api.jobs_dir(), '.host-cpu.json'), time.time()
+    total, idle = times()
+    try:
+        with open(path) as stream:
+            kept = json.load(stream)
+        if 0 <= now - kept['at'] < 2:
+            return kept['value']
+        before = (kept['total'], kept['idle']) if now - kept['at'] < 120 and kept['total'] < total else None
+    except (OSError, ValueError, KeyError, TypeError):
+        before = None
+    if before is None:
+        before = total, idle
+        time.sleep(0.25)
+        total, idle = times()
+    value = round(min(100.0, max(0.0, 100 * (1 - (idle - before[1]) / max(total - before[0], 0.01)))), 1)
+    try:
+        with open(f'{path}.{os.getpid()}', 'w') as stream:
+            json.dump({'at': now, 'total': total, 'idle': idle, 'value': value}, stream)
+        os.replace(f'{path}.{os.getpid()}', path)
+    except OSError:
+        pass                                                    # the next answer takes its own sample
+    return value
+
 
 def _internet():
     """Can this server reach the internet? A ping answers fastest. Where ping is missing (minimal servers, containers) or blocked,
@@ -360,7 +414,8 @@ def host_tunnels():
                       if not n.endswith(('@', '-update'))]
         except (OSError, subprocess.SubprocessError):
             listed = []
-    return [{'name': t['name'], 'active': systemd_active(t['service'])} for t in listed]
+    states = systemd_states(t['service'] for t in listed)
+    return [{'name': t['name'], 'active': states[t['service']] == 'active'} for t in listed]
 
 _PSEUDO_FS = {'tmpfs', 'devtmpfs', 'squashfs', 'overlay', 'proc', 'sysfs', 'cgroup', 'cgroup2', 'autofs', 'devpts', 'mqueue',
               'debugfs', 'tracefs', 'securityfs', 'pstore', 'bpf', 'fusectl', 'configfs', 'hugetlbfs', 'ramfs', 'nsfs', 'efivarfs'}
@@ -479,9 +534,9 @@ def live_services():
 @app.route('/api/overview')
 def api_overview():
     svcs = live_services()
-    svc_list = []
+    svc_list, states = [], systemd_states(s['name'] for s in svcs)
     for s in svcs:
-        state = systemd_state(s['name'])
+        state = states[s['name']]
         svc_list.append({
             'name': s['name'], 'port': s['port'], 'status': 'online' if state == 'active' else 'offline', 'state': state,
             'runtime': s.get('runtime', 'python'), 'domain': s.get('domain', 'localhost')
@@ -567,6 +622,7 @@ def api_stats():
     has_ops = table_exists('ops_samples')
     total_mb = psutil.virtual_memory().total / 1024**2 if HAS_PSUTIL else 0
     fresh_after = datetime.datetime.now().timestamp() - 15 * 60
+    states = systemd_states(s['name'] for s in svcs)
 
     for s in svcs:
         nm = s['name']
@@ -611,7 +667,7 @@ def api_stats():
         out.append({
             'name': nm, 'port': s['port'], 'domain': s.get('domain', 'localhost'), 'runtime': s.get('runtime') or 'python',
             'workers': s.get('workers'),
-            'status': 'online' if systemd_active(nm) else 'offline',
+            'status': 'online' if states[nm] == 'active' else 'offline',
             'deploy_total': dep['total'], 'deploy_ok': dep['ok'], 'last_deploy': last_dep,
             'backup_count': bk_count, 'last_backup': last_backup,
             'trend': trend, 'trend_mem': trend_mem, 'sampled_at': sampled_at, 'live': False,
