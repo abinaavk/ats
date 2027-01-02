@@ -40,6 +40,18 @@ class PairingFileTests(unittest.TestCase):
         self.assertEqual(self.path.parent.stat().st_mode & 0o777, 0o700)
         self.assertNotIn(self.node['secret'], output.getvalue())
 
+    def test_a_file_of_another_server_does_not_stop_one_that_joined_a_monitor(self):
+        cli.save_pairing(self.store)
+        other = json.dumps(dict(self.node, id='0' * 32))
+        self.path.write_text(other)
+        with self.assertRaisesRegex(ValueError, 'another identity'):            # its Monitor may still need this server's file
+            cli.ensure_startup_configuration(interactive=False, store=self.store)
+        self.store.kv_set('monitor', {'url': 'https://monitor.example.com', 'id': 'a' * 32, 'name': 'Monitor', 'joined': 1})
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.ensure_startup_configuration(interactive=False, store=self.store), self.node)
+        self.assertIn('another identity', output.getvalue())
+        self.assertEqual(self.path.read_text(), other)                           # kept: it may hold a key that is still wanted
+
     def test_upgrade_reexports_registry_and_preserves_unnamed_private_file(self):
         old = self.root / 'files' / '.json'
         old.parent.mkdir(mode=0o700)

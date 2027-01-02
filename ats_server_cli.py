@@ -639,7 +639,12 @@ def ensure_startup_configuration(*, interactive, cloudflare_config=None, store=N
         issues = configuration_issues(node, outbound=joined_monitor(store))
         if not issues:
             if node['role'] == 'global' and node.get('domain'):
-                save_pairing(store)
+                try:
+                    save_pairing(store)
+                except (ValueError, OSError) as exc:
+                    if not joined_monitor(store):
+                        raise
+                    print(f'Pairing file not written: {exc}. ATS runs without it, because this server has joined a Monitor.')
             return node
         detail = 'ATS setup incomplete: ' + ', '.join(issues)
         if not interactive:
