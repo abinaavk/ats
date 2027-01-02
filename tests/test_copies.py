@@ -8,7 +8,8 @@ import unittest
 
 import machine
 
-FAST = 'ats_copies.ROUND, ats_copies.HOLD, ats_copies.SPARE = 2, 40, 8\n'
+# REST: a busy machine holds an app up for longer, and would then wait for longer than a test does.
+FAST = 'ats_copies.ROUND, ats_copies.REST, ats_copies.HOLD, ats_copies.SPARE = 2, 5, 40, 8\n'
 SET, MOVE = 'cd' * 8, 'ef' * 8
 
 
