@@ -22,6 +22,7 @@ import re
 import socket
 import stat
 import sys
+import threading
 import urllib.parse
 
 BLOCK = 256 * 1024
@@ -182,7 +183,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Server(http.server.ThreadingHTTPServer):
+    """One thread per connection, and at most MOST of them. Every service of the server runs as the same user, with one limit on threads
+    for all of them: many slow connections to one static site must not leave the other sites without threads. Past MOST, connections wait
+    in the queue until a thread is free."""
     daemon_threads, request_queue_size = True, 128
+    MOST = 64
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.slots = threading.BoundedSemaphore(self.MOST)
+
+    def process_request(self, request, client_address):
+        self.slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError, socket.timeout)):
