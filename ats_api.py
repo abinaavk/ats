@@ -2,6 +2,7 @@
 import contextlib
 import hmac
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -81,14 +82,23 @@ def routes(a):
     except (OSError,ValueError):return []
 
 
-def summary(a,s):
+def states(names):
+    """What systemd says of each service, in one question: one program for each of thirty made the list take seconds on a small server."""
+    def ask(units):
+        try:return [x.strip() for x in command(['systemctl','is-active',*units]).stdout.splitlines()]
+        except (OSError,subprocess.SubprocessError):return []
+    names=list(names);said=ask(names) if names else []
+    if len(said)!=len(names):said=[(ask([n]) or [''])[0] for n in names]       # it refuses the whole question for one name it cannot read
+    return dict(zip(names,said))
+
+
+def summary(a,s,status=None):
     result={k:v for k,v in s.items() if k not in ('webhook_secret','private')}
     result['repo_url']=a.redact_repo_url(s['repo_url'])
     result['path']=a.get_service_path(s['storage_path'],s['name'])
     # The app's own gunicorn.conf.py decides its workers (see generate_systemd_service): the Workers setting does not apply then.
     result['own_gunicorn_config']=s.get('runtime')=='python' and os.path.isfile(os.path.join(result['path'],'gunicorn.conf.py'))
-    try:status=command(['systemctl','is-active',s['name']]).stdout.strip()
-    except (OSError,subprocess.SubprocessError):status='unknown'
+    if status is None:status=states([s['name']])[s['name']]
     result.update(status=status or 'unknown',healthy=status=='active',auto_update=bool(s.get('auto_update',1)),webhook_configured=bool(s.get('webhook_secret')),private=bool(ats_gate.known(s)))
     last=a.db.query('SELECT * FROM deployments WHERE service_name=? ORDER BY id DESC LIMIT 1',(s['name'],),fetch_one=True)
     result['last_deploy']=dict(last) if last else None
@@ -221,12 +231,16 @@ def logs(a,args,clear=False):
 
 def dependencies(a):
     result={}
-    for key in ('git','python3','node','npm','docker','cloudflared','rclone','openssl'):
+    def found(key):
         good=bool(shutil.which(key));version=''
         if good:
             try:
                 r=command([key,'version' if key=='openssl' else '--version'],timeout=10);good=r.returncode==0;version=(r.stdout or r.stderr).splitlines()[0][:200]
             except (OSError,subprocess.SubprocessError,IndexError):good=False
+        return good,version
+    tools=('git','python3','node','npm','docker','cloudflared','rclone','openssl')
+    with ThreadPoolExecutor(4) as pool:answers=list(pool.map(found,tools))       # side by side: each only waits for its own program
+    for key,(good,version) in zip(tools,answers):
         result[key]={'ok':good,'version':version,'hint':'' if good else 'Install '+key+' on the host'}
         if not good and key in runtime.INSTALLABLE:
             manager=runtime.package_manager()
@@ -563,7 +577,8 @@ def run(a,op,args):
     if op=='services.list':
         import ats_previews
         copies=ats_previews.copies(a)
-        return {'services':[dict(summary(a,dict(s)),test_copy_of=(copies.get(s['name']) or {}).get('parent'),expires=(copies.get(s['name']) or {}).get('expires')) for s in a.db.query('SELECT * FROM services ORDER BY name',fetch_all=True)]}
+        rows=[dict(s) for s in a.db.query('SELECT * FROM services ORDER BY name',fetch_all=True)];now=states(s['name'] for s in rows)
+        return {'services':[dict(summary(a,s,now[s['name']]),test_copy_of=(copies.get(s['name']) or {}).get('parent'),expires=(copies.get(s['name']) or {}).get('expires')) for s in rows]}
     if op=='services.get':return detail(a,service(a,args))
     if op=='services.status_text':return {'text':a.service_systemd_status(service(a,args)['name'])}
     if op in ('services.logs','services.logs.clear'):return logs(a,args,op.endswith('.clear'))
