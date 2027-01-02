@@ -56,6 +56,7 @@ READS = {'copy.check', 'copy.room.check', 'copy.reach.check', 'copy.status'}
 LINK_UNIT, LINK_USER, LINK_PORT = 'ats-link', 'ats-link', 7843
 FIRST_PORT = 5480                 # PostgreSQL of the sets; the ordinary one is at 5433 or after
 ROUND = 60                        # seconds between two looks at files and settings
+REST = 100                        # a copy that held an app up is followed by this many times as long without one
 GONE = 4                          # seconds without the secondary's stream before a safe primary goes on alone; PostgreSQL itself needs up to 8 to see a dead line
 SETTLE = 3                        # seconds for every PostgreSQL process to take a new setting over
 NEAR = 16 * 1024 ** 2             # bytes of changes still to come at which the primary starts to wait for the secondary
@@ -1709,7 +1710,7 @@ def rounds(a):
             ROUNDS.pop(ident, None)
             LOCAL.round = None
         took = time.monotonic() - began
-        flow['next'] = time.monotonic() + (10 if flow['failed'] or rec.get('reseed') else max(ROUND, took * 5, ats_still.PAUSED.get(ident, 0) * 100))      # large sites less often, so that copying is never most of the work
+        flow['next'] = time.monotonic() + (10 if flow['failed'] or rec.get('reseed') else max(ROUND, took * 5, ats_still.PAUSED.get(ident, 0) * REST))      # large sites less often, so that copying is never most of the work
 
 
 def serve(a):
