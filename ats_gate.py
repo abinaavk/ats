@@ -87,6 +87,19 @@ button{width:100%%;height:50px;font:inherit;font-weight:600;color:var(--on);back
 '''
 
 
+OUT = PAGE.split('<body>')[0].replace('<title>Sign in</title>', '<title>Sign out</title>') + '''<body>
+<main>
+<h1>Sign out</h1>
+<p>Sign out of %(host)s on this device?</p>
+<form method="post" action="%(place)sout">
+<button type="submit">Sign out</button>
+</form>
+</main>
+</body>
+</html>
+'''
+
+
 GONE = (ConnectionError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError)          # the other side is not there any more, or never was one
 
 
@@ -166,8 +179,17 @@ class Tries:
         return count((host, self.place(address))) >= TRIES or count((host, None)) >= ALL_TRIES
 
     def wrong(self, host, address):
+        """Counts one try and returns its mark, for take_back()."""
+        now = self.clock()
         for key in ((host, self.place(address)), (host, None)):
-            self.known[key] = [at for at in self.known.get(key, ()) if at > self.clock() - WINDOW][-ALL_TRIES:] + [self.clock()]
+            self.known[key] = [at for at in self.known.get(key, ()) if at > now - WINDOW][-ALL_TRIES:] + [now]
+        return now
+
+    def take_back(self, host, address, mark):
+        """A try that turned out to be the right password does not count."""
+        for key in ((host, self.place(address)), (host, None)):
+            with contextlib.suppress(ValueError):
+                self.known.get(key, []).remove(mark)
 
 
 # ── the sites ───────────────────────────────────────────────────────────────
@@ -343,15 +365,21 @@ class Gate:
     # ── the sign-in itself ──────────────────────────────────────────────────
     async def own(self, site, host, method, path, headers, kind, length, reader, writer):
         what = path.split('?')[0].removeprefix(PLACE)
-        if what == 'out':
-            return writer.write(answer(303, more=['Location: /', f'Set-Cookie: {COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax']))
-        if what != 'in' or method in ('GET', 'HEAD'):
+        if what == 'out' and method in ('GET', 'HEAD'):
+            # A link or a picture on another site must not sign anybody out: opening the address only asks.
+            body = (OUT % {'host': html.escape(host), 'place': PLACE}).encode()
+            writer.write(answer(200, body, 'text/html; charset=utf-8', method=method))
+            return await writer.drain()
+        if what not in ('in', 'out') or method in ('GET', 'HEAD'):
             return await self.turn_away(site, host, 'GET', '/', headers, writer)
         if method != 'POST':
             raise Wrong(405, 'Not that way')
         origin = [v.decode('latin-1').lower() for v in values(headers, b'origin')]
         if any(urllib.parse.urlsplit(x).netloc.split(':')[0] != host for x in origin) or values(headers, b'sec-fetch-site')[:1] in ([b'cross-site'], [b'same-site']):
             raise Wrong(403, 'The sign-in has to come from this site')
+        if what == 'out':
+            writer.write(answer(303, more=['Location: /', f'Set-Cookie: {COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax']))
+            return await writer.drain()
         if kind != 'length' or length > FORM:
             raise Wrong(400, 'The request could not be read')
         text = (await asyncio.wait_for(reader.readexactly(length), 30)).decode('utf-8', 'replace')
@@ -364,11 +392,14 @@ class Gate:
         html_wanted = headers + [(b'Accept', b'text/html')]
         if self.tries.many(host, address):
             return await self.turn_away(site, host, 'GET', following, html_wanted, writer, 'Too many wrong passwords. Wait ten minutes and try again.', said, 429)
+        # Counted before the password is checked, in the same step as the look above: tries sent all at once each find the ones before them.
+        mark = self.tries.wrong(host, address)
         who = next((p for p in site['people'] if simple(p) == simple(said)), None)
         async with self.working:
             right = await asyncio.to_thread(fits, word, site['people'].get(who))
-        if not right:
-            self.tries.wrong(host, address)
+        if right:
+            self.tries.take_back(host, address, mark)
+        else:
             return await self.turn_away(site, host, 'GET', following, html_wanted, writer, 'The name or the password is not right.', said)
         stay = form.get('stay') == '1'
         end = int(self.clock()) + (STAY if stay else SHORT)

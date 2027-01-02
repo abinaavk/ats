@@ -130,9 +130,9 @@ class StaticServer(unittest.TestCase):
         Path(tmp.name, 'outside').write_text('outside')
         (self.root / 'link').symlink_to(Path(tmp.name, 'outside'))
 
-    def serve(self, app=True):
+    def serve(self, app=True, most=None):
         handler = type('H', (ats_static.Handler,), {'site': ats_static.Site(str(self.root), ['node_modules'], app)})
-        server = ats_static.Server(('127.0.0.1', 0), handler)
+        server = type('S', (ats_static.Server,), {'MOST': most or ats_static.Server.MOST})(('127.0.0.1', 0), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -156,6 +156,21 @@ class StaticServer(unittest.TestCase):
         for path in ('/link', '/../outside', '/%2e%2e/outside', '/.env', '/%2Eenv', '/.git/config', '/node_modules/a.js', '/a/..%2f..%2foutside', '/missing.js'):
             self.assertNotIn(look(path)[1], ('outside', 'SECRET', 'x'), path)
         self.assertEqual(look('/missing.js')[0], 404)
+
+    def test_slow_connections_take_a_limited_number_of_threads(self):
+        self.serve(most=3)
+        before = threading.active_count()
+        idle = [socket.create_connection(('127.0.0.1', self.port)) for _ in range(6)]       # they say nothing, and each holds its thread
+        for s in idle:
+            self.addCleanup(s.close)
+        time.sleep(.3)
+        self.assertLessEqual(threading.active_count() - before, 3)
+        waiting = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+        self.addCleanup(waiting.close)
+        waiting.sendall(b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
+        for s in idle:
+            s.close()                                                 # threads come free, and the ones that waited are served
+        self.assertIn(b'home', waiting.recv(4096) + waiting.recv(4096))
 
     def test_a_site_of_plain_pages_says_404(self):
         self.serve(app=False)
