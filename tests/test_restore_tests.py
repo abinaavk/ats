@@ -170,6 +170,19 @@ class ScheduleTests(ServiceCase):
         self.backup()
         self.assertEqual(self.states(), [('local', 'passed')])
 
+    def test_a_backup_that_has_what_the_last_one_missed_clears_both_alerts_at_once(self):
+        self.backup(gdrive=True)
+        self.fill('late.db', 3)
+        tests._looked.clear()
+        with mock.patch.object(tests, 'made_at', lambda name: time.time() + 120):       # as if an older ATS had left the file out
+            self.assertEqual(self.states(), [('local', 'incomplete'), ('gdrive', 'incomplete')])
+        self.assertEqual(self.states(), [])
+        self.assertEqual(len(self.alerts()), 2)
+        time.sleep(1.1)
+        self.backup(gdrive=True)
+        self.assertEqual(self.states(), [('local', 'passed'), ('gdrive', 'passed')])
+        self.assertEqual(self.alerts(), {})
+
     def test_it_can_be_weekly_or_off_and_the_page_shows_the_last_result(self):
         self.backup()
         self.assertEqual(ats_api.run(self.a, 'backups.tests.set', {'every': 'off'}), {'every': 'off'})
