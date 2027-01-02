@@ -6321,6 +6321,22 @@ async def view_database():
 #   OPTION 11: DATABASE CLEANUP
 # ==============================================================================
 
+def forget_orphaned_backups():
+    """Records of backups whose service was deleted: forget those whose file is gone, and keep every backup that still exists.
+    Such a backup can be the only copy of a site that was deleted by mistake, and a copy on Google Drive is not on this disk at all.
+    Returns (forgotten, kept), each a list of rows."""
+    rows = db.query("SELECT * FROM backups WHERE service_name NOT IN (SELECT name FROM services)", fetch_all=True) or []
+    forgotten, kept = [], []
+    for row in map(dict, rows):
+        path = row.get('local_path') or (os.path.join(BACKUP_DIR, row['filename']) if row.get('filename') else None)
+        if (row.get('location') or 'local') == 'local' and not (path and os.path.exists(path)):
+            db.query("DELETE FROM backups WHERE id=?", (row['id'],))
+            forgotten.append(row)
+        else:
+            kept.append(row)
+    return forgotten, kept
+
+
 async def database_cleanup():
     """Clean up old/orphaned database records"""
 
@@ -6330,7 +6346,7 @@ async def database_cleanup():
         print(f"{C_YELLOW}  WARNING: Deleted records cannot be recovered.{C_RESET}\n")
         print(f"  {C_BOLD}[1]{C_RESET} Delete old deployment history      (keep last 100)")
         print(f"  {C_BOLD}[2]{C_RESET} Delete old metrics history         (keep last 1000)")
-        print(f"  {C_BOLD}[3]{C_RESET} Delete orphaned backup records     (service no longer exists)")
+        print(f"  {C_BOLD}[3]{C_RESET} Forget lost backups of deleted services (records whose file is gone; files are kept)")
         print(f"  {C_BOLD}[4]{C_RESET} Delete specific service            (all records)")
         print(f"  {C_BOLD}[5]{C_RESET} Vacuum database                    (optimize file size)")
         print(f"  {C_BOLD}[6]{C_RESET} Full cleanup                       (1 + 2 + 3 + 5)")
@@ -6474,33 +6490,21 @@ async def database_cleanup():
                 print_status(f"Metrics kept: {result['count'] if result else 0}", "success")
 
             # ── Option 3: Orphaned backups ─────────────────────────────────────
+            # Only records are forgotten, and only those whose file is already gone. It used to delete the files as well.
             if choice in ("3", "6"):
-                print_status("Checking for orphaned backup records...", "info")
-                orphaned = db.query("""
-                    SELECT b.id, b.service_name, b.filename
-                    FROM backups b
-                    WHERE b.service_name NOT IN (SELECT name FROM services)
-                """, fetch_all=True)
-
-                if not orphaned:
-                    print_status("No orphaned backups found.", "info")
-                else:
-                    print(f"\n  {C_YELLOW}Found {len(orphaned)} orphaned record(s):{C_RESET}")
-                    for backup in orphaned:
-                        svc_name = backup['service_name'] or "unknown"
-                        fname    = backup['filename']     or "unknown"
-                        print(f"  {C_CYAN}│{C_RESET}  {svc_name}  →  {fname}")
-                        if backup['filename']:
-                            backup_file = os.path.join(BACKUP_DIR, backup['filename'])
-                            if os.path.exists(backup_file):
-                                try:
-                                    os.remove(backup_file)
-                                    print(f"  {C_CYAN}│{C_RESET}  {C_GREEN}✓ File deleted{C_RESET}")
-                                except Exception as fe:
-                                    print(f"  {C_CYAN}│{C_RESET}  {C_YELLOW}⚠ Could not delete file: {fe}{C_RESET}")
-                        db.query("DELETE FROM backups WHERE id=?", (backup['id'],))
-                        deleted_count += 1
-                    print_status(f"Removed {len(orphaned)} orphaned record(s).", "success")
+                print_status("Checking backups of deleted services...", "info")
+                forgotten, kept = forget_orphaned_backups()
+                if not forgotten and not kept:
+                    print_status("No backups of deleted services.", "info")
+                for backup in forgotten:
+                    print(f"  {C_CYAN}│{C_RESET}  {backup['service_name'] or 'unknown'}  →  {backup['filename'] or 'unknown'}  (file gone, record forgotten)")
+                deleted_count += len(forgotten)
+                if forgotten:
+                    print_status(f"Forgot {len(forgotten)} record(s) of backups whose file is gone.", "success")
+                if kept:
+                    size = sum(b.get('size_bytes') or 0 for b in kept)
+                    print_status(f"Kept {len(kept)} backup(s) of deleted services ({size / 1024 ** 2:.1f} MB): they may be the only copy. "
+                                 "Delete one by hand in the backups folder if you are sure.", "info")
 
             # ── Option 4: Delete specific service ─────────────────────────────
             if choice == "4":
