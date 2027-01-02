@@ -198,15 +198,13 @@ def join_code():
     except (ValueError, OSError, sqlite3.Error) as exc:
         reason, code_ = explain(exc, 'Could not make a join code.', 'join code')
         return jsonify(error=reason, code=code_), 400
-    import os as _os
+    import public_url
     import versions                            # until ATS has a published version, the installer takes its main branch
-    url = (_os.environ.get('MONITOR_PUBLIC_URL') or request.host_url).rstrip('/')
-    if url.startswith('http://') and not _os.environ.get('MONITOR_PUBLIC_URL'):
-        url = 'https://' + url[len('http://'):]
+    url = 'https://' + public_url.base().split('://', 1)[1]               # servers join over HTTPS only
     security.record('join_code_created', label or '')
     return jsonify(ok=True, code=code, expires=int(expires), monitor=url,
                    command=f"sudo python3 app.py server join --monitor {url} --code {code}",
-                   installer=f"curl -fsSL https://ats.abinaavk.com/install.sh | sudo bash -s -- ats{"" if versions.released(store) else " --from-git"} --monitor {url} --code {code}")
+                   installer=f"curl -fsSL {versions.INSTALLER} | sudo bash -s -- ats{"" if versions.released(store) else " --from-git"} --monitor {url} --code {code}")
 
 
 def guard():

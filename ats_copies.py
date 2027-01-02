@@ -631,7 +631,8 @@ def _engine_down(a, rec):
     if e:
         ats_rewind.quiet(a, e)
         _permit_file(e['permit'], False)
-        a.run_root(['systemctl', 'stop', e['unit']], timeout=130)
+        if os.path.exists(a._unit_path(e['unit'])):           # before the first copy there is none, and systemd refuses to stop what it does not know
+            a.run_root(['systemctl', 'stop', e['unit']], timeout=130)
         if a.check_systemd_active(e['unit']):
             raise Failed("The set's PostgreSQL did not stop", 'failed')
 
@@ -734,6 +735,7 @@ def check(a, args):
         found = ats_move.check(a, {'name': name})
         if mine:
             found['problems'].append(f"{name} has a live copy already.")
+    found['notes'] = [n.replace(ats_move.WITH_IT, '') for n in found['notes']]           # nothing is deleted here
     for x in found['names']:
         if ats_still.is_compose(a, x):
             found['problems'] += ats_still.problems(a, x)
@@ -822,7 +824,7 @@ def _move_in(a, rec, databases):
         shutil.rmtree(rec['building']['data'], ignore_errors=True)
     e = _new_engine(a, rec['id'])
     _set(a, rec['id'], building=e)
-    runtime.step(a, 'files', lambda: ats_databases.initdb(e))
+    runtime.step(a, 'files', lambda: ats_databases.initdb(e), 'Creating the data folder')
     fresh = dict(rec, engine=e, peer=None)
     ats_databases.write_config(e, {'ats-copy.conf': _copy_conf(a, fresh)})
     _engine_up(a, fresh)

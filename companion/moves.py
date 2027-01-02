@@ -215,6 +215,14 @@ def _follow_site(store, m, there, here):
             for kind, names in (('service', m['names']), ('database', m.get('databases') or [])):
                 for name in names:
                     db.execute('UPDATE OR REPLACE grants SET server_id=? WHERE server_id=? AND kind=? AND name=?', (here, there, kind, name))
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='api_keys'").fetchone():
+                return
+            went = {('service', x) for x in m['names']} | {('database', x) for x in m.get('databases') or []}
+            for ident, text in db.execute('SELECT id, scope FROM api_keys WHERE scope IS NOT NULL AND revoked_at IS NULL').fetchall():
+                scope = json.loads(text)                        # a key that was limited to the site goes on reaching it, and nothing more
+                new = [dict(x, server=here) if x['server'] == there and (x['kind'], x['name']) in went else x for x in scope]
+                if new != scope:
+                    db.execute('UPDATE api_keys SET scope=? WHERE id=?', (json.dumps([x for i, x in enumerate(new) if x not in new[:i]]), ident))
 
 
 def _start(store, m, new):
@@ -312,6 +320,8 @@ def work(store, ident):
             put(store, ident, text, 'warn', state='failed', error=text)
         else:
             put(store, ident, text, 'warn', state={'deleting': 'moved', 'cancelling': 'failed', 'forcing': 'moving'}[m['state']], error=text, looked=time.time())
+    except sqlite3.OperationalError as error:                  # the disk or another process kept the registry busy: nothing happened yet
+        print('Moving a site:', error, flush=True)
     except Exception as error:
         print('Moving a site:', type(error).__name__, flush=True)
         put(store, ident, looked=time.time() + RETRY)
@@ -394,11 +404,25 @@ def overview():
                                   'working': isinstance(beat, (int, float)) and time.time() - beat < 180})
 
 
+def no_line(store, server, purpose):
+    """Why this server cannot ask the other one anything, or None. Its questions go over the connection it opens to this Monitor; a
+    server added with an address and a pairing file answers this Monitor, but has no such connection until it joins."""
+    import ats_cluster
+    import public_url
+    if ats_cluster.connected_by_agent(server, store):
+        return None
+    if not store.agent_seen(server['id'])[0]:
+        return (f"{server['name']} was added by its address, and {purpose} also needs its own connection to this Monitor. In the ATS folder on {server['name']} run "
+                f"`sudo python3 app.py server join --monitor {public_url.base()}` and restart its ATS. It needs no code and changes nothing else.")
+    return f"{server['name']} is not connected to this Monitor right now. Check that its ATS is running."
+
+
 def _look(store, old, new, service):
     """What a move would do and what stands in its way, asked of both servers. Changes nothing."""
     about = _op(old, 'check', {'name': service})
     problems = [f"{old['name']}: {p}" for p in about.get('problems') or []]
     problems += [f"{new['name']}: {p}" for p in _op(new, 'room', {'about': about}).get('problems') or []]
+    problems += filter(None, [no_line(store, new, 'a move')])
     busy = {n for m in moves(store) if m['state'] not in ('moved',) for n in m['names'] if {m['from'], m['to']} & {old['id'], new['id']}}
     problems += [f'{n} is already being moved' for n in about['names'] if n in busy]
     return about, [str(p)[:500] for p in problems][:12]

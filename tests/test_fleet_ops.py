@@ -310,6 +310,7 @@ class FleetTests(Base):
             self.run_cycle(t)
         self.assertEqual(self.run_cycle(120 + 3600), [])
         self.assertEqual([k for k, _, _ in self.run_cycle(120 + ats_fleet.REPEAT_DOWN)], ['still_down'])
+        self.assertIn('has been down for 6 hours', self.sent[-1][2])
 
     def test_disk_pressure_alerts_once_and_clears_with_hysteresis(self):
         self.enable()

@@ -267,6 +267,9 @@ def unit_text(a, s, job, main):
         out += [f'BindsTo={unit}', 'StartLimitIntervalSec=0']
         how = ['Type=simple', 'Restart=always', 'RestartSec=5']
     else:
+        # A run that fails is on the site's page and raises its own alert. Without this, systemd keeps the unit as failed as well, which was
+        # announced a second time as "1 failed service", also on a server that the site had moved away from.
+        out.append('CollectMode=inactive-or-failed')
         # Bound to nothing: every tie systemd has would also start a running task over when the site restarts, so it would run twice.
         # ATS starts it only while the site is up here, and stops it when it stops the site (cancel).
         how = ['Type=oneshot', f"TimeoutStartSec={job['timeout_minutes'] * 60 if job['timeout_minutes'] else 'infinity'}"]

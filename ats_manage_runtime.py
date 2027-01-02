@@ -151,6 +151,7 @@ STEP_TITLES = {
     'move_tunnel': 'Preparing the address on the old server', 'move_copy': 'Copying the files while the site runs', 'move_databases': 'Copying the databases while they run',
     'move_hold': 'Stopping the service on the old server', 'move_last': 'Copying what changed since', 'move_check': 'Starting it on this server and checking it',
     'move_release': 'Taking over from the old server', 'copy_engine': 'Giving the databases a PostgreSQL of their own', 'copy_round': 'Copying the last changes while the site runs',
+    'dns': 'Updating the DNS records', 'upload': 'Uploading the backup', 'restore': 'Putting the backup back', 'remove': 'Deleting the database',
 }
 
 
@@ -159,9 +160,10 @@ def log(a, message, level='info'):
     getattr(a, 'api_log', lambda message, level='info': None)(message, level)
 
 
-def step(a, name, fn):
+def step(a, name, fn, title=None):
+    """`title`: what this step is here, where its usual words would say something else."""
     emit = getattr(a, 'api_emit', lambda event: None)
-    log(a, '▸ ' + STEP_TITLES.get(name, name.replace('_', ' ').capitalize()) + '...')
+    log(a, '▸ ' + (title or STEP_TITLES.get(name, name.replace('_', ' ').capitalize())) + '...')
     emit({'t': 'step', 'id': name, 'state': 'start'})
     try:
         result = fn()

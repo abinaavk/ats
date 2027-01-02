@@ -483,7 +483,7 @@ def setup(a, args):
         made_folder = not os.path.isdir(folder)
         e = {'port': _free_port(a, FIRST_PORT), 'gate_port': _free_port(a, FIRST_GATE_PORT), 'data': data, 'bin': programs, 'version': int(version)}
         try:
-            runtime.step(a, 'files', lambda: initdb(e))
+            runtime.step(a, 'files', lambda: initdb(e), 'Creating the data folder')
             _write_unit(a, POSTGRES, _postgres_unit(a, e))
             _save_engine(a, **e)
 
@@ -492,7 +492,7 @@ def setup(a, args):
                 _wait(a)
                 with admin(a) as c:
                     _run(c, 'REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC', 'CREATE ROLE ats_maintenance NOLOGIN')
-            runtime.step(a, 'start', start)
+            runtime.step(a, 'start', start, 'Starting PostgreSQL')
         except BaseException:
             for command in (['systemctl', 'disable', '--now', POSTGRES],):
                 with contextlib.suppress(Exception):
@@ -1245,7 +1245,7 @@ def _replace(a, d, archive):
                     c.run(f"ALTER DATABASE {q(d['pg'])} ALLOW_CONNECTIONS true")
                     raise
                 c.run(f'DROP DATABASE {q(old)}')
-            runtime.step(a, 'swap', swap)
+            runtime.step(a, 'swap', swap, 'Putting the restored data in its place')
         except BaseException:
             with contextlib.suppress(Exception):
                 with admin(a, timeout=60) as cleaner:

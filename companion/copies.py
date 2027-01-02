@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 
@@ -422,6 +423,8 @@ def work(store, ident):
             put(store, ident, looked=time.time() + 5)
         else:
             put(store, ident, text, 'warn', state=BACK.get(s['state'], s['state']), error=text, move=None, looked=time.time())
+    except sqlite3.OperationalError as error:                  # the disk or another process kept the registry busy: nothing happened yet
+        print('Live copies:', error, flush=True)
     except Exception as error:
         print('Live copies:', type(error).__name__, flush=True)
         put(store, ident, looked=time.time() + 60)
@@ -558,6 +561,7 @@ def _look(store, first, second, service):
     about = _op(first, 'check', {'name': service})
     problems = [f"{first['name']}: {p}" for p in about.get('problems') or []]
     problems += [f"{second['name']}: {p}" for p in _op(second, 'room', {'about': about}).get('problems') or []]
+    problems += filter(None, [moves.no_line(store, s, 'a live copy') for s in (first, second)])
     taken = {n for s in sets(store) if s['state'] != 'leftover' for n in s['names'] if {s['primary'], s['secondary']} & {first['id'], second['id']}}
     taken |= {n for m in moves.moves(moves._store()) if m['state'] != 'moved' for n in m['names'] if {m['from'], m['to']} & {first['id'], second['id']}}
     problems += [f'{n} is being moved or has a live copy already' for n in about['names'] if n in taken]

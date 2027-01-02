@@ -684,8 +684,8 @@ def init_app(app, legacy_password):
             return error
         raw = data.get('credential') if isinstance(data.get('credential'), str) and len(data.get('credential')) <= 200 else None
 
-        def registered(db):
-            return db.execute("SELECT * FROM devices WHERE credential_hash=? AND revoked_at IS NULL AND kind='app'", (credential_hash(raw),)).fetchone() if raw else None
+        def registered(db, key=raw):
+            return db.execute("SELECT * FROM devices WHERE credential_hash=? AND revoked_at IS NULL AND kind='app'", (credential_hash(key),)).fetchone() if key else None
         username = data.get('username') if isinstance(data.get('username'), str) else ''
         with database() as db:
             known = registered(db)
@@ -706,8 +706,15 @@ def init_app(app, legacy_password):
             fresh = None
             if not device:
                 fresh = new_credential(account['id'])
-                device = register_device(db, account, fresh, app_lock=lock, name=app_device_name(data))
-                audit(db, 'app_registered', device['id'], account=account)
+                # The same phone without its key (the person chose the password over the fingerprint) keeps its entry and its alerts, with a new
+                # key, so Devices does not fill up with one phone. Only the account's own phones, and only with its password.
+                old = data.get('device_id') if isinstance(data.get('device_id'), str) else ''
+                db.execute("UPDATE devices SET credential_hash=? WHERE id=? AND revoked_at IS NULL AND kind='app' AND COALESCE(account_id,?)=?",
+                           (credential_hash(fresh), old, accounts.OWNER, account['id']))
+                device = registered(db, fresh)
+                if not device:
+                    device = register_device(db, account, fresh, app_lock=lock, name=app_device_name(data))
+                    audit(db, 'app_registered', device['id'], account=account)
             db.execute('UPDATE auth_sessions SET revoked=1 WHERE device_id=?', (device['id'],))
             audit(db, 'app_password_login', device['id'], account=account)
             accounts.signed_in(db, account['id'])

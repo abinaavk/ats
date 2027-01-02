@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 import ats_cluster as cluster
+import ats_fleet
 import ats_remote
 import ats_status
 import ats_update
@@ -263,6 +264,31 @@ class UpdateTests(Repos):
                     thread.join(2)
         execv.assert_called_once_with(ats_update.sys.executable, ['python3', '/opt/ats/app.py', '--daemon'])
 
+    def restarted(self, unit, asked):
+        """schedule_restart() with a way back, in a daemon that `unit` runs. Returns what was re-executed."""
+        with mock.patch.object(ats_update.os, 'execv') as execv, mock.patch.object(ats_update.time, 'sleep'), \
+                mock.patch.object(ats_update, 'unit_of', return_value=unit), mock.patch.object(ats_update, 'schedule_units_restart', asked):
+            ats_update.schedule_restart(0, undo='put it back')
+            for thread in threading.enumerate():
+                if thread is not threading.current_thread() and thread.daemon:
+                    thread.join(2)
+        return execv
+
+    def test_a_version_that_came_over_the_signed_channel_can_be_taken_back(self):
+        asked = mock.Mock()
+        self.assertFalse(self.restarted('ats.service', asked).called)
+        asked.assert_called_once_with(['ats.service'], delay=0, undo='put it back')
+        self.assertTrue(self.restarted(None, asked).called)                                       # not run by systemd
+        self.assertTrue(self.restarted('ats.service', mock.Mock(side_effect=ats_update.UpdateError('no systemd-run'))).called)
+
+    def test_the_daemon_passes_the_way_back_on(self):
+        dirs = {'ats': self.clone}
+        self.commit(self.origin, 'second')
+        with mock.patch.object(ats_update, 'check_code'), mock.patch.object(ats_update, 'schedule_restart') as restart:
+            before = git(self.clone, 'rev-parse', 'HEAD')
+            self.assertTrue(ats_update.update('ats', dirs=dirs)['restart'])
+        self.assertIn(before, restart.call_args.kwargs['undo'])
+
 
 class OwnerTests(unittest.TestCase):
     """A root daemon runs a person's checkout's git (fetch, merge, code check) as that person: their SSH key reaches a
@@ -315,6 +341,10 @@ class AccessTests(Repos):
     """Update access is found out ahead of time with a read-only ls-remote, tried the way an update fetches."""
 
     def test_reachable_origin_is_ok_and_names_branch_and_account(self):
+        with mock.patch.object(ats_update, 'undone', return_value='v2'), mock.patch.object(ats_update, 'followed', side_effect=ats_update.UpdateError('GitHub is away')):
+            away = ats_update.check_access(self.clone)
+        self.assertEqual((away['ok'], away['undone']), (False, 'v2'))                         # taken back by itself: said whether or not GitHub answers
+        self.assertEqual(ats_fleet.versions({'updates': {'ats': away}})['ats'], {'previous': None, 'undone': 'v2', 'follows': None})
         result = ats_update.check_access(self.clone)
         self.assertEqual((result['ok'], result['branch'], result['user']), (True, 'main', ats_update._me()))
 

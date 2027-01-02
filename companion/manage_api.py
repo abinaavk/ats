@@ -612,6 +612,14 @@ def _refresh(meta):
     return _settle(meta)[0]
 
 
+def _ended(jid):
+    """When a job ended: its last line was written then. It is settled when somebody looks, which can be hours later."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(_job_path(jid, 'log.ndjson')), timezone.utc).isoformat(timespec='seconds')
+    except OSError:
+        return _now()
+
+
 def _settle(meta):
     """(the job, its result): a running job is settled from its files. Idempotent and safe across workers. Only the one who
     settles it gets what is shown once."""
@@ -626,10 +634,11 @@ def _settle(meta):
     if res is None:
         res = _interrupted(jid)
     full = kept = _clean_result(res)
+    ended = _ended(jid)
     if meta.get('op') in SHOWN_ONCE and full['ok']:
         kept = {'ok': True, 'data': {'shown_once': True}}
         _forget_result(jid)
-    meta = dict(meta, status='done' if res.get('ok') else 'failed', finished=_now(), result=kept)
+    meta = dict(meta, status='done' if res.get('ok') else 'failed', finished=ended, result=kept)
     _write_json(_job_path(jid, 'meta.json'), meta)
     return meta, full
 

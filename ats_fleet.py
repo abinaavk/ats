@@ -55,7 +55,7 @@ def versions(data):
     start, and whether it follows published versions or a branch. None when its ATS does not say."""
     updates = (data or {}).get('updates')
     known = {part: r for part, r in updates.items() if part in ('ats', 'companion') and isinstance(r, dict) and 'previous' in r} if isinstance(updates, dict) else {}
-    return {part: {key: str(r[key])[:40] if r.get(key) else None for key in ('previous', 'undone')} | {'follows': 'versions' if r.get('branch') == 'releases' else str(r.get('branch'))[:100]}
+    return {part: {key: str(r[key])[:40] if r.get(key) else None for key in ('previous', 'undone')} | {'follows': 'versions' if r.get('branch') == 'releases' else str(r['branch'])[:100] if r.get('branch') else None}
             for part, r in known.items()} or None
 
 
@@ -370,7 +370,7 @@ def cycle(store, now=None, probe=probe, send=ats_notify.send, local=None, ops_db
                 record('down', sid, name, f"{name} is unreachable after {entry['fails']} failed checks: {error}", 'reachable')
             elif entry['status'] == 'down' and now - entry.get('last_alert', 0) >= REPEAT_DOWN:
                 entry['last_alert'] = now
-                record('still_down', sid, name, f"{name} has been down since {time.strftime('%Y-%m-%d %H:%M', time.localtime(entry['since']))}: {error}", 'reachable')
+                record('still_down', sid, name, f"{name} has been down for {round((now - entry['since']) / 3600)} hours: {error}", 'reachable')
             if entry['status'] == 'down':
                 forget_fixed(sid, None, down=True)
     for gone in set(state) - seen:

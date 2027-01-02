@@ -270,6 +270,26 @@ class TwoServerTests(unittest.TestCase):
         self.assertEqual(self.main.copy()['env'], self.other.copy()['env'])
         self.assertEqual(self.main.api('balance.start', {'name': 'demo'})['created'], False)      # again changes nothing
 
+    def test_a_site_that_gets_a_tunnel_of_its_own_again_leaves_no_empty_one_behind(self):
+        # Moving a site there and back, or making a live copy after a move, left one more cloudflared running on the server each time.
+        self.main.deploy_demo()
+        tunnels_here = lambda: {t['id'] for t in self.main.api('tunnels.list')['tunnels']}
+        before = tunnels_here()
+        first = self.main.api('balance.start', {'name': 'demo'})['tunnel']
+        self.main.api('balance.stop', {'name': 'demo'})
+        second = self.main.api('balance.start', {'name': 'demo'})['tunnel']
+        self.assertEqual(tunnels_here() - before, {second})
+        self.assertNotIn(first, [t['id'] for t in self.cf.tunnels.values() if not t['deleted']])
+        self.assertEqual(self.cf.named('demo.example.com')[0]['content'], second + '.cfargotunnel.com')
+        # One that serves something else too stays.
+        self.main.api('balance.stop', {'name': 'demo'})
+        path = next(self.main.tunnel_dir.glob('ats-%s*.yml' % second[:8]))
+        config = yaml.safe_load(path.read_text())
+        config['ingress'].insert(0, {'hostname': 'other.example.com', 'service': 'http://localhost:9'})
+        path.write_text(yaml.safe_dump(config))
+        third = self.main.api('balance.start', {'name': 'demo'})['tunnel']
+        self.assertEqual(tunnels_here() - before, {second, third})
+
     def test_credentials_stay_in_one_private_file_per_server_and_out_of_every_answer_and_log(self):
         _, given = self.balanced()
         secret = given['credentials']['TunnelSecret']

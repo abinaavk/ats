@@ -19,6 +19,7 @@ import fleet_api
 
 bp = Blueprint('versions', __name__)
 API = os.environ.get('ATS_RELEASE_API', 'https://api.github.com/repos/abinaavk')
+INSTALLER = os.environ.get('ATS_INSTALLER_URL', 'https://ats.abinaavk.com/install.sh')          # where ATS is published for installing
 REPOS = {'ats': 'ats', 'monitor': 'ats-monitor'}
 TAG = re.compile(r'v\d{1,4}\.\d{1,4}\.\d{1,4}')
 KEY, TTL, RETRY, KEEP = 'releases', 3600, 300, 20
