@@ -99,7 +99,8 @@ missing default export automatically without rotating the saved identity or key.
 Reconfiguring the name/API origin updates the export while preserving credentials.
 An existing default file must be private and belong to this same identity;
 symlinks, malformed files and foreign identities are rejected
-without overwriting the file. Separate configured Global instances
+without overwriting the file. A server that has joined a Monitor needs no pairing file, so there such a file is
+left as it is, named in the journal, and ATS starts anyway. Separate configured Global instances
 must use separate checkouts. ATS secures the opened `files/` directory to
 0700 before exporting. Because app.py requires root, root startup also takes
 ownership of this managed directory when the checkout belongs to the login user

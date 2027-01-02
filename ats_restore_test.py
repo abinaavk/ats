@@ -33,6 +33,7 @@ import ats_manage_runtime as runtime
 EVERY = {'day': 20 * 3600, 'week': 6.8 * 86400, 'off': None}
 DRIVE_EVERY = 6.8 * 86400
 RETRY = 20 * 3600                         # a test that could not be done is tried again after this
+BAD = ('failed', 'incomplete')            # after one of these the next backup is tested as soon as it is there, so a mended backup clears its alert
 _looked = {}                              # when the Drive was last asked for copies that have never been tested: most servers have none
 KEEP = 30                                 # results kept per service or database
 SPARE = 200 * 1024 * 1024                 # free space a test always leaves
@@ -474,10 +475,11 @@ def due(a, now=None):
     for kind, name, record in _things(a):
         latest = newest(a, record) if kind == 'service' else _newest_dump(a, record, 'local')
         last = _last(a, kind, name, 'local')
-        if latest and (not last or (last['backup_id'] != latest['id'] or last['state'] == 'untested') and (now - last['at'] >= wait or last['state'] == 'failed')):
+        if latest and (not last or (last['backup_id'] != latest['id'] or last['state'] == 'untested') and (now - last['at'] >= wait or last['state'] in BAD)):
             found.append((kind, record, 'local'))
         last = _last(a, kind, name, 'gdrive')
-        if now - (last['at'] if last else _looked.get((kind, name), 0)) >= (RETRY if not last or last['state'] == 'untested' else DRIVE_EVERY):
+        copy = (newest(a, record, 'gdrive') if kind == 'service' else _newest_dump(a, record, 'gdrive')) if last and last['state'] in BAD else None
+        if copy and copy['id'] != last['backup_id'] or now - (last['at'] if last else _looked.get((kind, name), 0)) >= (RETRY if not last or last['state'] == 'untested' else DRIVE_EVERY):
             _looked[kind, name] = now
             found.append((kind, record, 'gdrive'))
     if any(x[2] == 'gdrive' for x in found) and a.drive_problem():
