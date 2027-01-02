@@ -1,5 +1,6 @@
 """Private sites (ats_gate.py): the sign-in itself with real connections, and ATS putting it in front of a site and taking it away again."""
 import asyncio
+import concurrent.futures
 import contextlib
 import http.client
 import http.server
@@ -181,6 +182,16 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.sign_in(**{'CF-Connecting-IP': '203.0.113.6'})[0], 303)     # somebody else is not in the way
         self.assertEqual(self.sign_in(' ASHA ', **{'CF-Connecting-IP': '203.0.113.6'})[0], 303)
 
+    def test_tries_sent_all_at_once_are_stopped_like_tries_one_after_another(self):
+        with concurrent.futures.ThreadPoolExecutor(30) as pool:
+            codes = list(pool.map(lambda n: self.sign_in(word='wrong %d' % n)[0], range(30)))
+        self.assertEqual(codes.count(401), ats_gate.TRIES, codes)              # the rest never had their password checked
+        self.assertEqual(codes.count(429), 30 - ats_gate.TRIES, codes)
+
+    def test_the_right_password_does_not_count_as_a_try(self):
+        for _ in range(ats_gate.TRIES + 5):
+            self.assertEqual(self.sign_in()[0], 303)
+
     def test_one_home_with_many_ipv6_addresses_is_one_address(self):
         now = [0]
         tries = ats_gate.Tries(lambda: now[0])
@@ -200,7 +211,17 @@ class GateTests(unittest.TestCase):
         self.assertEqual([self.ask('/', cookie=c)[0] for c in (asha, ben)], [401, 200])
         self.write(people={'Asha': self.conf['people']['Asha']})
         self.assertEqual(self.ask('/', cookie=ben)[0], 401)
-        self.assertIn('Max-Age=0', self.ask('/.ats-gate/out')[1]['Set-Cookie'])
+        self.assertIn('Max-Age=0', self.ask('/.ats-gate/out', 'POST', b'', Origin='https://' + self.HOST)[1]['Set-Cookie'])
+
+    def test_only_this_site_can_sign_somebody_out(self):
+        status, headers, body = self.ask('/.ats-gate/out')               # a link, or a picture on another site
+        self.assertEqual((status, headers.get('Set-Cookie')), (200, None))
+        self.assertIn(b'action="/.ats-gate/out"', body)
+        for heads in ({'Origin': 'https://evil.example'}, {'Sec-Fetch-Site': 'cross-site'}):
+            self.assertEqual(self.ask('/.ats-gate/out', 'POST', b'', **heads)[0], 403, heads)
+        status, headers, _ = self.ask('/.ats-gate/out', 'POST', b'', Sec_Fetch_Site='same-origin')
+        self.assertEqual((status, headers['Location']), (303, '/'))
+        self.assertIn('Max-Age=0', headers['Set-Cookie'])
 
     def test_a_sign_in_ends_by_itself_and_counts_for_one_site(self):
         now = time.time()

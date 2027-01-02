@@ -12,8 +12,8 @@ Someone who is not signed in sees a short sign-in page. Programs that ask for da
 - **Closed when in doubt.** Nothing leads around it, so if the program is not there, a private site cannot be opened, and systemd starts the program again within a second.
 - Every route ATS writes is checked against the service's setting. So deploys, a new domain, port or tunnel, a move to another server and **Sync** all keep the sign-in in front. If a tunnel's file is edited or restored by hand, ATS corrects the route within seconds.
 - Passwords are kept only as scrypt hashes, in ATS's own database and in a file that only the program can read. They are never shown again, and never in logs.
-- A sign-in is a cookie of that one address, signed with a key of the service. It lasts 30 days, or 12 hours without "Stay signed in". A new password, or taking a person off the list, ends their sign-ins at once. `/.ats-gate/out` signs out on one device.
-- After ten wrong passwords from one address in ten minutes, that address waits.
+- A sign-in is a cookie of that one address, signed with a key of the service. It lasts 30 days, or 12 hours without "Stay signed in". A new password, or taking a person off the list, ends their sign-ins at once. `/.ats-gate/out` signs out on one device: it asks first, so a link on another site cannot sign anybody out.
+- After ten wrong passwords from one address in ten minutes, that address waits, also when the tries were all sent at the same moment. A right password does not count.
 - The site gets each request as it was, without the sign-in's own cookie. WebSockets, uploads and pages that stream work.
 - The site's answers tell Cloudflare not to store them, because Cloudflare hands what it stored to anyone. A Cache Rule of your own that ignores what the site says can undo this. What Cloudflare stored while the site was open can stay reachable until it runs out or you clear the cache.
 
